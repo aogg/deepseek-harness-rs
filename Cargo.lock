@@ -4009,6 +4009,7 @@ dependencies = [
  "dsh-system-prompt",
  "dsh-tools",
  "globset",
+ "parking_lot",
  "regex",
  "serde_json",
  "tokio",

@@ -1,0 +1,22 @@
+{
+  "corpus": {
+    "junkDirs": 240,
+    "junkFilesPerDir": 150,
+    "srcTsFiles": 41,
+    "totalFiles": 36281
+  },
+  "runs": 10,
+  "baselineMs": {
+    "min": 84.8,
+    "p50": 88.23,
+    "mean": 95.37,
+    "emittedLines": 36281
+  },
+  "prunedMs": {
+    "min": 2.4,
+    "p50": 2.72,
+    "mean": 2.89,
+    "emittedLines": 41
+  },
+  "filteredSetsIdentical": true
+}

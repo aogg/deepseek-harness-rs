@@ -26,3 +26,4 @@ dsh-llm = { path = "../../core/llm" }
 dsh-subprocess-local = { path = "../../subprocess/subprocess-local" }
 tokio = { workspace = true }
 uuid = { workspace = true }
+parking_lot = { workspace = true }
