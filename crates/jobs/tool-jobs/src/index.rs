@@ -70,6 +70,11 @@ pub struct Config {
     /// notice degrades to injection, reset by any user-authored input
     /// (default 3).
     pub max_consecutive_wakes: Option<u64>,
+    /// Largest complete completion notice, in UTF-8 bytes, that carries the
+    /// job's output and final result inline (default 2048); a larger one, or
+    /// one over the producer's `outputLimitBytes`, leaves them for
+    /// `job_output`. 0 never inlines.
+    pub inline_output_bytes: Option<u64>,
 }
 
 /// The schema-defaulted configuration (TS `static Config`).
@@ -79,6 +84,7 @@ pub struct ResolvedConfig {
     pub max_wait_timeout_ms: u64,
     pub completion_delivery: CompletionDelivery,
     pub max_consecutive_wakes: u64,
+    pub inline_output_bytes: u64,
 }
 
 impl Config {
@@ -99,6 +105,7 @@ impl Config {
                 .completion_delivery
                 .unwrap_or(CompletionDelivery::Wakeup),
             max_consecutive_wakes: self.max_consecutive_wakes.unwrap_or(3),
+            inline_output_bytes: self.inline_output_bytes.unwrap_or(2048),
         })
     }
 }
@@ -211,23 +218,47 @@ fn completion_summary(snapshot: &JobSnapshot) -> String {
     ))
 }
 
-/// The completion notice, bounded by the producer's output budget while
-/// preserving the job id and the collection action.
-fn fit_completion_notice(snapshot: &JobSnapshot) -> String {
-    let prefix = format!("background job {}", snapshot.id.as_str());
+/// The job's detail as a notice names it (the TS `noticeDetail`).
+fn notice_detail(snapshot: &JobSnapshot) -> String {
     let detail = format!(
         " ({}: {}) finished {}",
         snapshot.kind,
         snapshot.label,
         status_line(snapshot)
     );
-    let detail = if snapshot.kind == "pty-send" {
+    if snapshot.kind == "pty-send" {
         format!(
             "{detail}; terminal wait ended, command completion is unknown without an observed command exit"
         )
     } else {
         detail
+    }
+}
+
+/// The notice that carries the job's output and final result, when the
+/// complete text fits the inline bound and the producer's cap (the TS
+/// `inlineCompletionNotice`).
+fn inline_completion_notice(
+    snapshot: &JobSnapshot,
+    output: &str,
+    inline_bytes: u64,
+) -> Option<String> {
+    let head = format!("background job {}{}", snapshot.id.as_str(), notice_detail(snapshot));
+    let text = if output.is_empty() {
+        format!("{head}. No new output.")
+    } else {
+        format!("{head}. Output:\n{}", output.trim_end_matches('\n'))
     };
+    let bytes = text.as_bytes().len() as u64;
+    let max_bytes = snapshot.output_limit_bytes.unwrap_or(u64::MAX).min(inline_bytes);
+    (bytes <= max_bytes).then_some(text)
+}
+
+/// The completion notice, bounded by the producer's output budget while
+/// preserving the job id and the collection action.
+fn fit_completion_notice(snapshot: &JobSnapshot) -> String {
+    let prefix = format!("background job {}", snapshot.id.as_str());
+    let detail = notice_detail(snapshot);
     let action = "\nDone; job_output.";
     let complete = format!("{prefix}{detail}. Read its output with job_output.");
     let Some(max_bytes) = snapshot.output_limit_bytes else {
@@ -302,6 +333,23 @@ fn present_task_call(
     })
 }
 
+/// Each completion notice until the model receives its output (the TS
+/// `pending` map). A notice whose job wrote at most `inlineOutputBytes` took
+/// the consuming read at settlement; `job_output` withdraws a still-pending
+/// notice, which would only repeat its result.
+#[derive(Debug, Clone)]
+struct PendingNotice {
+    /// Owner session the notice was delivered to.
+    owner_session: Option<dsh_session::SessionId>,
+    /// Inbox message id, so `job_output` can withdraw the pending notice.
+    message_id: dsh_llm::MessageId,
+    /// True when the notice text already carries the held read.
+    inline: bool,
+    /// The consuming read taken at settlement, carried inline or merged by
+    /// the withdrawing `job_output` result.
+    held: Option<String>,
+}
+
 /// The mounted service: tools, controller, and completion delivery.
 pub struct ToolJobsService {
     ctx: Context,
@@ -313,6 +361,8 @@ pub struct ToolJobsService {
     /// Turns this plugin opened per exact owner since that owner last
     /// consumed human input (the TS `WeakMap<Agent, number>` collapse).
     spent_wakes: Arc<parking_lot::Mutex<HashMap<usize, u64>>>,
+    /// Undelivered/uncollected completion notices keyed by job id.
+    pending: Arc<parking_lot::Mutex<HashMap<String, PendingNotice>>>,
 }
 
 impl ToolJobsService {
@@ -338,6 +388,7 @@ impl ToolJobsService {
             config: resolved,
             output_limits: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             spent_wakes: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            pending: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         });
 
         // Claiming is the point the human's input actually enters a step; a
@@ -415,7 +466,11 @@ impl ToolJobsService {
             },
         );
 
-        // Deliver unreported completions to the exact lifecycle owner.
+        // Deliver unreported completions to the exact lifecycle owner. A
+        // notice whose job wrote at most `inline_output_bytes` takes the
+        // consuming read at settlement and carries it inline (the TS
+        // `deliverSettlement`); the pending entry lets `job_output` withdraw
+        // the notice and merge the read it held.
         let done_service = service.clone();
         let done_listener: dsh_jobs::JobDoneListener = Arc::new(
             move |snapshot: JobSnapshot, owner: Option<Arc<dyn Agent>>| {
@@ -425,9 +480,40 @@ impl ToolJobsService {
                 let Some(owner) = owner else {
                     return;
                 };
+                // A stream longer than the bound cannot fit, so the read
+                // stays in the registry. The size decision uses the
+                // non-consuming view (the TS `output.total` gate), so an
+                // oversized output is never consumed away from `job_output`.
+                let held = if done_service.config.inline_output_bytes > 0 {
+                    let fits = done_service
+                        .jobs
+                        .read_view(&snapshot.id, Some(&owner), None)
+                        .map(|view| {
+                            !view.truncated
+                                && view.text.as_bytes().len() as u64
+                                    <= done_service.config.inline_output_bytes
+                        })
+                        .unwrap_or(false);
+                    if fits {
+                        done_service
+                            .jobs
+                            .read(&snapshot.id, Some(&owner))
+                            .ok()
+                            .map(|read| read.text)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let inline = held
+                    .as_deref()
+                    .and_then(|output| {
+                        inline_completion_notice(&snapshot, output, done_service.config.inline_output_bytes)
+                    });
                 let message = create_user_message(
                     vec![ContentBlock::Text {
-                        text: fit_completion_notice(&snapshot),
+                        text: inline.clone().unwrap_or_else(|| fit_completion_notice(&snapshot)),
                     }],
                     MessageSource::Plugin {
                         plugin: NAME.to_string(),
@@ -436,6 +522,15 @@ impl ToolJobsService {
                         summary: Some(completion_summary(&snapshot)),
                         compaction_id: None,
                         source_command_id: None,
+                    },
+                );
+                done_service.pending.lock().insert(
+                    snapshot.id.as_str().to_string(),
+                    PendingNotice {
+                        owner_session: snapshot.owner_session.clone(),
+                        message_id: message.id.clone(),
+                        inline: inline.is_some(),
+                        held,
                     },
                 );
                 let key = Arc::as_ptr(&owner).cast::<()>() as usize;
@@ -457,6 +552,49 @@ impl ToolJobsService {
             },
         );
         service.jobs.on_job_done(ctx, done_listener);
+
+        // A logged notice has reached the model: an inline notice was fully
+        // consumed, while a non-inline notice keeps only a read it did not
+        // carry, for `job_output` (the TS `user/message` listener).
+        let logged_service = service.clone();
+        let logged_listener: Arc<Listener> = Arc::new(move |_ctx, args| {
+            let logged_service = logged_service.clone();
+            Box::pin(async move {
+                if let (Some(session), Some(event)) = (
+                    args.first().and_then(|value| downcast::<dsh_session::Session>(value)),
+                    args.get(1).and_then(|value| downcast::<dsh_session::SessionEvent>(value)),
+                ) {
+                    if event.type_ != "user/message" {
+                        return None;
+                    }
+                    // The plugin notice's durable source kind is the plugin
+                    // name itself (the TS `source.kind === 'tool-jobs'`).
+                    if event.data["source"]["kind"].as_str() != Some(NAME) {
+                        return None;
+                    }
+                    let message_id = event.data["id"].as_str().map(str::to_string);
+                    let mut pending = logged_service.pending.lock();
+                    pending.retain(|_id, notice| {
+                        if notice.message_id.as_str() != message_id.as_deref().unwrap_or("") {
+                            return true;
+                        }
+                        if notice.owner_session.as_ref() != Some(session.id()) {
+                            return true;
+                        }
+                        // A logged notice keeps only a read it did not carry,
+                        // for `job_output`.
+                        !(notice.inline || notice.held.is_none())
+                    });
+                }
+                None
+            })
+        });
+        ctx.on(
+            "session/event",
+            logged_listener,
+            EventOptions::default().global(true),
+        )
+        .await;
 
         tools.register(ctx, job_output_definition(service.clone()))?;
         tools.register(ctx, job_list_definition(service.clone()))?;
@@ -602,8 +740,31 @@ fn job_output_definition(service: Arc<ToolJobsService>) -> ToolDefinition {
                     .jobs
                     .read(&id, agent.as_ref())
                     .map_err(ToolBodyError::plain)?;
+                let mut text = read.text;
+                // This result covers everything a pending notice reports:
+                // withdraw it from the owner's inbox and merge the read it
+                // held (the TS `job_output` pending-notice withdrawal).
+                if let Some(notice) = service.pending.lock().remove(id.as_str())
+                    && notice.owner_session == agent.as_ref().map(|owner| owner.id().clone())
+                {
+                    let target = agent
+                        .as_ref()
+                        .and_then(|owner| {
+                            service
+                                .ctx
+                                .get_typed::<Arc<dsh_agent::AgentRegistry>>("agents", false)
+                                .and_then(|registry| registry.get(owner.id()))
+                        })
+                        .or_else(|| agent.clone());
+                    if let Some(owner) = target {
+                        let _ = owner.inbox().remove(&notice.message_id);
+                    }
+                    if let Some(held) = notice.held {
+                        text = format!("{held}{text}");
+                    }
+                }
                 Ok(serde_json::json!({
-                    "text": read.text,
+                    "text": text,
                     "job": public_job(&read.snapshot),
                 }))
             })
@@ -857,11 +1018,20 @@ fn config_from_value(config: &ArcValue) -> Result<Config, String> {
             })
         })
         .transpose()?;
+    let inline_output_bytes = value
+        .get("inlineOutputBytes")
+        .map(|v| {
+            whole_number(v).ok_or_else(|| {
+                "tool-jobs: inlineOutputBytes must be a whole number of bytes".to_string()
+            })
+        })
+        .transpose()?;
     Ok(Config {
         wait_timeout_ms,
         max_wait_timeout_ms,
         completion_delivery,
         max_consecutive_wakes,
+        inline_output_bytes,
     })
 }
 
@@ -887,6 +1057,10 @@ fn config_schema() -> Schema {
         (
             "maxConsecutiveWakes".to_string(),
             Schema::number().min(1.0).default(Data::Number(3.0)),
+        ),
+        (
+            "inlineOutputBytes".to_string(),
+            Schema::number().min(0.0).default(Data::Number(2048.0)),
         ),
     ]))
 }
@@ -935,5 +1109,334 @@ impl Plugin for ToolJobsPlugin {
         apply(ctx, config)
             .await
             .map_err(|message| PluginError::from(anyhow::anyhow!(message)))
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use dsh_agent::{
+        AgentCancelCause, AgentOptions, AgentRegistry, AgentStatus, CancelOptions, Inbox,
+        InboxNotifications, InboxTarget,
+    };
+    use dsh_jobs::{JobHooks, JobOutcome, JobOutcomeStatus, JobStart};
+    use dsh_jobs_local::LocalJobRegistry;
+    use dsh_llm::UserMessage;
+    use dsh_scope::ScopeKey;
+    use dsh_session::{Session, SessionStore, session_id};
+    use dsh_tools::ToolExecutionInput;
+    use futures::future::BoxFuture;
+    use std::collections::VecDeque;
+
+    /// An owner whose inbox accepts the plugin's notices, so withdrawal and
+    /// merge behavior are observable end to end.
+    struct NoticeAgent {
+        id: dsh_session::SessionId,
+        options: AgentOptions,
+        session: Session,
+        inbox: Inbox,
+        ctx: Context,
+        scope_key: ScopeKey,
+    }
+
+    impl Agent for NoticeAgent {
+        fn id(&self) -> &dsh_session::SessionId {
+            &self.id
+        }
+        fn options(&self) -> &AgentOptions {
+            &self.options
+        }
+        fn session(&self) -> &Session {
+            &self.session
+        }
+        fn inbox(&self) -> &Inbox {
+            &self.inbox
+        }
+        fn status(&self) -> AgentStatus {
+            AgentStatus::Running
+        }
+        fn ctx(&self) -> &Context {
+            &self.ctx
+        }
+        fn scope_key(&self) -> &ScopeKey {
+            &self.scope_key
+        }
+        fn cancel(&self, _cause: AgentCancelCause, _options: Option<&CancelOptions>) {}
+        fn when_idle(&self) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn run_maintenance(
+            &self,
+            _task: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+        ) -> BoxFuture<'static, ()> {
+            Box::pin(async {})
+        }
+        fn send(&self, _message: UserMessage, _target: InboxTarget, _wakeup: bool) {}
+        fn followup(&self, message: UserMessage) {
+            let _ = self.inbox.append(InboxTarget::NextTurn, message);
+        }
+        fn steer(&self, _message: UserMessage) {}
+        fn inject(&self, message: UserMessage) {
+            let _ = self.inbox.append(InboxTarget::NextStep, message);
+        }
+    }
+
+    /// Final-output hooks: `done` carries the terminal output.
+    struct FinalHooks {
+        output: String,
+    }
+    impl JobHooks for FinalHooks {
+        fn cancel(&self, _reason: Option<String>) {}
+        fn done(&self) -> BoxFuture<'static, JobOutcome> {
+            let output = self.output.clone();
+            Box::pin(async move {
+                JobOutcome {
+                    status: JobOutcomeStatus::Completed,
+                    detail: None,
+                    output: Some(output),
+                }
+            })
+        }
+        fn read_output(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// Stream hooks: `read_output` carries queued deltas. `done` polls a
+    /// flag, so finishing before the registry awaits `done` cannot miss.
+    struct StreamHooks {
+        queue: parking_lot::Mutex<VecDeque<String>>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl StreamHooks {
+        fn finish(&self) {
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl JobHooks for StreamHooks {
+        fn cancel(&self, _reason: Option<String>) {}
+        fn done(&self) -> BoxFuture<'static, JobOutcome> {
+            let finished = self.finished.clone();
+            Box::pin(async move {
+                while !finished.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                JobOutcome {
+                    status: JobOutcomeStatus::Completed,
+                    detail: None,
+                    output: None,
+                }
+            })
+        }
+        fn read_output(&self) -> Option<String> {
+            Some(self.queue.lock().pop_front().unwrap_or_default())
+        }
+    }
+
+    async fn owner_agent(ctx: &Context, agents: &Arc<AgentRegistry>, name: &str) -> Arc<NoticeAgent> {
+        let sessions = ctx
+            .get_typed::<Arc<SessionStore>>("sessions", false)
+            .map(|slot| slot.as_ref().clone())
+            .unwrap_or_else(|| SessionStore::install(ctx));
+        let id = session_id(name);
+        let session = sessions
+            .create(ctx, Some(id.clone()), None)
+            .await
+            .expect("create test session");
+        let inbox = Inbox::new(&session, InboxNotifications::default()).expect("create inbox");
+        let owner = Arc::new(NoticeAgent {
+            id,
+            options: AgentOptions::default(),
+            session,
+            inbox,
+            ctx: ctx.clone(),
+            scope_key: ScopeKey::new(),
+        });
+        let _entry = agents.enter(owner.clone(), None).expect("register owner");
+        owner
+    }
+
+    async fn setup() -> (
+        Context,
+        Arc<NoticeAgent>,
+        Arc<ToolJobsService>,
+        Arc<ToolRuntime>,
+        Arc<LocalJobRegistry>,
+    ) {
+        let ctx = Context::root();
+        SessionStore::install(&ctx);
+        let agents = AgentRegistry::install(&ctx);
+        let registry = LocalJobRegistry::install(&ctx, dsh_jobs_local::Config::default());
+        let _controller = registry.attach_controller(&ctx, "notice-tests");
+        dsh_system_prompt::SystemPrompt::install(&ctx, dsh_system_prompt::Config::default())
+            .expect("system prompt");
+        let tools = ToolRuntime::install(&ctx, dsh_tools::Config::default()).expect("tools");
+        let service = ToolJobsService::install(&ctx, Config::default())
+            .await
+            .expect("tool-jobs service");
+        let owner = owner_agent(&ctx, &agents, "notice-owner").await;
+        (ctx, owner, service, tools, registry)
+    }
+
+    async fn wait_for_pending(service: &ToolJobsService, job: &JobId) {
+        for _ in 0..200 {
+            if service.pending.lock().contains_key(job.as_str()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("settlement never produced a pending notice for {job}");
+    }
+
+    async fn run_job_output(
+        tools: &Arc<ToolRuntime>,
+        owner: &Arc<NoticeAgent>,
+        job: &JobId,
+    ) -> serde_json::Value {
+        let result = tools
+            .execute(ToolExecutionInput {
+                call_id: dsh_llm::call_id(format!("read-{job}")),
+                root_call_id: None,
+                name: "job_output".to_string(),
+                arguments: serde_json::json!({"job_id": job.as_str()}),
+                agent: Some(owner.clone()),
+                parent: None,
+                signal: Arc::new(|| false),
+            })
+            .await;
+        assert!(!result.is_error, "job_output failed: {:?}", result.error);
+        result.value.clone().expect("job_output value")
+    }
+
+    #[tokio::test]
+    async fn small_stream_output_is_inlined_and_withdrawn_by_job_output() {
+        let (_ctx, owner, service, tools, registry) = setup().await;
+        let hooks = Arc::new(StreamHooks {
+            queue: parking_lot::Mutex::new(VecDeque::from(["hello stream".to_string()])),
+            finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let hooks_for_run = hooks.clone();
+        let job = registry
+            .start(JobStart {
+                kind: "fixture".to_string(),
+                label: "fixture label".to_string(),
+                output_limit_bytes: None,
+                owner: Some(owner.clone()),
+                run: Arc::new(move || hooks_for_run.clone()),
+            })
+            .expect("start job");
+        hooks.finish();
+        wait_for_pending(&service, &job).await;
+
+        // The notice carries the consuming read inline and stays pending.
+        let notice = owner.inbox().next_step().last().cloned().expect("notice");
+        let expected = format!(
+            "background job {} (fixture: fixture label) finished [status: completed]. Output:\nhello stream",
+            job.as_str()
+        );
+        assert_eq!(notice.content, vec![ContentBlock::Text { text: expected }]);
+        {
+            let pending = service.pending.lock();
+            let entry = pending.get(job.as_str()).expect("pending entry");
+            assert!(entry.inline);
+            assert_eq!(entry.held.as_deref(), Some("hello stream"));
+        }
+
+        // job_output withdraws the pending notice and merges the held read.
+        let value = run_job_output(&tools, &owner, &job).await;
+        assert_eq!(value["text"], serde_json::json!("hello stream"));
+        assert_eq!(value["job"]["status"], serde_json::json!("completed"));
+        assert!(
+            service.pending.lock().get(job.as_str()).is_none(),
+            "withdrawn notice must leave the pending map"
+        );
+        assert!(
+            owner
+                .inbox()
+                .next_step()
+                .iter()
+                .all(|message| message.id != notice.id),
+            "pending notice must be removed from the owner inbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn large_output_stays_unread_for_job_output() {
+        let (_ctx, owner, service, tools, registry) = setup().await;
+        let output = "x".repeat(5000);
+        let hooks = Arc::new(FinalHooks {
+            output: output.clone(),
+        });
+        let job = registry
+            .start(JobStart {
+                kind: "fixture".to_string(),
+                label: "large fixture".to_string(),
+                output_limit_bytes: None,
+                owner: Some(owner.clone()),
+                run: Arc::new(move || hooks.clone()),
+            })
+            .expect("start job");
+        wait_for_pending(&service, &job).await;
+
+        let notice = owner.inbox().next_step().last().cloned().expect("notice");
+        let text = match notice.content.first() {
+            Some(ContentBlock::Text { text }) => text.clone(),
+            other => panic!("expected a text notice, got {other:?}"),
+        };
+        assert!(
+            !text.contains("Output:"),
+            "oversized output must not inline: {text}"
+        );
+        assert!(text.contains("Read its output with job_output."));
+        {
+            let pending = service.pending.lock();
+            let entry = pending.get(job.as_str()).expect("pending entry");
+            assert!(!entry.inline);
+            assert_eq!(entry.held, None);
+        }
+        let value = run_job_output(&tools, &owner, &job).await;
+        assert_eq!(value["text"], serde_json::json!(output));
+    }
+
+    #[tokio::test]
+    async fn logged_inline_notice_leaves_the_pending_map() {
+        let (_ctx, owner, service, _tools, registry) = setup().await;
+        let hooks = Arc::new(StreamHooks {
+            queue: parking_lot::Mutex::new(VecDeque::from(["logged output".to_string()])),
+            finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let hooks_for_run = hooks.clone();
+        let job = registry
+            .start(JobStart {
+                kind: "fixture".to_string(),
+                label: "logged fixture".to_string(),
+                output_limit_bytes: None,
+                owner: Some(owner.clone()),
+                run: Arc::new(move || hooks_for_run.clone()),
+            })
+            .expect("start job");
+        hooks.finish();
+        wait_for_pending(&service, &job).await;
+        let notice = owner.inbox().next_step().last().cloned().expect("notice");
+
+        // The model receiving the notice logs it as a user/message; the
+        // inline notice then leaves the pending map entirely.
+        owner
+            .session()
+            .append(
+                "user/message",
+                serde_json::to_value(&notice).expect("serialize notice"),
+                Some(dsh_session::SurfaceIntent {
+                    surface_op: dsh_session::SurfaceOp::Append,
+                    source_event_seqs: None,
+                }),
+            )
+            .expect("log notice");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            service.pending.lock().get(job.as_str()).is_none(),
+            "a logged inline notice must leave the pending map"
+        );
     }
 }

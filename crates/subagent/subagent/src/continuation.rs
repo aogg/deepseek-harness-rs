@@ -244,6 +244,10 @@ struct Activation {
     accepted: HashSet<String>,
     announced: bool,
     notify_on_settlement: bool,
+    /// Whether this child's settlement notice omits its closing text: true
+    /// while the child's last logged tool call was a message to its direct
+    /// parent and no input was claimed since (the TS `omitClosingText`).
+    omit_closing_text: bool,
     poke: Arc<tokio::sync::Notify>,
     followup_cutoff: Arc<FollowupCutoff>,
 }
@@ -434,6 +438,10 @@ impl SubagentContinuationManager {
                             payload.downcast_ref::<dsh_agent::AgentInboxClaimedPayload>()
                         {
                             manager.settle_accepted(&claimed.agent, &claimed.message.id);
+                            // Claimed input means the closing text may report
+                            // work the child's last message to its parent did
+                            // not (the TS claimed listener).
+                            manager.reset_omit_closing_text(claimed.agent.id());
                         } else if let Some(discarded) =
                             payload.downcast_ref::<dsh_agent::AgentInboxMessagePayload>()
                         {
@@ -445,6 +453,32 @@ impl SubagentContinuationManager {
             });
             let _ = futures::executor::block_on(ctx.on(event, listener, Default::default()));
         }
+        // A tool call logged after the message also voids the omission;
+        // logged calls cannot be skipped by tool policy (the TS session/event
+        // listener on the child activation).
+        let manager_for_tools = manager.clone();
+        let tool_call_listener: Arc<cordis::Listener> = Arc::new(move |_ctx, args| {
+            let manager = manager_for_tools.clone();
+            Box::pin(async move {
+                if let (Some(child_id), Some(event)) = (
+                    args.first()
+                        .and_then(|value| cordis::downcast::<dsh_session::Session>(value))
+                        .map(|session| session.id().clone()),
+                    args.get(1)
+                        .and_then(|value| cordis::downcast::<dsh_session::SessionEvent>(value)),
+                ) {
+                    if event.type_ == "tool/call" {
+                        manager.reset_omit_closing_text(&child_id);
+                    }
+                }
+                None
+            })
+        });
+        let _ = futures::executor::block_on(ctx.on(
+            "session/event",
+            tool_call_listener,
+            cordis::EventOptions::default().global(true),
+        ));
         manager
             .self_arc
             .set(Arc::downgrade(&manager))
@@ -475,6 +509,14 @@ impl SubagentContinuationManager {
             {
                 activation.poke.notify_waiters();
             }
+        }
+    }
+
+    /// Void the closing-text omission for one resident child (the TS
+    /// claimed-input and logged-tool-call resets).
+    fn reset_omit_closing_text(&self, child_id: &SessionId) {
+        if let Some(activation) = self.activations.lock().get(child_id.as_str()).cloned() {
+            activation.lock().omit_closing_text = false;
         }
     }
 
@@ -1454,6 +1496,7 @@ impl SubagentContinuationManager {
             accepted: HashSet::new(),
             announced: false,
             notify_on_settlement: true,
+            omit_closing_text: false,
             poke: Arc::new(tokio::sync::Notify::new()),
             followup_cutoff: Arc::new(FollowupCutoff::default()),
         }));
@@ -1756,6 +1799,12 @@ impl SubagentContinuationManager {
                     activation.poke.notify_waiters();
                 }
             }));
+            if result.is_ok() {
+                // The child's last action was this message to its parent, so
+                // its settlement notice omits the closing text (the TS
+                // `sendToParent`).
+                activation.lock().omit_closing_text = true;
+            }
             return match result {
                 Ok(()) => Ok(message_id),
                 Err(_) => Err(SubagentError::new(
@@ -1764,16 +1813,20 @@ impl SubagentContinuationManager {
                 )),
             };
         }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             parent_wake.send(&parent, message, dsh_agent::InboxTarget::NextStep)
-        }))
-        .map(|_| message_id)
-        .map_err(|_| {
-            SubagentError::new(
-                "PARENT_UNAVAILABLE",
-                "direct parent is not live; the message was not delivered",
-            )
-        })
+        }));
+        if direct.is_ok() {
+            activation.lock().omit_closing_text = true;
+        }
+        direct
+            .map(|_| message_id)
+            .map_err(|_| {
+                SubagentError::new(
+                    "PARENT_UNAVAILABLE",
+                    "direct parent is not live; the message was not delivered",
+                )
+            })
     }
 
     /// Authorize one operation against the durable direct-parent lineage.
@@ -2041,7 +2094,7 @@ impl SubagentContinuationManager {
         activation: &Arc<parking_lot::Mutex<Activation>>,
         failure: Option<&str>,
     ) -> Option<Arc<dyn Agent>> {
-        let (announced, child_id, parent_session, parent_wake, terminal) = {
+        let (announced, child_id, parent_session, parent_wake, terminal, omit_closing_text) = {
             let activation = activation.lock();
             (
                 activation.announced && activation.notify_on_settlement,
@@ -2049,6 +2102,7 @@ impl SubagentContinuationManager {
                 activation.parent_session.clone(),
                 activation.parent_wake.clone(),
                 activation.observer.terminal(failure),
+                activation.omit_closing_text,
             )
         };
         if !announced {
@@ -2062,20 +2116,7 @@ impl SubagentContinuationManager {
             return None;
         }
         let summary = settlement_summary(&child_id, terminal.stop_reason);
-        let mut content = vec![ContentBlock::Text {
-            text: summary.clone(),
-        }];
-        match &terminal.output {
-            None => content.push(ContentBlock::Text {
-                text: "It left no closing message.".to_string(),
-            }),
-            Some(output) => {
-                content.push(ContentBlock::Text {
-                    text: "Its closing message:".to_string(),
-                });
-                content.extend(output.iter().cloned());
-            }
-        }
+        let mut content = settlement_content(&summary, terminal.output.as_deref(), omit_closing_text);
         let message = create_user_message(
             content,
             MessageSource::SubagentSettled {
@@ -2175,6 +2216,38 @@ fn accepted_request(agent: &Arc<dyn Agent>, source: &MessageSource) -> Option<Me
     }
 }
 
+/// The settlement notice content: the summary plus the child's closing text,
+/// or the omission note when the child's last message to the parent already
+/// carries it (the TS `createSettlementMessage`).
+fn settlement_content(
+    summary: &str,
+    output: Option<&[ContentBlock]>,
+    omit_closing_text: bool,
+) -> Vec<ContentBlock> {
+    let mut content = vec![ContentBlock::Text {
+        text: summary.to_string(),
+    }];
+    if omit_closing_text {
+        content.push(ContentBlock::Text {
+            text: "It sent you a message just before finishing, so its closing message is omitted."
+                .to_string(),
+        });
+        return content;
+    }
+    match output {
+        None => content.push(ContentBlock::Text {
+            text: "It left no closing message.".to_string(),
+        }),
+        Some(output) => {
+            content.push(ContentBlock::Text {
+                text: "Its closing message:".to_string(),
+            });
+            content.extend(output.iter().cloned());
+        }
+    }
+    content
+}
+
 /// One line telling a parent that a background child is finished and why.
 fn settlement_summary(child_id: &SessionId, stop_reason: SubagentStopReason) -> String {
     let subject = format!("Background subagent {child_id}");
@@ -2191,6 +2264,51 @@ fn settlement_summary(child_id: &SessionId, stop_reason: SubagentStopReason) -> 
 
 // Re-exported for the runtime's public continuable surface.
 pub use crate::types::SubagentResult as _SubagentResultAnchor;
+
+#[cfg(test)]
+mod settlement_content_tests {
+    use super::*;
+
+    #[test]
+    fn omitted_closing_text_replaces_the_closing_blocks() {
+        let content = settlement_content(
+            "child-1 completed.",
+            Some(&[
+                ContentBlock::Text {
+                    text: "final report".to_string(),
+                },
+            ]),
+            true,
+        );
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0].as_text(), Some("child-1 completed."));
+        assert_eq!(
+            content[1].as_text(),
+            Some("It sent you a message just before finishing, so its closing message is omitted.")
+        );
+    }
+
+    #[test]
+    fn kept_closing_text_carries_the_child_blocks() {
+        let content = settlement_content(
+            "child-1 completed.",
+            Some(&[ContentBlock::Text {
+                text: "final report".to_string(),
+            }]),
+            false,
+        );
+        assert_eq!(content.len(), 3);
+        assert_eq!(content[1].as_text(), Some("Its closing message:"));
+        assert_eq!(content[2].as_text(), Some("final report"));
+    }
+
+    #[test]
+    fn empty_closing_output_reports_no_closing_message() {
+        let content = settlement_content("child-1 completed.", None, false);
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[1].as_text(), Some("It left no closing message."));
+    }
+}
 
 #[cfg(test)]
 mod settlement_wait_tests {
