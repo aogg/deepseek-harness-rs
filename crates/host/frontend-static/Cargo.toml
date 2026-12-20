@@ -7,6 +7,7 @@ description = "SPA dist server over the webserver fallback seat. Rust port of @d
 
 [dependencies]
 axum = { workspace = true }
+base64 = "0.22"
 cordis = { path = "../../vendor/cordis" }
 dsh-host-webserver = { path = "../webserver" }
 dsh-invariants = { path = "../../util/invariants" }
@@ -14,6 +15,7 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 http = "1"
 serde_json = { workspace = true }
+sha1 = "0.10"
 tokio = { workspace = true }
 
 [dev-dependencies]

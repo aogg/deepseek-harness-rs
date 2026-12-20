@@ -4843,6 +4843,7 @@ fn compose_host_in_fiber(
         WebConfig {
             host: bind_host,
             port: bind_port,
+            websocket_compression: Default::default(),
         },
         connection_filter,
     ))

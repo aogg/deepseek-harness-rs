@@ -2568,6 +2568,7 @@ version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "cordis",
  "dsh-host-webserver",
@@ -2578,6 +2579,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "serde_json",
+ "sha1",
  "tokio",
 ]
 

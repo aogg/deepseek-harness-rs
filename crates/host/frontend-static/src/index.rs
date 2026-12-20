@@ -154,6 +154,19 @@ fn empty_response(status: StatusCode) -> WebResponse {
         .expect("static response")
 }
 
+/// Weak ETag from a SHA-1 of the exact file bytes, base64url-encoded (the TS
+/// `W/"${createHash('sha1')...digest('base64url')}"`). Weak because the
+/// transferred bytes can differ (gzip), so only revalidation is asserted.
+fn weak_etag(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    use sha1::{Digest, Sha1};
+    let digest = Sha1::digest(bytes);
+    format!(
+        "W/\"{}\"",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+    )
+}
+
 async fn serve_index_response(
     render_index: &(dyn Fn() -> BoxFuture<'static, Result<String, WebHandlerError>> + Send + Sync),
     is_head: bool,
@@ -163,9 +176,13 @@ async fn serve_index_response(
     } else {
         render_index().await?
     };
+    // The index body is dynamically rendered through the registered taps, so
+    // it carries no ETag (the TS renderIndex branch); `no-cache` keeps
+    // browsers from serving a stale shell between dist updates.
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime_for(Path::new("index.html")))
+        .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from(body))
         .expect("static response"))
 }
@@ -178,6 +195,7 @@ pub async fn serve_static(
     render_index: Arc<
         dyn Fn() -> BoxFuture<'static, Result<String, WebHandlerError>> + Send + Sync,
     >,
+    if_none_match: Option<&str>,
     is_head: bool,
 ) -> Result<WebResponse, WebHandlerError> {
     let Some(target) = resolve_static_target(dist_root, pathname) else {
@@ -188,10 +206,24 @@ pub async fn serve_static(
     }
     match tokio::fs::read(&target).await {
         Ok(bytes) => {
+            // Upstream 73931626be: non-index assets carry `no-cache` plus the
+            // weak ETag; a request whose `If-None-Match` equals the ETag gets
+            // an empty 304 instead of the bytes.
+            let etag = weak_etag(&bytes);
+            if if_none_match == Some(etag.as_str()) {
+                return Ok(Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::ETAG, etag)
+                    .body(Body::empty())
+                    .expect("static response"));
+            }
             let body = if is_head { Vec::new() } else { bytes };
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime_for(&target))
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header(header::ETAG, etag)
                 .body(Body::from(body))
                 .expect("static response"))
         }
@@ -241,6 +273,11 @@ pub fn apply(ctx: &Context, config: Config) -> Result<cordis::Disposer, String> 
                 return Ok(empty_response(StatusCode::METHOD_NOT_ALLOWED));
             }
             let pathname = decode_uri_path(request.uri().path())?;
+            let if_none_match = request
+                .headers()
+                .get(header::IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let render_server = handler_server.clone();
             let render_path = handler_index.clone();
             let render = Arc::new(move || render_index(&render_server, &render_path));
@@ -249,6 +286,7 @@ pub fn apply(ctx: &Context, config: Config) -> Result<cordis::Disposer, String> 
                 &handler_root,
                 &handler_index,
                 render,
+                if_none_match.as_deref(),
                 request.method() == Method::HEAD,
             )
             .await
@@ -296,7 +334,12 @@ impl Plugin for FrontendStaticPlugin {
 #[cfg(test)]
 mod tests {
     use super::mime_for;
-    use std::path::Path;
+    use super::{serve_static, weak_etag};
+    use futures::future::BoxFuture;
+    use http::header;
+    use dsh_host_webserver::WebHandlerError;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     #[test]
     fn skin_asset_extensions_use_browser_mime_types() {
@@ -308,5 +351,112 @@ mod tests {
         assert_eq!(mime_for(Path::new("art.jpg")), "image/jpeg");
         assert_eq!(mime_for(Path::new("art.jpeg")), "image/jpeg");
         assert_eq!(mime_for(Path::new("art.webp")), "image/webp");
+    }
+
+    fn temp_dist() -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "frontend-static-etag-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create dist");
+        root
+    }
+
+    fn render() -> Arc<
+        dyn Fn() -> BoxFuture<'static, Result<String, WebHandlerError>> + Send + Sync,
+    > {
+        Arc::new(|| {
+            Box::pin(async { Ok("<html>tapped</html>".to_string()) })
+                as BoxFuture<'static, Result<String, WebHandlerError>>
+        })
+    }
+
+    #[tokio::test]
+    async fn non_index_assets_carry_weak_etag_and_answer_304() {
+        let root = temp_dist();
+        std::fs::write(root.join("app.js"), b"console.log(1);").expect("write asset");
+        let index = root.join("index.html");
+        std::fs::write(&index, "<html></html>").expect("write index");
+
+        // First GET: 200 with the weak ETag and no-cache revalidation.
+        let response = serve_static(
+            "/app.js",
+            &root,
+            &index,
+            render(),
+            None,
+            false,
+        )
+        .await
+        .expect("serve asset");
+        assert_eq!(response.status(), 200);
+        let etag = response
+            .headers()
+            .get(header::ETAG)
+            .expect("asset carries an ETag")
+            .to_str()
+            .expect("ETag is ASCII")
+            .to_string();
+        assert!(etag.starts_with("W/\"") && etag.ends_with('"'), "weak form: {etag}");
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).expect("no-cache"),
+            "no-cache"
+        );
+
+        // Same bytes produce the same ETag; different bytes do not.
+        assert_eq!(weak_etag(b"console.log(1);"), etag);
+        assert_ne!(weak_etag(b"console.log(2);"), etag);
+
+        // A matching If-None-Match answers an empty 304 that still carries
+        // the revalidation headers.
+        let response = serve_static(
+            "/app.js",
+            &root,
+            &index,
+            render(),
+            Some(etag.as_str()),
+            false,
+        )
+        .await
+        .expect("serve conditional");
+        assert_eq!(response.status(), 304);
+        assert_eq!(
+            response.headers().get(header::ETAG).expect("304 etag"),
+            etag.as_str()
+        );
+
+        // The index body is dynamically rendered: no ETag, no 304.
+        let response = serve_static("/", &root, &index, render(), Some(etag.as_str()), false)
+            .await
+            .expect("serve index");
+        assert_eq!(response.status(), 200);
+        assert!(response.headers().get(header::ETAG).is_none());
+        assert_eq!(response.headers().get(header::CACHE_CONTROL), Some(&"no-cache".parse().expect("header value")));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn etag_mismatch_still_serves_the_bytes() {
+        let root = temp_dist();
+        std::fs::write(root.join("app.js"), b"console.log(1);").expect("write asset");
+        let index = root.join("index.html");
+        std::fs::write(&index, "<html></html>").expect("write index");
+        let response = serve_static(
+            "/app.js",
+            &root,
+            &index,
+            render(),
+            Some("W/\"stale\""),
+            false,
+        )
+        .await
+        .expect("serve asset");
+        assert_eq!(response.status(), 200);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

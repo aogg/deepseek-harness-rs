@@ -101,10 +101,26 @@ pub struct Config {
     pub host: Host,
     /// Listen port; zero requests an OS-assigned port.
     pub port: u16,
+    /// Remote-stream WebSocket compression (the upstream api-gateway
+    /// `websocketCompression`, default `none`). `deflate` records intent
+    /// only: tungstenite 0.29 has no permessage-deflate (RFC 7692) support,
+    /// so no extension is negotiated and the wire format stays unchanged;
+    /// enabling it never breaks a client.
+    pub websocket_compression: WebsocketCompression,
+}
+
+/// WebSocket compression negotiation modes (upstream `'none' | 'deflate'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebsocketCompression {
+    /// Negotiate no extension; frames stay uncompressed (the default).
+    #[default]
+    None,
+    /// Request permessage-deflate once the extension is implemented.
+    Deflate,
 }
 
 impl Config {
-    /// Parse the loader/JSON config shape (`{ host, port }`).
+    /// Parse the loader/JSON config shape (`{ host, port, websocketCompression? }`).
     pub fn from_value(value: &serde_json::Value) -> Result<Self, String> {
         let object = value
             .as_object()
@@ -125,7 +141,24 @@ impl Config {
                 "host-webserver: port must be a non-negative integer no greater than 65535"
                     .to_string()
             })?;
-        Ok(Self { host, port })
+        let websocket_compression = match object.get("websocketCompression") {
+            None => WebsocketCompression::default(),
+            Some(value) => match value.as_str() {
+                Some("none") => WebsocketCompression::None,
+                Some("deflate") => WebsocketCompression::Deflate,
+                _ => {
+                    return Err(
+                        "host-webserver: websocketCompression must be \"none\" or \"deflate\""
+                            .to_string(),
+                    );
+                }
+            },
+        };
+        Ok(Self {
+            host,
+            port,
+            websocket_compression,
+        })
     }
 
     fn from_arcvalue(value: &ArcValue) -> Result<Self, String> {
@@ -232,6 +265,9 @@ pub struct WebServer {
     connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
     upgrade_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     stopping: AtomicBool,
+    /// Warned once that `websocketCompression=deflate` is not implementable
+    /// on the pinned tungstenite (no RFC 7692 extension support).
+    websocket_compression_warned: AtomicBool,
     logger: cordis::Logger,
 }
 
@@ -266,6 +302,7 @@ impl WebServer {
             connections: Arc::new(Mutex::new(Vec::new())),
             upgrade_tasks: Arc::new(Mutex::new(Vec::new())),
             stopping: AtomicBool::new(false),
+            websocket_compression_warned: AtomicBool::new(false),
             logger: ctx.named_logger(Some(NAME)),
         })
     }
@@ -324,6 +361,11 @@ impl WebServer {
     /// The configured bind host literal.
     pub fn host(&self) -> &'static str {
         self.config.host.as_str()
+    }
+
+    /// The configured remote-stream WebSocket compression mode.
+    pub fn websocket_compression(&self) -> WebsocketCompression {
+        self.config.websocket_compression
     }
 
     /// Register a named route. Duplicate `(kind, path)` throws (route patterns
@@ -597,6 +639,19 @@ impl WebServer {
         if let Some(accept) = websocket_accept {
             builder = builder.header("sec-websocket-accept", accept);
         }
+        // The RFC 7692 extension is intentionally never negotiated: no
+        // `Sec-WebSocket-Extensions` response header means clients never send
+        // compressed frames, so the wire protocol is unchanged. `deflate`
+        // config records intent until the extension is implemented.
+        if self.config.websocket_compression == WebsocketCompression::Deflate
+            && !self
+                .websocket_compression_warned
+                .swap(true, Ordering::SeqCst)
+        {
+            self.logger.warn(vec![arc(format!(
+                "webServer: websocketCompression=deflate is configured, but permessage-deflate (RFC 7692) is not implemented by the pinned tungstenite; no extension is negotiated and frames stay uncompressed"
+            ))]);
+        }
         builder.body(Body::empty()).expect("static response")
     }
 
@@ -731,6 +786,30 @@ impl Plugin for WebServerPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn websocket_compression_config_defaults_to_none_and_validates_values() {
+        let config = Config::from_value(&serde_json::json!({"host": "127.0.0.1", "port": 3080}))
+            .expect("minimal config");
+        assert_eq!(config.websocket_compression, WebsocketCompression::None);
+        let config = Config::from_value(&serde_json::json!(
+            {"host": "127.0.0.1", "port": 3080, "websocketCompression": "deflate"}
+        ))
+        .expect("deflate config");
+        assert_eq!(config.websocket_compression, WebsocketCompression::Deflate);
+        let config = Config::from_value(&serde_json::json!(
+            {"host": "127.0.0.1", "port": 3080, "websocketCompression": "none"}
+        ))
+        .expect("explicit none");
+        assert_eq!(config.websocket_compression, WebsocketCompression::None);
+        assert!(
+            Config::from_value(&serde_json::json!(
+                {"host": "127.0.0.1", "port": 3080, "websocketCompression": "gzip"}
+            ))
+            .is_err(),
+            "unknown modes must be rejected"
+        );
+    }
 
     #[test]
     fn websocket_upgrade_config_preserves_hyper_handshake_bytes() {
