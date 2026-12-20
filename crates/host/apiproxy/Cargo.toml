@@ -15,6 +15,7 @@ dsh-agent-presets = { path = "../../preset/agent-presets" }
 dsh-attachment = { path = "../../attachment/attachment" }
 dsh-brand = { path = "../../util/brand" }
 dsh-typert-protocol = { path = "../../core/typert-protocol" }
+dsh-typert-gateway = { path = "../typert-gateway" }
 dsh-credentials = { path = "../../credentials/credentials" }
 dsh-commands = { path = "../../interaction/commands" }
 dsh-jobs = { path = "../../jobs/jobs" }

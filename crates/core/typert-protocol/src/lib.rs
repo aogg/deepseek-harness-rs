@@ -1,10 +1,12 @@
 //! Typert lookup provider registry: Rust port of the
 //! `@deepseek-ai/dsh-typert-protocol` subset the session store consumes.
 //!
-//! The full protocol (Remote decorators, registry contracts, codecs) belongs
-//! to the typert milestone. This crate delivers the pieces the core depends
-//! on today: the RPC segment grammar, the lookup failure wrapper, and the
-//! runtime lookup-provider registry that `dsh-session` registers into.
+//! The Remote half (descriptors, envelopes, failure vocabulary) now lives in
+//! [`remote`]; the lookup registry below stays the session-store contract.
+//! The remaining protocol surfaces (stream codecs, generated reflection)
+//! belong to later typert milestones.
+
+pub mod remote;
 
 use std::collections::HashMap;
 use std::sync::Arc;

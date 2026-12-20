@@ -1675,12 +1675,14 @@ version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "cordis",
+ "dsh-atomic-write",
  "dsh-cordis-include",
  "dsh-cordis-loader",
  "dsh-home-paths",
  "indexmap",
  "junction",
  "parking_lot",
+ "semver",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2366,6 +2368,8 @@ dependencies = [
  "dsh-tool-web",
  "dsh-tool-workflow",
  "dsh-tools",
+ "dsh-typert-gateway",
+ "dsh-typert-protocol",
  "dsh-user-approval",
  "dsh-user-questions",
  "dsh-web",
@@ -2460,6 +2464,7 @@ dependencies = [
  "dsh-tool-memory-local",
  "dsh-tool-todo",
  "dsh-tools",
+ "dsh-typert-gateway",
  "dsh-typert-protocol",
  "dsh-user-approval",
  "dsh-user-questions",
@@ -4350,6 +4355,19 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "dsh-typert-gateway"
+version = "0.1.0-rc.8"
+dependencies = [
+ "dsh-typert-protocol",
+ "futures",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

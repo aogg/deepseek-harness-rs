@@ -37,6 +37,7 @@ use crate::api::rpc::{
     RpcErrorBody, RpcId, RpcMessage, RpcReceipt, RpcReceiptReason, RpcRequest, RpcResponse,
     RpcResult, ServerRequest, ServerRequestType, WireRpcResult, rpc_id,
 };
+use dsh_typert_gateway::RemoteOutcome;
 
 /// The response body: plain bytes or a byte stream. A streaming body may carry
 /// one JSON response or an SSE channel; content-type distinguishes the protocol.
@@ -111,6 +112,15 @@ pub trait ApiProxyCarrier: Send + Sync {
 
     /// The host-only session download (GET/HEAD /api/session.export).
     async fn session_log(&self, query: SessionLogQuery, signal: AbortSignal) -> DownloadResponse;
+
+    /// The Typert Remote gateway registry (5.1): consulted for endpoints
+    /// outside the legacy table. Carriers without a gateway answer `None`
+    /// and keep the plain 404.
+    fn typert_registry(
+        &self,
+    ) -> Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
+        None
+    }
 }
 
 /// Clonable, abortable cancellation flag standing in for the TS
@@ -594,7 +604,16 @@ impl FetchHandler {
             return receipt_response(receipt);
         }
 
-        let Some(method) = method_for(path.strip_prefix("/api/").unwrap_or_default()) else {
+        let stripped = path.strip_prefix("/api/").unwrap_or_default();
+        let Some(method) = method_for(stripped) else {
+            // Legacy table missed: fall through to the Typert Remote
+            // gateway (5.1). No registry, or no live endpoint, keeps the
+            // carrier's plain 404.
+            if let Some(registry) = self.api.typert_registry() {
+                if registry.has_seen(stripped) {
+                    return remote_response(&registry, stripped, body).await;
+                }
+            }
             return text_response(StatusCode::NOT_FOUND, "not found");
         };
 
@@ -649,10 +668,58 @@ impl FetchHandler {
     }
 }
 
+/// Serve one Typert Remote unary call over the HTTP carrier (5.1). The
+/// body is the shared request envelope (`{namespace, method, args}`) or a
+/// bare args object; the answer is the shared `RemoteResult` envelope with
+/// the request's `rpcId` echoed. Status stays 200 — business failures ride
+/// the error branch, like every other RPC answer.
+async fn remote_response(
+    registry: &std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>,
+    endpoint: &str,
+    body: serde_json::Value,
+) -> CarrierResponse {
+    let correlation = body
+        .get("rpcId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let outcome = match dsh_typert_protocol::remote::remote_args_of(&body) {
+        Ok(args) => registry.dispatch(endpoint, args, None).await,
+        Err(error) => RemoteOutcome::fail(error),
+    };
+    let mut message = serde_json::Map::new();
+    if let Some(id) = correlation {
+        message.insert("rpcId".into(), serde_json::Value::String(id));
+    }
+    match outcome {
+        RemoteOutcome::Ok { value, .. } => {
+            message.insert("ok".into(), serde_json::Value::Bool(true));
+            message.insert("value".into(), value);
+        }
+        RemoteOutcome::Err { error, .. } => {
+            message.insert("ok".into(), serde_json::Value::Bool(false));
+            message.insert(
+                "error".into(),
+                serde_json::to_value(&error).unwrap_or_else(|_| serde_json::json!({})),
+            );
+        }
+    }
+    json_body_response(serde_json::Value::Object(message))
+}
+
+/// One JSON body with the shared carrier headers.
+fn json_body_response(value: serde_json::Value) -> CarrierResponse {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::Bytes(
+            value.to_string().into_bytes(),
+        ))
+        .expect("remote response")
+}
+
 /// The carrier receipt is NOT an `RpcMessage` — it answers as its own
 /// plain JSON shape (TS `Response.json(await api.respond(...))`).
-fn receipt_response(receipt: RpcReceipt) -> CarrierResponse {
-    let bytes = serde_json::to_vec(&receipt).expect("receipts serialize");
+fn receipt_response(receipt: RpcReceipt) -> CarrierResponse {    let bytes = serde_json::to_vec(&receipt).expect("receipts serialize");
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")

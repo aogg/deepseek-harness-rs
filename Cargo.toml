@@ -55,6 +55,7 @@ members = [
   "crates/host/directory-picker-native",
   "crates/host/plugin-inventory",
   "crates/host/apiproxy",
+  "crates/host/typert-gateway",
   "crates/host/dsh-cli",
   "crates/host/dsh-launcher",
   # "crates/app/*",

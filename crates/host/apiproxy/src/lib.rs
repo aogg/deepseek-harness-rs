@@ -21,6 +21,7 @@ mod queue_projection;
 mod remote_payload;
 pub mod session_export;
 pub mod skill_lifecycle;
+mod typert_bridge;
 mod workspace_git;
 
 pub use agent_lookup::{

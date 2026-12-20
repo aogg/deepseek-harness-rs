@@ -818,6 +818,10 @@ mod session_list_compatibility_tests;
 mod cold_resume_archive_tests;
 
 #[cfg(test)]
+#[path = "typert_remote_api_tests.rs"]
+mod typert_remote_api_tests;
+
+#[cfg(test)]
 mod idle_retirement_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1691,6 +1695,11 @@ pub struct ApiProxyService {
     pending_subagent_prompts: crate::pending_subagent_prompts::PendingPromptAdmissions,
     pending_session_prompts: crate::pending_subagent_prompts::PendingPromptAdmissions,
     cancelled_requests: Arc<crate::cancelled_requests::CancelledRequests>,
+    /// Typert Remote gateway registry (5.1): `None` until
+    /// `typert_bridge::install_remote` binds it, so contract-layer
+    /// constructions keep working unchanged.
+    pub(crate) typert:
+        parking_lot::Mutex<Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>>>,
 }
 
 impl cordis::Service for ApiProxyService {
@@ -1830,8 +1839,10 @@ impl ApiProxyService {
             pending_subagent_prompts: Default::default(),
             pending_session_prompts: Default::default(),
             cancelled_requests,
+            typert: parking_lot::Mutex::new(None),
         });
         ctx.register_service(service.clone());
+        crate::typert_bridge::install_remote(&service);
         interactions.activate(ctx);
         for (label, event) in [
             (
@@ -1878,6 +1889,15 @@ impl ApiProxyService {
             );
         }
         service
+    }
+
+    /// The Typert Remote gateway registry, when the composition layer
+    /// installed it (`typert_bridge::install_remote`). The fetch carrier
+    /// consults it for endpoints outside the legacy table.
+    pub fn typert_registry(
+        &self,
+    ) -> Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
+        self.typert.lock().clone()
     }
 
     fn directory_picker(&self) -> Option<Arc<dyn DirectoryPicker>> {
@@ -8440,6 +8460,12 @@ fn not_wired<T>(rpc_id: RpcId, method: &str) -> RpcResponse<T> {
 
 #[async_trait]
 impl ApiProxyCarrier for ApiProxyService {
+    fn typert_registry(
+        &self,
+    ) -> Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
+        self.typert.lock().clone()
+    }
+
     async fn invoke(
         &self,
         method: &str,
