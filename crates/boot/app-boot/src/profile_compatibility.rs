@@ -220,7 +220,7 @@ pub async fn set_profile_version_exemption(
         ));
     }
     let filename = profile_dir.join(PROFILE_COMPATIBILITY_FILENAME);
-    dsh_atomic_write::with_file_lock(
+    let outcome = dsh_atomic_write::with_file_lock(
         &filename,
         rewrite_exemptions(
             profile_dir,
@@ -232,6 +232,11 @@ pub async fn set_profile_version_exemption(
     )
     .await
     .map_err(|error| error.to_string())?;
+    // `with_file_lock` yields the locked body's own Result; dropping it made
+    // every in-lock refusal (unrewritable compatibility.json) and write
+    // failure surface as success. The official checker throws from inside
+    // the lock, so the caller must see the same failures.
+    outcome?;
     Ok(())
 }
 
