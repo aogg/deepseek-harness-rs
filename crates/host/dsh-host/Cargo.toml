@@ -68,6 +68,8 @@ dsh-tool-str-replace-editor = { path = "../../fs/tool-str-replace-editor" }
 dsh-tool-fs = { path = "../../fs/tool-fs" }
 dsh-tool-fs-search = { path = "../../fs/tool-fs-search" }
 dsh-host-apiproxy = { path = "../apiproxy" }
+dsh-typert-gateway = { path = "../typert-gateway" }
+dsh-typert-protocol = { path = "../../core/typert-protocol" }
 dsh-host-directory-picker-browse = { path = "../directory-picker-browse" }
 dsh-host-directory-picker-auto = { path = "../directory-picker-auto" }
 dsh-host-directory-picker-native = { path = "../directory-picker-native" }

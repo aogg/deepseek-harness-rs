@@ -56,7 +56,7 @@ pub(super) struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
 }
-struct Operation {
+pub(super) struct Operation {
     state: Mutex<Status>,
     cancelled: AtomicBool,
     done: tokio::sync::watch::Sender<bool>,
@@ -98,8 +98,8 @@ impl Drop for WaitGuard {
         }
     }
 }
-type Runner = Arc<dyn Fn(Arc<Operation>) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
-struct State {
+pub(super) type Runner =
+    Arc<dyn Fn(Arc<Operation>) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;struct State {
     disposing: bool,
     active: Option<Arc<Operation>>,
     history: VecDeque<Arc<Operation>>,
@@ -302,7 +302,7 @@ impl Manager {
         );
         own
     }
-    fn with_runner(home: PathBuf, profile: String, runner: Runner) -> Arc<Self> {
+    pub(super) fn with_runner(home: PathBuf, profile: String, runner: Runner) -> Arc<Self> {
         let directory = home.join("plugin-operations").join(&profile);
         let profile = home.join("profiles").join(profile);
         let recovery = Profile::open(&profile).map(drop);
@@ -599,7 +599,34 @@ impl Manager {
             let _ = done.wait_for(|done| *done).await;
         }
     }
-    async fn execute_enablement(
+    /// Look up one history operation by id (remote service surface).
+    pub(super) fn operation_by_id(&self, id: &str) -> Option<Arc<Operation>> {
+        self.state
+            .lock()
+            .history
+            .iter()
+            .find(|operation| operation.state.lock().operation_id == id)
+            .cloned()
+    }
+    /// Wait until one operation settles and project its terminal status;
+    /// `Err` carries the operation's failure text (remote service surface).
+    pub(super) async fn wait_settled(
+        &self,
+        operation: &Arc<Operation>,
+    ) -> Result<Status, String> {
+        let mut done = operation.done.subscribe();
+        done.wait_for(|done| *done)
+            .await
+            .map_err(|_| "插件操作未完成".to_string())?;
+        let status = operation.state.lock().clone();
+        if status.phase != "succeeded" {
+            return Err(status
+                .error
+                .unwrap_or_else(|| "插件操作已取消".into()));
+        }
+        Ok(status)
+    }
+    pub(super) async fn execute_enablement(
         self: &Arc<Self>,
         entry: String,
         enabled: bool,
