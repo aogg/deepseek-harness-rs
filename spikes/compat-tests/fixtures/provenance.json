@@ -1,0 +1,152 @@
+{
+  "copied": [
+    "official-npm/package-json/client-ui-cordis.json",
+    "official-npm/package-json/cordis-client-runner.json",
+    "official-npm/package-json/plugin-manager.json",
+    "official-npm/package-json/schedule-bundle.json",
+    "official-npm/package-json/tool-cordis.json",
+    "official-npm/patches/schedule-bundle.cordis.patch.yml",
+    "official-npm/tree/dsh-client-ui-cordis/",
+    "official-npm/tree/dsh-cordis-client-runner/",
+    "official-npm/tree/dsh-experimental-schedule-bundle/",
+    "official-npm/tree/dsh-plugin-manager/",
+    "official-npm/tree/dsh-tool-cordis/",
+    "official-repo/package-json/alpha4-base-bundle.json",
+    "official-repo/package-json/alpha4-plugin-manager.json",
+    "official-repo/package-json/cordis-client-runner.json",
+    "official-repo/package-json/feishu.json",
+    "official-repo/package-json/frame-forwarding.json",
+    "official-repo/package-json/plugin-manager.json",
+    "official-repo/package-json/session-telemetry-otel.json",
+    "official-repo/package-json/shared-texture.json",
+    "official-repo/package-json/subagent-codex.json",
+    "official-repo/package-json/tool-cordis.json",
+    "official-repo/package-json/ui-cordis.json",
+    "official-repo/patches/alpha4-auto-review.cordis.patch.yml",
+    "official-repo/patches/alpha4-base.cordis.patch.yml",
+    "official-repo/patches/alpha4-feishu.cordis.patch.yml",
+    "official-repo/patches/alpha4-headless.cordis.patch.yml",
+    "official-repo/patches/alpha4-session-search.cordis.patch.yml",
+    "official-repo/patches/alpha4-subagent-codex.cordis.patch.yml",
+    "official-repo/patches/alpha4-web-app.cordis.patch.yml"
+  ],
+  "files": {
+    "official-npm/package-json/client-ui-cordis.json": {
+      "bytes": "2178",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-client-ui-cordis/package.json"
+    },
+    "official-npm/package-json/cordis-client-runner.json": {
+      "bytes": "1752",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-cordis-client-runner/package.json"
+    },
+    "official-npm/package-json/plugin-manager.json": {
+      "bytes": "3422",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-plugin-manager/package.json"
+    },
+    "official-npm/package-json/schedule-bundle.json": {
+      "bytes": "1394",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-experimental-schedule-bundle/package.json"
+    },
+    "official-npm/package-json/tool-cordis.json": {
+      "bytes": "1597",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tool-cordis/package.json"
+    },
+    "official-npm/patches/schedule-bundle.cordis.patch.yml": {
+      "bytes": "639",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-experimental-schedule-bundle/cordis.patch.yml"
+    },
+    "official-npm/tree/dsh-client-ui-cordis/": {
+      "files": "22",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-client-ui-cordis"
+    },
+    "official-npm/tree/dsh-cordis-client-runner/": {
+      "files": "18",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-cordis-client-runner"
+    },
+    "official-npm/tree/dsh-experimental-schedule-bundle/": {
+      "files": "11",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-experimental-schedule-bundle"
+    },
+    "official-npm/tree/dsh-plugin-manager/": {
+      "files": "34",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-plugin-manager"
+    },
+    "official-npm/tree/dsh-tool-cordis/": {
+      "files": "18",
+      "source": "/usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tool-cordis"
+    },
+    "official-repo/package-json/alpha4-base-bundle.json": {
+      "bytes": "6744",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/bundle/base/package.json"
+    },
+    "official-repo/package-json/alpha4-plugin-manager.json": {
+      "bytes": "4855",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/boot/plugin-manager/package.json"
+    },
+    "official-repo/package-json/cordis-client-runner.json": {
+      "bytes": "1970",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/extensions/cordis-client-runner/package.json"
+    },
+    "official-repo/package-json/feishu.json": {
+      "bytes": "1997",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/connector/feishu/package.json"
+    },
+    "official-repo/package-json/frame-forwarding.json": {
+      "bytes": "2276",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/shared-texture/frame-forwarding/package.json"
+    },
+    "official-repo/package-json/plugin-manager.json": {
+      "bytes": "4852",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/boot/plugin-manager/package.json"
+    },
+    "official-repo/package-json/session-telemetry-otel.json": {
+      "bytes": "2674",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/session/session-telemetry-otel/package.json"
+    },
+    "official-repo/package-json/shared-texture.json": {
+      "bytes": "1346",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/shared-texture/shared-texture/package.json"
+    },
+    "official-repo/package-json/subagent-codex.json": {
+      "bytes": "2646",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/subagent/subagent-codex/package.json"
+    },
+    "official-repo/package-json/tool-cordis.json": {
+      "bytes": "1447",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/extensions/tool-cordis/package.json"
+    },
+    "official-repo/package-json/ui-cordis.json": {
+      "bytes": "2393",
+      "source": "/code/www/tmp/dsh-verify/deepseek-harness/packages/extensions/ui-cordis/package.json"
+    },
+    "official-repo/patches/alpha4-auto-review.cordis.patch.yml": {
+      "bytes": "88",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/experimental/auto-review/cordis.patch.yml"
+    },
+    "official-repo/patches/alpha4-base.cordis.patch.yml": {
+      "bytes": "22817",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/bundle/base/cordis.patch.yml"
+    },
+    "official-repo/patches/alpha4-feishu.cordis.patch.yml": {
+      "bytes": "65",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/connector/feishu/cordis.patch.yml"
+    },
+    "official-repo/patches/alpha4-headless.cordis.patch.yml": {
+      "bytes": "1712",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/bundle/headless/cordis.patch.yml"
+    },
+    "official-repo/patches/alpha4-session-search.cordis.patch.yml": {
+      "bytes": "419",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/experimental/session-search/cordis.patch.yml"
+    },
+    "official-repo/patches/alpha4-subagent-codex.cordis.patch.yml": {
+      "bytes": "262",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/subagent/subagent-codex/cordis.patch.yml"
+    },
+    "official-repo/patches/alpha4-web-app.cordis.patch.yml": {
+      "bytes": "27439",
+      "source": "/code/www/tmp/dsh-verify/dsh-v0.2.3-alpha.4/packages/bundle/web-app/cordis.patch.yml"
+    }
+  },
+  "note": "Copied by spikes/compat-tests/fetch_fixtures.py; official sources are read-only references"
+}
