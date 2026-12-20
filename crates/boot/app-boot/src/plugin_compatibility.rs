@@ -134,7 +134,6 @@ fn compare_bounds(left: &Bound, right: &Bound) -> std::cmp::Ordering {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RangeOp {
     Exact,
-    NotEqual,
     Gt,
     GtEq,
     Lt,
@@ -158,22 +157,88 @@ pub(crate) fn parse_range(range: &str) -> Result<Vec<Vec<RangeComparator>>, Stri
 
 fn parse_and_group(group: &str) -> Result<Vec<RangeComparator>, String> {
     let mut comparators = Vec::new();
-    // Hyphen ranges: `1.2.3 - 2.3.4` (npm allows loose separators; the
-    // official manifests use the tight form, which is all we accept).
+    // Hyphen ranges: `1.2.3 - 2.3.4`, desugared exactly like the official
+    // `hyphenReplace` with `includePrerelease`:
+    // from `>=A-0` (plain full), `>=A` (full with a prerelease),
+    // `>=M.0.0-0` / `>=M.m.0-0` (partials); to partials and plain fulls
+    // become `<next-0`, fulls with a prerelease stay inclusive.
     if let Some((lower, upper)) = group.split_once(" - ") {
-        let lower = parse_partial(lower.trim())?;
-        let upper = parse_partial(upper.trim())?;
-        comparators.push(RangeComparator {
-            op: RangeOp::GtEq,
-            bound: lower.0,
-        });
-        comparators.push(upper_bound_comparator(upper.0, upper.1));
+        let (bound, wildcard) = parse_partial(lower.trim())?;
+        let lower = match (bound, wildcard) {
+            (None, _) | (Some(_), WildcardLevel::Any) => None,
+            // Partials and plain fulls get `-0` (the lowest prerelease).
+            (Some(bound), WildcardLevel::Minor)
+            | (Some(bound), WildcardLevel::Patch) => Some(RangeComparator {
+                op: RangeOp::GtEq,
+                bound: Some(with_zero_pre(bound)),
+            }),
+            (Some(bound), WildcardLevel::None) if bound.pre.is_empty() => {
+                Some(RangeComparator {
+                    op: RangeOp::GtEq,
+                    bound: Some(with_zero_pre(bound)),
+                })
+            }
+            // A full bound carrying its own prerelease stays plain.
+            (Some(bound), WildcardLevel::None) => Some(RangeComparator {
+                op: RangeOp::GtEq,
+                bound: Some(bound),
+            }),
+        };
+        comparators.extend(lower);
+        let (bound, wildcard) = parse_partial(upper.trim())?;
+        // (Some(_), WildcardLevel::Any) is unreachable from `parse_partial`
+        // (`*`/`x` always map to None); `None` arms make both matches total.
+        let upper = match (bound, wildcard) {
+            (None, _) | (Some(_), WildcardLevel::Any) => None,
+            (Some(bound), WildcardLevel::Minor) => Some(RangeComparator {
+                op: RangeOp::Lt,
+                bound: Some(with_zero_pre(Bound {
+                    major: bound.major + 1,
+                    minor: 0,
+                    patch: 0,
+                    pre: Vec::new(),
+                })),
+            }),
+            (Some(bound), WildcardLevel::Patch) => Some(RangeComparator {
+                op: RangeOp::Lt,
+                bound: Some(with_zero_pre(Bound {
+                    major: bound.major,
+                    minor: bound.minor + 1,
+                    patch: 0,
+                    pre: Vec::new(),
+                })),
+            }),
+            (Some(bound), WildcardLevel::None)
+                if bound.pre.is_empty() =>
+            {
+                Some(RangeComparator {
+                    op: RangeOp::Lt,
+                    bound: Some(with_zero_pre(Bound {
+                        patch: bound.patch + 1,
+                        ..bound
+                    })),
+                })
+            }
+            (Some(bound), WildcardLevel::None) => Some(RangeComparator {
+                op: RangeOp::LtEq,
+                bound: Some(bound),
+            }),
+        };
+        comparators.extend(upper);
         return Ok(comparators);
     }
     for token in group.split_whitespace() {
         comparators.extend(parse_comparator(token)?);
     }
     Ok(comparators)
+}
+
+/// `bound-0`: the lowest prerelease of the same release, the shape the
+/// official desugar gives every wildcard-implied bound under
+/// `includePrerelease` (semver 7.8.5 `includePrerelease` rewiring).
+fn with_zero_pre(mut bound: Bound) -> Bound {
+    bound.pre = vec![PreId::Num(0)];
+    bound
 }
 
 type Partial = (Option<Bound>, WildcardLevel);
@@ -246,14 +311,23 @@ fn normalize_wildcard(text: &str) -> Option<&str> {
     }
 }
 
-/// Desugar one operator token into comparators (x-ranges become bounds).
+/// Desugar one operator token into comparators, mirroring the official
+/// semver 7.8.5 desugar under `includePrerelease: true` (verified against
+/// the installed package the official checker uses):
+///
+/// - wildcard-implied bounds carry the `-0` prerelease marker
+///   (`with_zero_pre`), so a prerelease of the next version is excluded
+///   exactly like npm (`0.1.x` admits `0.1.0-beta` but not `0.2.0-rc.1`);
+/// - caret/tilde upper bounds become `<next-0`;
+/// - operators over wildcards rewrite like the official `replaceXRange`
+///   (`>1.2` -> `>=1.3.0-0`, `<1.2` -> `<1.2.0-0`, `<=1.2` -> `<1.3.0-0`);
+/// - `!=` is not npm range grammar: the official `semver.satisfies` fails
+///   closed on it, so it is a parse error here too (recorded as unmet).
 fn parse_comparator(token: &str) -> Result<Vec<RangeComparator>, String> {
     let (op_text, rest) = if let Some(rest) = token.strip_prefix(">=") {
         (">=", rest)
     } else if let Some(rest) = token.strip_prefix("<=") {
         ("<=", rest)
-    } else if let Some(rest) = token.strip_prefix("!=") {
-        ("!=", rest)
     } else if let Some(rest) = token.strip_prefix('>') {
         (">", rest)
     } else if let Some(rest) = token.strip_prefix('<') {
@@ -264,6 +338,10 @@ fn parse_comparator(token: &str) -> Result<Vec<RangeComparator>, String> {
         ("~", rest)
     } else if let Some(rest) = token.strip_prefix('=') {
         ("=", rest)
+    } else if token.starts_with("!=") {
+        return Err(format!(
+            "invalid range comparator: {token:?} (npm range grammar has no != operator)"
+        ));
     } else {
         ("", token)
     };
@@ -274,22 +352,62 @@ fn parse_comparator(token: &str) -> Result<Vec<RangeComparator>, String> {
         _ => {}
     }
     match (op_text, bound, wildcard) {
-        // Bare exact with wildcards = x-range bounds (npm desugaring).
-        ("", None, _) => Ok(Vec::new()),
-        ("", Some(bound), WildcardLevel::None) => Ok(vec![RangeComparator {
-            op: RangeOp::Exact,
-            bound: Some(bound),
-        }]),
-        ("", Some(bound), _) => Ok(vec![
+        // Bare `*` / `=*` admit everything.
+        ("", None, _) | ("=", None, _) => Ok(Vec::new()),
+        // Bare exact with wildcards = x-range bounds (official desugar:
+        // both sides carry the `-0` prerelease marker).
+        ("", Some(bound), WildcardLevel::None) | ("=", Some(bound), WildcardLevel::None) => Ok(
+            vec![RangeComparator {
+                op: RangeOp::Exact,
+                bound: Some(bound),
+            }],
+        ),
+        ("", Some(bound), level) | ("=", Some(bound), level) => Ok(vec![
             RangeComparator {
                 op: RangeOp::GtEq,
-                bound: Some(bound.clone()),
+                bound: Some(with_zero_pre(bound.clone())),
             },
             RangeComparator {
                 op: RangeOp::Lt,
-                bound: Some(exclusive_next(bound, wildcard)),
+                bound: Some(with_zero_pre(exclusive_next(bound, level))),
             },
         ]),
+        // Operators over wildcards rewrite per official `replaceXRange`:
+        // `>1.2` -> `>=1.3.0-0`, `<=1.2` -> `<1.3.0-0`, `<1.2` -> `<1.2.0-0`,
+        // `>=1.2` -> `>=1.2.0-0`. (`parse_partial` never yields
+        // (Some(_), Any); those arms exist for exhaustiveness.)
+        (">=", Some(bound), WildcardLevel::Minor)
+        | (">=", Some(bound), WildcardLevel::Patch) => Ok(vec![RangeComparator {
+            op: RangeOp::GtEq,
+            bound: Some(with_zero_pre(bound)),
+        }]),
+        (">=", Some(_), WildcardLevel::Any) => Ok(Vec::new()),
+        (">", Some(bound), WildcardLevel::Minor) => Ok(vec![RangeComparator {
+            op: RangeOp::GtEq,
+            bound: Some(with_zero_pre(exclusive_next(bound, WildcardLevel::Minor))),
+        }]),
+        (">", Some(bound), WildcardLevel::Patch) => Ok(vec![RangeComparator {
+            op: RangeOp::GtEq,
+            bound: Some(with_zero_pre(exclusive_next(bound, WildcardLevel::Patch))),
+        }]),
+        (">", Some(_), WildcardLevel::Any) => Ok(Vec::new()),
+        ("<", Some(bound), WildcardLevel::Minor) | ("<", Some(bound), WildcardLevel::Patch) => {
+            Ok(vec![RangeComparator {
+                op: RangeOp::Lt,
+                bound: Some(with_zero_pre(bound)),
+            }])
+        }
+        ("<", Some(_), WildcardLevel::Any) => Ok(Vec::new()),
+        ("<=", Some(bound), WildcardLevel::Minor) => Ok(vec![RangeComparator {
+            op: RangeOp::Lt,
+            bound: Some(with_zero_pre(exclusive_next(bound, WildcardLevel::Minor))),
+        }]),
+        ("<=", Some(bound), WildcardLevel::Patch) => Ok(vec![RangeComparator {
+            op: RangeOp::Lt,
+            bound: Some(with_zero_pre(exclusive_next(bound, WildcardLevel::Patch))),
+        }]),
+        ("<=", Some(_), WildcardLevel::Any) => Ok(Vec::new()),
+        // Operators over full versions stay plain comparators.
         (">=", bound, _) => Ok(vec![RangeComparator {
             op: RangeOp::GtEq,
             bound,
@@ -306,46 +424,7 @@ fn parse_comparator(token: &str) -> Result<Vec<RangeComparator>, String> {
             op: RangeOp::Lt,
             bound,
         }]),
-        ("!=", Some(bound), _) => Ok(vec![RangeComparator {
-            op: RangeOp::NotEqual,
-            bound: Some(bound),
-        }]),
-        ("!=", None, _) => Ok(Vec::new()),
-        ("=", Some(bound), WildcardLevel::None) => Ok(vec![RangeComparator {
-            op: RangeOp::Exact,
-            bound: Some(bound),
-        }]),
-        ("=", Some(bound), _) => Ok(vec![
-            RangeComparator {
-                op: RangeOp::GtEq,
-                bound: Some(bound.clone()),
-            },
-            RangeComparator {
-                op: RangeOp::Lt,
-                bound: Some(exclusive_next(bound, wildcard)),
-            },
-        ]),
-        ("=", None, _) => Ok(Vec::new()),
         (other, _, _) => Err(format!("unsupported range operator: {other:?}")),
-    }
-}
-
-/// The half-open upper bound an x-range or hyphen range implies.
-fn upper_bound_comparator(
-    bound: Option<Bound>,
-    level: WildcardLevel,
-) -> RangeComparator {
-    match (bound, level) {
-        (Some(bound), WildcardLevel::None) => RangeComparator {
-            op: RangeOp::LtEq,
-            bound: Some(bound),
-        },
-        // `a - 2.x` / open upper: npm treats hyphen upper partials as
-        // inclusive wildcards, which reduce to unbounded here.
-        (bound, _) => RangeComparator {
-            op: RangeOp::Lt,
-            bound: bound.map(|value| exclusive_next(value, WildcardLevel::Minor)),
-        },
     }
 }
 
@@ -371,35 +450,47 @@ fn exclusive_next(bound: Bound, level: WildcardLevel) -> Bound {
     }
 }
 
-/// npm caret desugaring (`^M.m.p`).
+/// npm caret desugaring (`^M.m.p`) under `includePrerelease`: the lower
+/// bound is plain for full versions (`>=M.m.p`, prereleases of the floor
+/// included via the plain compare) and `-0`-marked for partials
+/// (`>=M.m.0-0`); every upper bound is the next version's release with the
+/// `-0` marker (`<next-0`), so prereleases of the NEXT version are
+/// excluded while prereleases of the floor/inside versions participate.
 fn caret_comparators(bound: Option<Bound>, wildcard: WildcardLevel) -> Vec<RangeComparator> {
     let Some(bound) = bound else {
         return Vec::new();
     };
     let upper = match (wildcard, bound.major, bound.minor) {
-        // ^0 with no minor: <1.0.0
         (WildcardLevel::Minor, 0, _) => Bound { major: 1, minor: 0, patch: 0, pre: Vec::new() },
         (WildcardLevel::Minor, major, _) => Bound { major: major + 1, minor: 0, patch: 0, pre: Vec::new() },
-        (WildcardLevel::Patch, major, minor) if major == 0 => Bound { major: 0, minor: minor + 1, patch: 0, pre: Vec::new() },
+        (WildcardLevel::Patch, 0, minor) => Bound { major: 0, minor: minor + 1, patch: 0, pre: Vec::new() },
         (WildcardLevel::Patch, major, _) => Bound { major: major + 1, minor: 0, patch: 0, pre: Vec::new() },
         (WildcardLevel::None, 0, 0) => Bound { major: 0, minor: 0, patch: bound.patch + 1, pre: Vec::new() },
         (WildcardLevel::None, 0, minor) => Bound { major: 0, minor: minor + 1, patch: 0, pre: Vec::new() },
         (WildcardLevel::None, major, _) => Bound { major: major + 1, minor: 0, patch: 0, pre: Vec::new() },
         (WildcardLevel::Any, _, _) => return Vec::new(),
     };
+    let lower = if matches!(wildcard, WildcardLevel::None) {
+        bound
+    } else {
+        // Partial caret floors carry `-0` (official `>=${M}.${m}.0${z}`).
+        with_zero_pre(bound)
+    };
     vec![
         RangeComparator {
             op: RangeOp::GtEq,
-            bound: Some(bound),
+            bound: Some(lower),
         },
         RangeComparator {
             op: RangeOp::Lt,
-            bound: Some(upper),
+            bound: Some(with_zero_pre(upper)),
         },
     ]
 }
 
-/// npm tilde desugaring (`~M.m.p`).
+/// npm tilde desugaring (`~M.m.p`) under `includePrerelease`: same
+/// `-0` discipline as the caret (`~1.2.3` -> `>=1.2.3 <1.3.0-0`,
+/// `~1.2` -> `>=1.2.0-0 <1.3.0-0`, `~1` -> `>=1.0.0-0 <2.0.0-0`).
 fn tilde_comparators(bound: Option<Bound>, wildcard: WildcardLevel) -> Vec<RangeComparator> {
     let Some(bound) = bound else {
         return Vec::new();
@@ -409,7 +500,7 @@ fn tilde_comparators(bound: Option<Bound>, wildcard: WildcardLevel) -> Vec<Range
             minor: bound.minor + 1,
             patch: 0,
             pre: Vec::new(),
-            ..bound
+            ..bound.clone()
         },
         WildcardLevel::Minor | WildcardLevel::Any => Bound {
             major: bound.major + 1,
@@ -418,14 +509,19 @@ fn tilde_comparators(bound: Option<Bound>, wildcard: WildcardLevel) -> Vec<Range
             pre: Vec::new(),
         },
     };
+    let lower = if matches!(wildcard, WildcardLevel::None) {
+        bound
+    } else {
+        with_zero_pre(bound)
+    };
     vec![
         RangeComparator {
             op: RangeOp::GtEq,
-            bound: Some(bound),
+            bound: Some(lower),
         },
         RangeComparator {
             op: RangeOp::Lt,
-            bound: Some(upper),
+            bound: Some(with_zero_pre(upper)),
         },
     ]
 }
@@ -433,13 +529,22 @@ fn tilde_comparators(bound: Option<Bound>, wildcard: WildcardLevel) -> Vec<Range
 /// npm `satisfies(version, range, { includePrerelease: true })`: prerelease
 /// runtime versions participate through the ordinary precedence compare,
 /// with no extra exclusion rule.
+///
+/// Ranges outside the supported npm grammar fail closed (`Ok(false)`,
+/// unmet) exactly like `semver.satisfies`, which returns `false` for
+/// ranges it cannot parse — it never throws. The official spec pins this
+/// as "fails closed for an incompatible or malformed range"; erroring the
+/// whole preflight would diverge (verified against the official semver
+/// 7.8.5 on `broken`, `workspace:*`, `file:`, `npm:` forms).
 pub fn satisfies_range(runtime: &Version, range: &str) -> Result<bool, String> {
     let trimmed = range.trim();
     if trimmed.is_empty() {
         // The official checker treats an empty range as unmet.
         return Ok(false);
     }
-    let groups = parse_range(trimmed)?;
+    let Ok(groups) = parse_range(trimmed) else {
+        return Ok(false);
+    };
     let version = Bound::of(runtime);
     Ok(groups.iter().any(|group| {
         group
@@ -456,7 +561,6 @@ fn comparator_satisfies(comparator: &RangeComparator, version: &Bound) -> bool {
     let ordering = compare_bounds(version, bound);
     match comparator.op {
         RangeOp::Exact => ordering == std::cmp::Ordering::Equal,
-        RangeOp::NotEqual => ordering != std::cmp::Ordering::Equal,
         RangeOp::Gt => ordering == std::cmp::Ordering::Greater,
         RangeOp::GtEq => ordering != std::cmp::Ordering::Less,
         RangeOp::Lt => ordering == std::cmp::Ordering::Less,

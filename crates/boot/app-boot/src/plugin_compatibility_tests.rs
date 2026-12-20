@@ -128,6 +128,70 @@ fn prerelease_runtime_participates_in_ranges() {
 }
 
 #[test]
+fn malformed_ranges_fail_closed_like_the_official_checker() {
+    // The official checker feeds every range through
+    // `semver.satisfies(range, { includePrerelease: true })`, which returns
+    // false — it never throws — for anything outside npm grammar; its spec
+    // pins this as "fails closed for an incompatible or malformed range".
+    // Erroring the whole preflight diverged; these rows pin the fix.
+    let runtime = Version::parse("0.2.2-rc.5").expect("runtime");
+    for range in [
+        "broken",
+        "workspace:>=0.2.0",
+        "workspace:^",
+        "workspace:~",
+        "workspace:*",
+        "file:../dsh",
+        "npm:dsh@*",
+        // npm range grammar has no != operator.
+        "!=0.2.0",
+    ] {
+        assert!(
+            !satisfies_range(&runtime, range).expect("range {range:?} must fail closed, not error"),
+            "range {range:?} must be unmet for runtime {runtime}, not satisfied"
+        );
+    }
+}
+
+#[test]
+fn include_prerelease_desugar_excludes_next_version_prereleases() {
+    // Official desugar under includePrerelease (verified against semver
+    // 7.8.5): caret/tilde/x-range upper bounds become `<next-0`, so a
+    // prerelease of the NEXT version is excluded while prereleases inside
+    // the range participate.
+    let next_pre = Version::parse("0.3.0-rc.1").expect("runtime");
+    assert!(
+        !satisfies_range(&next_pre, "^0.2.0").expect("range"),
+        "0.3.0-rc.1 must be excluded from ^0.2.0 (upper bound <0.3.0-0)"
+    );
+    assert!(
+        !satisfies_range(&next_pre, "0.2.x").expect("range"),
+        "0.3.0-rc.1 must be excluded from 0.2.x (upper bound <0.3.0-0)"
+    );
+    let inside_pre = Version::parse("0.1.5-beta").expect("runtime");
+    assert!(
+        satisfies_range(&inside_pre, "^0.1.0").expect("range"),
+        "0.1.5-beta must satisfy ^0.1.0 (plain >=0.1.0 lower, <0.2.0-0 upper)"
+    );
+    let floor_pre = Version::parse("0.1.0-alpha").expect("runtime");
+    assert!(
+        satisfies_range(&floor_pre, "0.1.0 - 0.1.9").expect("range"),
+        "0.1.0-alpha must satisfy the hyphen range (>=0.1.0-0 <0.1.10-0)"
+    );
+    // ^0.1.0 keeps a PLAIN lower bound (official set: [">=0.1.0","<0.2.0-0"]),
+    // so a prerelease of the floor version is NOT admitted here (it is
+    // admitted by the hyphen form above, whose lower bound carries -0).
+    assert!(
+        !satisfies_range(&floor_pre, "^0.1.0").expect("range"),
+        "0.1.0-alpha must stay excluded from ^0.1.0 (plain >=0.1.0 lower)"
+    );
+    assert!(
+        !satisfies_range(&next_pre, "^0.2.3").expect("range"),
+        "0.3.0-rc.1 must stay excluded from ^0.2.3"
+    );
+}
+
+#[test]
 fn exact_pair_exemption_admits_the_plugin() {
     let manifest = manifest(json!({ "@deepseek-ai/dsh": "^0.3.0" }), None);
     let mut exemptions = empty();
