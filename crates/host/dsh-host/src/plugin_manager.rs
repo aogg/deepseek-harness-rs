@@ -1,5 +1,7 @@
 //! Authenticated user-only plugin operations with observable cancellation and recovery.
+mod dynamic;
 mod operations;
+mod remote;
 use axum::body::{Body, to_bytes};
 use cordis::Context;
 use dsh_host_webserver::{RouteDisposer, WebRoute, WebRouteKind, WebServer};
@@ -16,7 +18,20 @@ pub(crate) fn register(
     api: Arc<dsh_host_apiproxy::proxy::ApiProxyService>,
     allow_remote: bool,
 ) -> RouteDisposer {
-    let manager = operations::Manager::install(ctx, home, profile, runtime, api);
+    let manager = operations::Manager::install(ctx, home.clone(), profile.clone(), runtime, api.clone());
+    // 5.2/5.3/5.4: the official remote method face rides the Typert
+    // gateway registry when the carrier mounted one (install order: the
+    // api proxy installs the registry before routes register).
+    if let Some(typert) = api.typert_registry() {
+        remote::PluginManagerRemote::install(
+            ctx,
+            &typert,
+            manager.clone(),
+            home.join("profiles").join(&profile),
+            remote::PluginManagerRemoteConfig::default(),
+        );
+        dynamic::install_dynamic_plugin_runtime(&typert, Arc::new(dynamic::NoDynamicPluginRuntime));
+    }
     server.register(WebRoute {
         kind: WebRouteKind::Exact,
         path: "/__dsh-plugin-manager".into(),
