@@ -502,13 +502,21 @@ pub fn recreate_profiles_module_fallback_link(link: &Path, target: &Path) -> Res
 }
 
 /// Parse a patch file into entry patches (absent file = empty).
+///
+/// Parsing goes through the include crate's tag-preserving reader
+/// (`dsh_cordis_include::yaml::parse_yaml`), the same `!!js` dialect the
+/// base config file path uses. Plain `serde_yaml` silently drops unknown
+/// YAML tags, which collapsed every official `!!js` expression
+/// (`disabled: !!js "!ctx.get('profileContext')"`,
+/// `root: !!js dshHomePath('sessions')`, …) into a plain string and
+/// silently changed the composed profile.
 pub fn load_patch_file(path: &Path) -> Result<Vec<PatchOptions>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.to_string()),
     };
-    let value: Value = serde_yaml::from_str(&text)
+    let value: Value = dsh_cordis_include::yaml::parse_yaml(&text)
         .map_err(|error| format!("invalid patch file {}: {error}", path.display()))?;
     let Value::Array(entries) = value else {
         return Err(format!(
