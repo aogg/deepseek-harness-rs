@@ -7,6 +7,7 @@ use crate::{
     index::read_authority_header,
 };
 use dsh_session::format_v4::{V3Dialect, decode_v3_header, decode_v4_header};
+use dsh_session_persistence::SessionPersistenceRevision;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -199,6 +200,186 @@ pub fn discover_generation(directory: &Path) -> Result<Option<SessionGeneration>
         return select_generation(directory, id);
     }
     Ok(None)
+}
+
+/// One directory's generation discovery: the selected artifact plus every
+/// generation file's stat revision at read time. `sources` guards a listing
+/// cache keyed by directory (official `listedHeaders`, commit 4fb2e4d4fd):
+/// an unchanged revision set reuses the parsed header without re-reading it.
+#[derive(Clone, Debug)]
+pub(crate) struct DiscoveredGeneration {
+    pub selected: SessionGeneration,
+    pub sources: Vec<(PathBuf, SessionPersistenceRevision)>,
+}
+
+/// One generation-named entry with its header read exactly once.
+struct CandidateGeneration {
+    path: PathBuf,
+    claimed: Option<u64>,
+    compression: JsonlCompression,
+    revision: SessionPersistenceRevision,
+    header: Value,
+}
+
+fn collect_candidates(directory: &Path) -> Result<Vec<CandidateGeneration>, String> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some((claimed, compression)) = filename(&name)? else {
+            continue;
+        };
+        if claimed.is_some_and(|version| version > 4) {
+            return Err(format!(
+                "unsupported newer Session generation v{}; retain all generations",
+                claimed.unwrap()
+            ));
+        }
+        let path = entry.path();
+        regular(&path)?;
+        let revision = crate::index::file_revision(&std::fs::metadata(&path).map_err(|e| e.to_string())?);
+        let line = read_authority_header(&path, compression)?
+            .ok_or("missing Session authority header")?;
+        let header: Value =
+            serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        candidates.push(CandidateGeneration {
+            path,
+            claimed,
+            compression,
+            revision,
+            header,
+        });
+    }
+    Ok(candidates)
+}
+
+/// Rebase one cached generation onto the CURRENT directory contents. The
+/// header is reused only when the generation-named file set and every stat
+/// revision are unchanged; anything else falls back to a full read.
+pub(crate) fn discover_generation_cached(
+    directory: &Path,
+    cached: Option<&DiscoveredGeneration>,
+) -> Result<Option<DiscoveredGeneration>, String> {
+    let mut sources = Vec::new();
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if filename(&name)?.is_none() {
+            continue;
+        }
+        let path = entry.path();
+        regular(&path)?;
+        let revision =
+            crate::index::file_revision(&std::fs::metadata(&path).map_err(|e| e.to_string())?);
+        sources.push((path, revision));
+    }
+    if let Some(cached) = cached {
+        let unchanged = sources.len() == cached.sources.len()
+            && sources.iter().all(|(path, revision)| {
+                cached
+                    .sources
+                    .iter()
+                    .any(|(cached_path, cached_revision)| {
+                        cached_path == path && cached_revision == revision
+                    })
+            });
+        if unchanged {
+            return Ok(Some(DiscoveredGeneration {
+                selected: cached.selected.clone(),
+                sources,
+            }));
+        }
+    }
+    discover_generation_once(directory)
+}
+
+/// Enumerate a Session directory selecting its generation with ONE authority
+/// header read per generation file. `discover_generation` (the historical
+/// entry point) reads the first artifact twice — once for the identity and
+/// again inside `select_generation` — which doubled the cold-listing cost.
+pub(crate) fn discover_generation_once(
+    directory: &Path,
+) -> Result<Option<DiscoveredGeneration>, String> {
+    let candidates = collect_candidates(directory)?;
+    let Some(first) = candidates.first() else {
+        return Ok(None);
+    };
+    let id = first.header["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("Session authority header has no identity")?;
+    if directory.file_name().and_then(|name| name.to_str())
+        != Some(crate::format::encode_segment(id)?.as_str())
+    {
+        return Err("Session header identity does not match its directory".into());
+    }
+    let mut generations = BTreeMap::new();
+    for candidate in &candidates {
+        if candidate.header["type"] != "session"
+            || candidate.header["id"].as_str() != Some(id)
+        {
+            return Err("Session generation identity does not match its directory".into());
+        }
+        let actual = version(&candidate.header["version"])?;
+        if candidate.claimed.is_some_and(|claimed| claimed != actual) {
+            return Err("Session filename generation disagrees with its header".into());
+        }
+        if actual > 4 {
+            return Err(format!(
+                "unsupported newer Session generation v{actual}; retain all generations"
+            ));
+        }
+        let generation = SessionGeneration {
+            version: actual,
+            path: candidate.path.clone(),
+            compression: candidate.compression,
+            physical_header: candidate.header.clone(),
+        };
+        if generations.insert(actual, generation).is_some() {
+            return Err(format!(
+                "ambiguous Session generation v{actual}; multiple artifacts must not be merged implicitly"
+            ));
+        }
+    }
+    let (_, selected) = generations.pop_last().expect("candidates are non-empty");
+    match selected.version {
+        4 => {
+            decode_v4_header(selected.physical_header.clone())?;
+        }
+        3 => {
+            decode_v3_header(selected.physical_header.clone(), V3Dialect::Rust)?;
+        }
+        0 => {
+            parse_header_storage(&selected.physical_header.to_string())
+                .ok_or("invalid legacy Session header")?;
+        }
+        version => {
+            return Err(format!(
+                "Session generation v{version} requires its historical import edge"
+            ));
+        }
+    }
+    Ok(Some(DiscoveredGeneration {
+        selected,
+        sources: candidates
+            .into_iter()
+            .map(|candidate| (candidate.path, candidate.revision))
+            .collect(),
+    }))
 }
 
 pub fn generation_path(

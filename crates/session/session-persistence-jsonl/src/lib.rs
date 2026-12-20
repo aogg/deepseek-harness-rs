@@ -16,7 +16,9 @@ pub use format::{
     encode_segment, event_lines, from_header_line, log_path, log_suffix, parse_header_meta,
     project_dir, project_key, scan_log, session_dir, to_header_line,
 };
-pub use index::{JsonlConfig, JsonlSessionPersistence, JsonlTornMarker, parse_config};
+pub use index::{
+    JsonlConfig, JsonlSessionPersistence, JsonlTornMarker, parse_config, take_header_read_stats,
+};
 pub use zstd::{
     ZstdFrameRange, ZstdFrameScan, compress_zstd_frame, decode_zstd_frames,
     decode_zstd_header_line, decompress_zstd_frame, decompress_zstd_prefix, scan_zstd_frames,

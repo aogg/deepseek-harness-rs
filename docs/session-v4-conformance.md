@@ -92,15 +92,17 @@ Rust 对应物：物理打包行 = `dsh_session::chunk_rows`（`decode_storage_r
 | 内嵌流紧凑记录 `{type:"text-chunks",time0,index,dt,texts}`（无 seq0/turn/step） | V2+ 迁移产物 | `expandAssistantStream` 按需展开 | 透传；Rust 历史读取/折叠按记录类型处理 | 🟠（存储层等价；展开属会话历史读路径，已由 Rust stream 读取逻辑覆盖） |
 | 写侧打包 | — | v2 起官方写侧**不再**物理打包 | Rust 现有写侧与官方一致：V4 走 `native_writer` 每事件一行；物理打包仅用于 Rust 旧代（v0/v3）物化路径（`event_lines(pack_chunks)`），官方在对应历史代同样打包 | ✅（本步不改写侧格式） |
 
-## 6. 冷读语义（与 4.2 衔接）
+## 6. 冷读语义（4.2 已实现，量化见 §10 与 perf-baseline.md 第四步节）
 
 | 机制 | 官方 | Rust 现状 |
 |---|---|---|
 | 列表冷读只读首帧 | `readFirstZstdLine`（`scanZstdFrames(content,1)`） | `read_authority_header` 等价实现（fixture 验证经 `read_snapshot`/`list`） |
 | 列表跳过流式 token 折叠 | 列表投影仅折叠 title/model/list-state/token-usage/subtask 时序 | `session-projection-cache::cold_list_snapshot` + `LIST_PROJECTION_KEYS` 已实现（v0.2.3 机制），`read_list_metadata` 用 `visit_zstd_frame_tail(capacity=1)` 只取每帧行尾 |
-| header 复用（4fb2e4d4fd：4000 会话 @引用 450ms→近免读） | `listedHeaders` 按 stat revision 记忆 | **本步 4.2 补齐**（见 perf-baseline.md 追加节） |
-| 首次 listing 复用根目录编码检查遍历（0601f94e2d） | `checkRootEncoding` 共享遍历 | **本步 4.2 补齐** |
-| 列表让出（v0.2.1 每行 yield 语义） | — | **本步 4.2 补齐**（每处理完一个 Session 目录 `yield_now`） |
+| header 复用（4fb2e4d4fd：4000 会话 @引用 450ms→近免读） | `listedHeaders` 按 stat revision 记忆 | ✅ 已补齐：`JsonlSessionPersistence.listed_headers` 按会话目录缓存 `discover_generation_once` 的结果，代际文件集合 + 逐文件 stat revision 全部未变即复用（零解压）；每轮列表产出新映射整体替换（删除的会话条目随之丢弃） |
+| 首次 listing 复用根目录编码检查遍历（0601f94e2d） | `checkRootEncoding` 共享遍历 | ✅ 已补齐（实现差异如实记录）：Rust 的编码检查本就做完整代际发现，现改用 `discover_generation_once`（每文件 header 只读一次）并把按 revision 守卫的结果写入 `listed_headers`，首个列表按 revision 复用，不再重复解压——目录遍历（readdir+stat）仍重走一遍，header 解压只发生一次 |
+| 列表内单文件重复读 | 无（官方本就单读） | ✅ 已消除：旧 `discover_generation` 对首个文件读两次（identity + select_generation 全量重读），新路径每文件恰好一次 |
+| 列表让出（v0.2.1 每行 yield 语义） | — | ✅ 已补齐：`list_artifacts` 每处理完一个会话目录（一行）`tokio::task::yield_now().await` |
+| 冷读量化接口 | — | 新增 `take_header_read_stats()`（authority-header 解压次数 + 解压字节数，读即清零）；fixture 级量化测试锁定 cold=N / warm=0 / 单文件失效=1 |
 
 ## 7. 本步发现的读侧缺陷与修复（全部带回归测试）
 
@@ -157,3 +159,29 @@ Rust 读侧对**官方合法 V4 日志**的兼容度（修复后）：
   v4 或更早的 v0）不受影响；如未来出现 v1/v2 文件，读侧需补相邻迁移代。
 - 内嵌紧凑流记录（text-chunks 等）在存储层透传等价；按 token 展开属
   会话历史读路径，不在本步 fixture 断言范围。
+
+## 10. 冷读帧读取量（fixture 级量化，4.2）
+
+`listing_header_reuse_quantified_on_official_fixtures`（官方 fixture，6 个会话）：
+
+| 阶段 | header 解压次数 | 解压字节数 | 说明 |
+|---|---|---|---|
+| 冷读（首次 list） | 6（= 每代际文件 1 次） | >0 | 全部发生在编码检查遍历（`discover_generation_once`，每文件恰一次） |
+| 热读（文件代未变） | **0** | **0** | 只 readdir + stat 对账 revision，官方 `listedHeaders` 复用语义 |
+| 单文件追加后 | 1 | 该文件 header | 仅被改写目录失效重读，其余 5 个目录继续复用 |
+| 删除一个会话后 | 行数 -1 | — | 缓存随本轮列表重建，消失的会话不残留 |
+
+帧读取量（`v4_artifact` framing，物理字节 = 压缩帧总和，明文字节 = 解压总量）：
+
+| fixture | 帧数 | 物理字节 | 明文字节 |
+|---|---|---|---|
+| v4-minimal-session | 2 | 624 | 1360 |
+| v4-multiframe-batched | 3 | 921 | 1694 |
+| v4-origin-side | 2 | 663 | 1431 |
+| v4-seeded | 2 | 665 | 1465 |
+| v4-source-refs-replace | 2 | 480 | 1012 |
+| v4-official-vocab | 2 | 798 | 1891 |
+
+冷读只读首帧时，header 明文约占每 fixture 明文总量的一成以内（首行为
+一行 header 记录），其余帧字节在列表路径零解压。
+端到端 500/2000 会话冷读耗时对比见 perf-baseline.md「第四步会话系统」节。

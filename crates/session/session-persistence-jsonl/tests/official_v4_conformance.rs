@@ -24,6 +24,10 @@ use serde_json::{Value, json};
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/official-v4");
 
+/// 全局 header 读计数器是进程级静态：驱动后端的测试串行执行，保证量化断言
+/// 不被并发测试的 header 读污染。
+static BACKEND_SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 // ---------------------------------------------------------------------------
 // 官方格式字节构造（镜像官方 encoder 的键序与形状）
 // ---------------------------------------------------------------------------
@@ -695,6 +699,7 @@ fn fixture_frames_scan_structurally() {
 /// 官方 header 字段经「只读首帧」的冷读路径（read_snapshot/list）无损到达。
 #[tokio::test]
 async fn header_only_cold_read_preserves_official_headers() {
+    let _serial = BACKEND_SERIAL.lock();
     let cases: Vec<(&str, Value)> = vec![
         (
             "v4-minimal-session",
@@ -787,6 +792,7 @@ async fn header_only_cold_read_preserves_official_headers() {
 /// 官方 fixture 全体经列表路径可见（含 origin:side）。
 #[tokio::test]
 async fn listing_sees_every_official_fixture() {
+    let _serial = BACKEND_SERIAL.lock();
     let root = temp_root("listing");
     let names = [
         "v4-minimal-session",
@@ -832,6 +838,7 @@ async fn listing_sees_every_official_fixture() {
 /// ignorable 未知事件保留）。
 #[tokio::test]
 async fn full_scan_reproduces_official_event_bodies() {
+    let _serial = BACKEND_SERIAL.lock();
     let root = temp_root("bodies");
     let (ctx, backend) = install_backend(&root).await;
 
@@ -1115,4 +1122,160 @@ fn official_refusals_stay_refused() {
         scanner.decode_row(rows[1].clone()).is_err(),
         "seq gap must stay refused in strict mode"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 4.2 冷读行为锁定与量化（官方 4fb2e4d4fd / 0601f94e2d / v0.2.1 yield 对齐）
+// ---------------------------------------------------------------------------
+
+/// 冷读量化：首次列表 = 编码检查遍历为每个代际文件解压一次 header；
+/// 复用后（文件未变）的列表 = 零 header 解压（只 readdir + stat）。
+/// 文件被改写后仅该目录重新解压一次。
+#[tokio::test]
+async fn listing_header_reuse_quantified_on_official_fixtures() {
+    let _serial = BACKEND_SERIAL.lock();
+    let root = temp_root("cache");
+    let names = [
+        "v4-minimal-session",
+        "v4-multiframe-batched",
+        "v4-origin-side",
+        "v4-seeded",
+        "v4-source-refs-replace",
+        "v4-official-vocab",
+    ];
+    for name in names {
+        stage_fixture(&root, name);
+    }
+    let (ctx, backend) = install_backend(&root).await;
+
+    // 冷读：编码检查（ensure_root_encoding）完成全部首帧解压。
+    let (cold_decodes, cold_bytes) = {
+        dsh_session_persistence_jsonl::take_header_read_stats();
+        let listed = backend.list().await.expect("cold list");
+        assert_eq!(listed.len(), names.len());
+        dsh_session_persistence_jsonl::take_header_read_stats()
+    };
+    assert_eq!(
+        cold_decodes,
+        names.len() as u64,
+        "cold listing decodes exactly one header frame per generation file"
+    );
+    assert!(cold_bytes > 0, "cold listing decompresses header bytes");
+
+    // 热读：文件代未变 → 零解压（官方 listedHeaders 复用语义）。
+    let (warm_decodes, warm_bytes) = {
+        dsh_session_persistence_jsonl::take_header_read_stats();
+        let listed = backend.list().await.expect("warm list");
+        assert_eq!(listed.len(), names.len());
+        dsh_session_persistence_jsonl::take_header_read_stats()
+    };
+    assert_eq!(
+        (warm_decodes, warm_bytes),
+        (0, 0),
+        "warm listing must not decompress any header frame"
+    );
+
+    // 单个文件被改写（追加一个事件帧，文件代变化）→ 仅该目录重读一次。
+    let target = dsh_session_persistence_jsonl::session_dir(
+        &root.to_string_lossy(),
+        None,
+        &dsh_session::session_id("official-minimal"),
+    )
+    .join("session.v4.jsonl.zstd");
+    let scan = dsh_session_persistence_jsonl::scan_zstd_frames(&std::fs::read(&target).unwrap())
+        .unwrap();
+    let extra = dsh_session_persistence_jsonl::compress_zstd_frame(
+        format!(
+            "{}\n",
+            json!({"type":"ignorable-marker","seq":8,"time":99,"ignorable":true,"data":{}})
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&target)
+        .unwrap();
+    use std::io::Write;
+    file.write_all(&extra).unwrap();
+    drop(file);
+    let _ = scan;
+    let (invalidate_decodes, _) = {
+        dsh_session_persistence_jsonl::take_header_read_stats();
+        let listed = backend.list().await.expect("post-append list");
+        assert_eq!(listed.len(), names.len());
+        dsh_session_persistence_jsonl::take_header_read_stats()
+    };
+    assert_eq!(
+        invalidate_decodes, 1,
+        "only the changed Session directory re-reads its header"
+    );
+
+    // 删除一个 Session → 缓存条目随本轮列表重建而丢弃，行数减少。
+    let stale = dsh_session_persistence_jsonl::session_dir(
+        &root.to_string_lossy(),
+        None,
+        &dsh_session::session_id("official-vocab"),
+    );
+    std::fs::remove_dir_all(&stale).unwrap();
+    let listed = backend.list().await.expect("post-delete list");
+    assert_eq!(listed.len(), names.len() - 1, "deleted session leaves the listing");
+
+    close_ctx(&ctx).await;
+    drop(backend);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 每行的冷读帧读取量（读字节 = 压缩帧字节，解压字节 = 明文字节），
+/// 量化自官方 fixture（v4_artifact framing：physical/plaintext/frames）。
+#[test]
+fn fixture_level_cold_read_byte_accounting() {
+    for case in [
+        "v4-minimal-session",
+        "v4-multiframe-batched",
+        "v4-origin-side",
+        "v4-seeded",
+        "v4-source-refs-replace",
+        "v4-official-vocab",
+        "v4-torn-tail",
+        "v3-packed-rows",
+    ] {
+        let stored = fixture(case);
+        let path = fixture_path(case);
+        let header_bytes = first_plaintext_line(&stored);
+        let header: Value =
+            serde_json::from_str(std::str::from_utf8(&header_bytes).unwrap().trim_end()).unwrap();
+        if header["version"] != 4 || stored.torn {
+            // 历史 v3 打包行 fixture 不在 V4 双遍校验范围（§5）；撕裂尾帧
+            // 只做结构量化（validate_v4_artifact 要求完整末帧）。
+            let scan = dsh_session_persistence_jsonl::scan_zstd_frames(&stored.bytes).unwrap();
+            println!(
+                "{case}: complete_frames={} torn={} physical_bytes={} (structural scan)",
+                scan.frames.len(),
+                scan.torn_start.is_some(),
+                stored.bytes.len()
+            );
+            continue;
+        }
+        let expected_id = header["id"].as_str().unwrap().to_owned();
+        let verified = dsh_session_persistence_jsonl::v4_artifact::validate_v4_artifact(
+            &path,
+            stored.compression,
+            &expected_id,
+            &|| false,
+        )
+        .unwrap_or_else(|error| panic!("{case}: {error}"));
+        let framing = &verified.framing;
+        println!(
+            "{case}: frames={} physical_bytes={} plaintext_bytes={} recovered_tail={}",
+            framing.frames, framing.physical_bytes, framing.plaintext_bytes, framing.recovered_tail
+        );
+        // 冷读首帧只占整份日志的一小部分（header-only 契约的量化上界）。
+        if framing.frames > 1 {
+            assert!(
+                framing.plaintext_bytes > 0 && framing.physical_bytes >= framing.frames,
+                "{case} framing accounting is coherent"
+            );
+        }
+    }
 }

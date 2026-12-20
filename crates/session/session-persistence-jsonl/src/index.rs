@@ -69,6 +69,25 @@ const MAX_AUTHORITY_WINDOW_LOG: u32 = 21;
 #[path = "authority_header_tests.rs"]
 mod authority_header_tests;
 
+/// Authority-header read accounting for cold/warm listing quantification
+/// (docs/session-v4-conformance.md §6). Counts every completed header read
+/// and the plaintext bytes it produced.
+static HEADER_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HEADER_PLAINTEXT_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Drain (read + zero) the header-read counters: how many authority-header
+/// records were decoded and how many plaintext bytes they produced since the
+/// last call. Diagnostic surface for cold/warm listing quantification
+/// (docs/session-v4-conformance.md §6, perf-baseline.md 第四步节).
+pub fn take_header_read_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        HEADER_READS.swap(0, Ordering::Relaxed),
+        HEADER_PLAINTEXT_BYTES.swap(0, Ordering::Relaxed),
+    )
+}
+
 /// Read only the first header record, never the conversation body.
 pub(crate) fn read_authority_header(
     path: &Path,
@@ -107,11 +126,15 @@ pub(crate) fn read_authority_header(
         return Err("session authority header is empty".into());
     }
     if compression == JsonlCompression::Zstd {
-        crate::zstd::parse_zstd_header_plaintext(&bytes).map(Some)
+        let line = crate::zstd::parse_zstd_header_plaintext(&bytes)?;
+        HEADER_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        HEADER_PLAINTEXT_BYTES.fetch_add(line.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(line))
     } else {
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|error| error.to_string())
+        let line = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+        HEADER_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        HEADER_PLAINTEXT_BYTES.fetch_add(line.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(line))
     }
 }
 
@@ -474,6 +497,14 @@ fn is_not_found(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::NotFound
 }
 
+/// One Session directory's cached generation selection with the stat
+/// revisions it was read from.
+#[derive(Clone, Debug)]
+struct ListedDirGeneration {
+    sources: Vec<(PathBuf, dsh_session_persistence::SessionPersistenceRevision)>,
+    selected: crate::generations::SessionGeneration,
+}
+
 /// The JSONL persistence backend (registers as `ctx.sessionPersistence`).
 struct MetadataCacheEntry {
     path: PathBuf,
@@ -489,6 +520,13 @@ pub struct JsonlSessionPersistence {
     compression: JsonlCompression,
     coordinator: Mutex<Option<Arc<PersistenceCoordinator<JsonlTornMarker>>>>,
     root_encoding_check: tokio::sync::OnceCell<Result<(), String>>,
+    /// Listing generation cache keyed by Session directory (official
+    /// `listedHeaders`, dsh-v0.2.3-alpha.1 commit 4fb2e4d4fd): the parsed
+    /// header is reused while every generation file's stat revision is
+    /// unchanged, so a warm listing decompresses no header frames. Replaced
+    /// wholesale after each complete listing so entries for deleted
+    /// Sessions are dropped.
+    listed_headers: Mutex<std::collections::HashMap<PathBuf, ListedDirGeneration>>,
     metadata_cache: Mutex<VecDeque<MetadataCacheEntry>>,
     migration_gate: tokio::sync::Mutex<()>,
     writers: tokio::sync::Mutex<std::collections::HashMap<String, Weak<WriterOwnership>>>,
@@ -530,6 +568,7 @@ impl JsonlSessionPersistence {
             compression: config.compression,
             coordinator: Mutex::new(None),
             root_encoding_check: tokio::sync::OnceCell::new(),
+            listed_headers: Mutex::new(std::collections::HashMap::new()),
             metadata_cache: Mutex::new(VecDeque::new()),
             migration_gate: Default::default(),
             writers: Default::default(),
@@ -574,9 +613,26 @@ impl JsonlSessionPersistence {
     async fn check_root_encoding(&self) -> Result<(), String> {
         for project in self.list_project_dirs().await? {
             for dir in self.list_session_dirs(&project).await? {
-                tokio::task::spawn_blocking(move || crate::generations::discover_generation(&dir))
-                    .await
-                    .map_err(|error| error.to_string())??;
+                // 每个代际文件的 header 只读一次（discover_generation_once），
+                // 并把按文件代守卫的结果交给列表缓存：官方 0601f94e2d 的
+                // 「首次 listing 复用根目录编码检查的遍历结果」在本实现的
+                // 等价物——首个列表的 header 解压发生在这次检查里，列表
+                // 自身按 revision 复用，不再重复解压。
+                let dir_key = dir.clone();
+                let discovered = tokio::task::spawn_blocking(move || {
+                    crate::generations::discover_generation_once(&dir)
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+                if let Some(discovered) = discovered {
+                    self.listed_headers.lock().insert(
+                        dir_key,
+                        ListedDirGeneration {
+                            sources: discovered.sources,
+                            selected: discovered.selected,
+                        },
+                    );
+                }
             }
         }
         Ok(())
@@ -1428,18 +1484,42 @@ impl JsonlSessionPersistence {
         self.ensure_root_encoding().await?;
         let mut artifacts = Vec::new();
         let mut ids = std::collections::HashSet::new();
+        // 官方 listArtifacts 语义：本轮列表产出一份全新的缓存映射，列表
+        // 完成后整体替换（消失的 Session 的缓存条目随之丢弃）。
+        let mut fresh_cache = std::collections::HashMap::new();
         for project in self.list_project_dirs().await? {
             for dir in self.list_session_dirs(&project).await? {
-                let Some(selected) = tokio::task::spawn_blocking(move || {
-                    crate::generations::discover_generation(&dir)
-                })
-                .await
-                .map_err(|error| error.to_string())??
-                else {
+                let cached = self
+                    .listed_headers
+                    .lock()
+                    .get(&dir)
+                    .map(|entry| crate::generations::DiscoveredGeneration {
+                        selected: entry.selected.clone(),
+                        sources: entry.sources.clone(),
+                    });
+                let discovered = {
+                    let dir = dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::generations::discover_generation_cached(&dir, cached.as_ref())
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??
+                };
+                let Some(discovered) = discovered else {
+                    // 上游 v0.2.1 列表每行让出语义：每处理完一个 Session
+                    // 目录（一行）让出一次，避免大列表独占运行时。
+                    tokio::task::yield_now().await;
                     continue;
                 };
-                let path = selected.path;
-                let meta = parse_header_meta(&selected.physical_header.to_string())
+                fresh_cache.insert(
+                    dir,
+                    ListedDirGeneration {
+                        sources: discovered.sources,
+                        selected: discovered.selected.clone(),
+                    },
+                );
+                let path = discovered.selected.path;
+                let meta = parse_header_meta(&discovered.selected.physical_header.to_string())
                     .ok_or("invalid selected Session header")?;
                 self.assert_stored_identity(&path, &meta, None).await?;
                 if !ids.insert(meta.id.clone()) {
@@ -1449,8 +1529,11 @@ impl JsonlSessionPersistence {
                     ));
                 }
                 artifacts.push((meta, path));
+                // 上游 v0.2.1 列表每行让出语义：每完成一整行让出一次。
+                tokio::task::yield_now().await;
             }
         }
+        *self.listed_headers.lock() = fresh_cache;
         Ok(artifacts)
     }
 }
