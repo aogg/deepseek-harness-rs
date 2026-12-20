@@ -1,5 +1,6 @@
 # Runtime and local profile state
 .dsh-runtime/
+.dsh/
 /.env
 
 # Rust build outputs

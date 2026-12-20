@@ -1,0 +1,33 @@
+{
+  "bootMs": [
+    84.8,
+    65.6,
+    53.8,
+    53.7,
+    64.4
+  ],
+  "home": ".dsh/tmp/bench-data/home-500",
+  "label": "500",
+  "readyProbeMs": [
+    84.8,
+    65.6,
+    53.8,
+    53.7,
+    64.4
+  ],
+  "rssAfterReadyKb": [
+    47244,
+    47340,
+    47112,
+    47464,
+    47108
+  ],
+  "runs": 5,
+  "summary": {
+    "bootMaxMs": 84.8,
+    "bootMeanMs": 64.5,
+    "bootMinMs": 53.7,
+    "bootP50Ms": 64.4,
+    "rssAfterReadyKbMax": 47464
+  }
+}

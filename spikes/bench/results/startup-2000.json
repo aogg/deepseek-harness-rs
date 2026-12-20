@@ -1,0 +1,33 @@
+{
+  "bootMs": [
+    251.3,
+    146.7,
+    157.5,
+    188.0,
+    158.1
+  ],
+  "home": ".dsh/tmp/bench-data/home-2000",
+  "label": "2000",
+  "readyProbeMs": [
+    251.3,
+    146.7,
+    157.5,
+    188.0,
+    158.1
+  ],
+  "rssAfterReadyKb": [
+    70548,
+    70164,
+    70584,
+    70496,
+    70352
+  ],
+  "runs": 5,
+  "summary": {
+    "bootMaxMs": 251.3,
+    "bootMeanMs": 180.3,
+    "bootMinMs": 146.7,
+    "bootP50Ms": 158.1,
+    "rssAfterReadyKbMax": 70584
+  }
+}

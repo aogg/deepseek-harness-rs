@@ -1,0 +1,49 @@
+{
+  "home": ".dsh/tmp/bench-data/home-empty",
+  "note": "Plugin registration/composition runs inside the single boot path; the Rust port exposes no external hook to isolate it. Boot time is the upper-bound envelope; stdout carries no per-plugin timing lines.",
+  "runs": [
+    {
+      "bootMs": 56.5,
+      "run": 1,
+      "stdout": [
+        {
+          "line": "dsh web: http://127.0.0.1:38088",
+          "tMs": 52.5
+        }
+      ]
+    },
+    {
+      "bootMs": 22.5,
+      "run": 2,
+      "stdout": [
+        {
+          "line": "dsh web: http://127.0.0.1:38088",
+          "tMs": 14.8
+        }
+      ]
+    },
+    {
+      "bootMs": 22.9,
+      "run": 3,
+      "stdout": [
+        {
+          "line": "dsh web: http://127.0.0.1:38088",
+          "tMs": 18.5
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "bootMeanMs": 34.0,
+    "bootMs": [
+      56.5,
+      22.5,
+      22.9
+    ],
+    "stdoutLineCounts": [
+      1,
+      1,
+      1
+    ]
+  }
+}
