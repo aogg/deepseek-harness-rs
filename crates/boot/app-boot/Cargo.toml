@@ -7,11 +7,13 @@ description = "Profile discovery, initialization, and patch-layer composition fo
 
 [dependencies]
 cordis = { path = "../../vendor/cordis" }
+dsh-atomic-write = { path = "../../util/atomic-write" }
 dsh-cordis-include = { path = "../../vendor/include" }
 dsh-cordis-loader = { path = "../../vendor/loader" }
 dsh-home-paths = { path = "../../util/home-paths" }
 indexmap = { workspace = true }
 parking_lot = { workspace = true }
+semver = "1.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

@@ -21,7 +21,9 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod plugin_compatibility;
 pub mod plugin_profile;
+pub mod profile_compatibility;
 pub mod shipped_registry;
 
 /// Directory under the Harness home holding every profile.
