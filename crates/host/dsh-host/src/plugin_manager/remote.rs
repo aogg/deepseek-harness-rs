@@ -527,6 +527,24 @@ impl PluginManagerRemote {
         let _gate = self.write_gate.lock().await;
         // Pre-validate the package name exactly like the operation would.
         dsh_app_boot::plugin_profile::package_path(&self.profile_dir, &name)?;
+        // Official `removeBundle` refuses a name the profile neither
+        // installs nor selects (`ManagementFailure('not-removable')`);
+        // treating an absent package as a successful removal diverged.
+        let documents = dsh_app_boot::plugin_profile::read_runtime(&self.profile_dir).documents;
+        let listed = documents
+            .manifest
+            .get("dependencies")
+            .and_then(Value::as_object)
+            .is_some_and(|dependencies| dependencies.contains_key(&name))
+            || documents.entries.iter().any(|entry| {
+                entry.get("id").and_then(Value::as_str) == Some(name.as_str())
+                    || entry.get("name").and_then(Value::as_str) == Some(name.as_str())
+            });
+        if !listed {
+            return Err(format!(
+                "bundle {name} is not removable: it is neither an installed dependency nor a selected bundle (not-removable)"
+            ));
+        }
         let started = self
             .manager
             .dispatch(json!({ "action": "remove", "spec": name.clone() }))?;
