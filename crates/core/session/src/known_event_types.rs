@@ -5,7 +5,12 @@
 /// vocabulary this build understands. The persistence read path refuses to
 /// interpret a log containing a type outside this set unless the event
 /// carries the envelope's `ignorable` marker.
-pub const KNOWN_SESSION_EVENT_TYPES: [&str; 78] = [
+///
+/// The list mirrors the official dsh-v0.2.3-alpha.4 vocabulary plus this
+/// repository's execution extensions, so officially written logs stay
+/// readable (required, non-ignorable rows included).
+pub const KNOWN_SESSION_EVENT_TYPES: [&str; 84] = [
+    "action-cards/decision",
     "agent-preset/selected",
     "agent/inbox/spliced",
     "approval/asked",
@@ -37,6 +42,8 @@ pub const KNOWN_SESSION_EVENT_TYPES: [&str; 78] = [
     "hook/invoked",
     "hook/result",
     "image/offload",
+    "job/registered",
+    "job/settled",
     "llm/retry",
     "llm/retry-started",
     "model/selection",
@@ -64,6 +71,7 @@ pub const KNOWN_SESSION_EVENT_TYPES: [&str; 78] = [
     "team/message/cancelled",
     "team/message/delivered",
     "team/message/queued",
+    "team/mode",
     "team/task",
     "todo/write",
     "terminal/permissions-revoked",
@@ -83,6 +91,8 @@ pub const KNOWN_SESSION_EVENT_TYPES: [&str; 78] = [
     "user/message",
     "web/deepseek-search-llm-request",
     "web/hosted-search-request",
+    "working-directory/change",
+    "workspace-root/change",
     "workspace/changes",
 ];
 

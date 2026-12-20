@@ -679,10 +679,12 @@ pub fn validate_session_header(id: &SessionId, input: &JsonValue) -> Result<Sess
             "session header delegationDepth must be a non-negative safe integer".to_string(),
         );
     }
+    // 官方 SessionOrigin = "subagent" | "side"（v0.2.3 线起 side 为合法来源）。
     if let Some(origin) = record.get("origin")
         && origin.as_str() != Some("subagent")
+        && origin.as_str() != Some("side")
     {
-        return Err("session header origin must be \"subagent\"".to_string());
+        return Err("session header origin must be \"subagent\" or \"side\"".to_string());
     }
     if let Some(preset) = record.get("agentPreset")
         && !preset.is_string()

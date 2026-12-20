@@ -15,7 +15,10 @@ pub enum V3Dialect {
 }
 
 // These historical lists deliberately do not read the current writer vocabulary.
+// RELEASED mirrors the official dsh-v0.2.3-alpha.4 KNOWN_SESSION_EVENT_TYPES;
+// side-by-side additions keep officially written logs readable.
 const RELEASED: &[&str] = &[
+    "action-cards/decision",
     "agent-preset/selected",
     "agent/inbox/spliced",
     "approval/asked",
@@ -37,6 +40,8 @@ const RELEASED: &[&str] = &[
     "hook/invoked",
     "hook/result",
     "image/offload",
+    "job/registered",
+    "job/settled",
     "llm/retry",
     "llm/retry-started",
     "model/selection",
@@ -59,6 +64,7 @@ const RELEASED: &[&str] = &[
     "team/member",
     "team/message/delivered",
     "team/message/queued",
+    "team/mode",
     "team/task",
     "todo/write",
     "tool-workflow/agent-end",
@@ -73,6 +79,8 @@ const RELEASED: &[&str] = &[
     "turn/start",
     "user/message",
     "web/deepseek-search-llm-request",
+    "working-directory/change",
+    "workspace-root/change",
     "workspace/changes",
 ];
 const RUST_ADDITIONS: &[&str] = &[

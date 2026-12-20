@@ -104,8 +104,13 @@ pub(super) fn validate_header(header: &Value, version: u64) -> Result<(), String
             return Err(format!("{key} must be a string"));
         }
     }
-    if header.get("origin").is_some_and(|v| v != "subagent") {
-        return Err("Session origin must be subagent when present".into());
+    // 官方 v0.2.3 线把 SessionOrigin 扩为 "subagent" | "side"（session-format
+    // v3-to-v4 codec 的 splitSideOrigin）；两种来源的 V4 日志都必须可读。
+    if header
+        .get("origin")
+        .is_some_and(|v| v != "subagent" && v != "side")
+    {
+        return Err("Session origin must be subagent or side when present".into());
     }
     if let Some(value) = header.get("cwd") {
         let path = value.as_str().ok_or("cwd must be a string")?;

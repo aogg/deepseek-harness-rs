@@ -1,0 +1,9 @@
+{"type":"session","version":4,"id":"official-minimal-plain","createdAt":1000,"isSeeded":false,"delegationDepth":0}
+{"type":"turn/start","seq":0,"time":0,"data":{"turn":1}}
+{"type":"step/start","seq":1,"time":1,"data":{"turn":1,"step":1}}
+{"type":"system/message","seq":2,"time":2,"data":{"turn":1,"step":1,"message":{"id":"s","role":"system","source":{"kind":"system-prompt"},"content":[]}},"surfaceOp":"append"}
+{"type":"user/message","seq":3,"time":3,"data":{"id":"u","role":"user","source":{"kind":"user"},"content":[{"type":"text","text":"官方格式验证"}]},"surfaceOp":"append"}
+{"type":"request/header","seq":4,"time":4,"data":{"header":{"config":{"provider":"mock","model":"model"},"tools":[{"name":"read","description":"Read","parameters":{"type":"object","properties":{}},"deferLoading":true}]}}}
+{"type":"assistant/message","seq":5,"time":5,"data":{"turn":1,"step":1,"message":{"id":"a","role":"assistant","source":{"kind":"model","provider":"mock","model":"model"},"content":[{"type":"text","text":"回复"}]},"stream":[{"type":"chunk","time":5,"chunk":{"type":"text-delta","index":0,"text":"回"}},{"type":"chunk","time":6,"chunk":{"type":"text-delta","index":0,"text":"复"}}]},"surfaceOp":"append"}
+{"type":"step/end","seq":6,"time":7,"data":{"turn":1,"step":1}}
+{"type":"turn/end","seq":7,"time":8,"data":{"turn":1,"reason":{"kind":"completed"}}}
