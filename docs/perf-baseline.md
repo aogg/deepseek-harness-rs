@@ -113,3 +113,57 @@ python3 spikes/bench/summarize.py --results spikes/bench/results \
 - 列表冷读首样本的一次性成本（465 ms @500 / 1231 ms @2000）与热读 P95 随规模的增长（78→351 ms）是投影缓存命中路径的直接优化目标；
 - 启动期 2000 会话 +135 ms 的目录扫描是「冷读只读头帧/跳过流式 token」类优化的目标（计划第四步）；
 - mock 流式转发端到端 ≈59 ms 的 harness 侧开销可作为 WS 传输与事件管线优化的基点（计划第三步）。
+
+---
+
+# 第四步会话系统：列表冷读优化前后对比（2026-12-20）
+
+改动（`43f42ac3`）：JSONL 持久层列表 header 复用（官方 dsh-v0.2.3-alpha.1
+`4fb2e4d4fd` listedHeaders 对齐）+ 编码检查遍历结果复用（`0601f94e2d` 等价）+
+列表内每文件单次读 + 每行 `yield_now`（上游 v0.2.1 语义）。机制级量化见
+[session-v4-conformance.md](session-v4-conformance.md) §6/§10（冷读 header 解压
+次数：冷 = 每文件 1 次、热 = 0、单文件失效 = 1）。
+
+## 1. 测量口径（同窗交替 A/B）
+
+- 两个二进制仅相差第四步两个提交（`37b9b636`+`43f42ac3` vs 基点 `16ace847`），
+  同一静载窗口（load ≈ 0.7–1.0）**交替**运行，排除时段性负载漂移；
+  500 档 3 轮/侧、2000 档 2 轮/侧，每轮 5 次冷读 + 10 次热读，合并取中位数。
+- 语料与探测与第二步基线同口径：`PORT_BASE=38084/38085`、`nice -n 10`、
+  `wait_api_ready`（RPC 就绪而非 SPA 200）、语料 `.dsh/tmp/bench-data/home-{500,2000}`。
+- 实测注意：bench 的 boot 以**二进制所在目录**为 cwd 解析 SPA 静态资源
+  （`web/dist`），把二进制拷到 `/tmp` 直跑会让所有静态请求 400（`GET /` 非 200
+  → 探活超时）；本轮用 `/tmp/bench-release/{dsh-baseline,dsh-after}` +
+  `web/dist` 同构符号链接解决。此外 boot 失败留下的残留进程会占住 home 的
+  `.runtime.lock` 与全部会话写锁，复测前必须清理。
+
+## 2. 结果（客户端观测 POST /api/session.list 往返）
+
+| 档 | 指标 | 基线（16ace847） | 第四步（43f42ac3） | Δ |
+|---|---|---|---|---|
+| 500（n=15） | 冷读 P50 | 61.8 ms | **56.6 ms** | −8.4% |
+| 500 | 冷读 min | 56.0 ms | 51.3 ms | −8.4% |
+| 500 | 热读 P50 | 60.0 ms | 56.0 ms | −6.7% |
+| 2000（n=10） | 冷读 P50 | 240.2 ms | **233.5 ms** | −2.8% |
+| 2000 | 冷读 min | 217.8 ms | 210.1 ms | −3.5% |
+| 2000 | 热读 P50 | 244.5 ms | 234.1 ms | −4.3% |
+
+原始样本：`spikes/bench/results/step4/*.json`（`x-<variant>-<档>-r<N>.json` 为
+同窗交替轮；`*-quiet.json` 为静载单轮）。
+
+## 3. 归因与如实说明
+
+- 本仓库语料为「header + 标题事件」的小会话（2 帧/文件）。`session.list` 的
+  冷读成本主要在**每会话投影读取**（`read_list_metadata` 全量解压 +
+  `visit_nonpacked_events` 再解压 + `cold_list_snapshot` 折叠），列表 header 复用
+  只削减 listing 自身的每文件开销（冷读省 1 次/文件的 header 打开+解压，
+  热读省全部），故端到端收益为个位数百分比，而非上游 `4fb2e4d4fd` 的
+  450ms→≈0——该上游场景是 @ 引用菜单的**纯重复列表查询**，本实现的同链路
+  已由投影缓存（`cached_list_snapshot`）把重复列表变成缓存命中，两者叠加后
+  重复列表近似免读的目标一致。
+- 结构性收益由 fixture 级测试锁定（`listing_header_reuse_quantified…`）：
+  冷读 header 解压次数 = 文件数、热读 = 0、单文件失效 = 1，不随时段噪声漂移。
+- 每行 `yield_now` 为公平调度语义对齐（上游 v0.2.1），单请求串行的 bench
+  无法体现，不计量。
+- 时段噪声教训（如实记录）：构建刚结束的窗口（load ≥ 1.9）测得的冷读
+  P50 可比静载窗口差 15–30%（首轮 after 就被误判为回退），A/B 必须同窗交替。
