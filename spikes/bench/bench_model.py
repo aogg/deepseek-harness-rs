@@ -146,13 +146,9 @@ def main() -> None:
                                                    "provider": PROVIDER,
                                                    "model": "mock-model",
                                                }})
-            # The host-side DeepSeek settings mapping drops the stored
-            # `keyless` flag (config() reads only api/baseURL/models/...),
-            # so the credentials phase would fail with MISSING_CREDENTIAL.
-            # Give the bench home a throwaway key instead; the mock never
-            # checks the Authorization header.
-            rpc(host.port, "credentials.set", {"ref": "DEEPSEEK_API_KEY",
-                                               "value": "bench-mock-key"})
+            # The host-side DeepSeek settings mapping forwards the stored
+            # `keyless` flag into the adapter config, so anonymous routes need
+            # no credential at all (the mock never checks Authorization).
             created = rpc(host.port, "session.create", {})
             session_id = created["sessionId"]
             base_seq = count_events(host.port, session_id)

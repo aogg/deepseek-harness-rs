@@ -68,6 +68,10 @@ pub(crate) fn schema() -> Schema {
             "baseURL".into(),
             Schema::string().default(Data::String(defaults.base_url)),
         ),
+        // Anonymous OpenAI-compatible route: send no Authorization header.
+        // The flag must be declared here so schema validation keeps it and
+        // config() can map it into the adapter configuration.
+        ("keyless".into(), Schema::boolean()),
         (
             "maxTokens".into(),
             Schema::number()
@@ -132,6 +136,7 @@ pub(crate) fn config(value: &Value) -> Result<DeepSeekConfig, String> {
             .get("apiKeyEnv")
             .and_then(Value::as_str)
             .map(str::to_string),
+        keyless: value.get("keyless").and_then(Value::as_bool).unwrap_or(false),
         base_url: value
             .get("baseURL")
             .and_then(Value::as_str)
@@ -191,6 +196,35 @@ mod tests {
             );
         }
         assert!(config(&serde_json::json!({"api":"unsupported"})).is_err());
+    }
+    #[test]
+    fn keyless_setting_survives_schema_and_maps_into_the_adapter_config() {
+        // The anonymous OpenAI-compatible route needs the stored flag to
+        // survive schema validation AND reach DeepSeekConfig.keyless; the
+        // mapping previously dropped it, so keyless routes still demanded a
+        // DEEPSEEK_API_KEY credential and failed with MISSING_CREDENTIAL.
+        let value = serde_json::json!({"api":"openai-completions","keyless":true});
+        let parsed =
+            Schema::validate(&schema(), super::super::json_to_settings_data(&value)).unwrap();
+        let parsed = parsed.to_json().unwrap();
+        assert!(
+            parsed.get("keyless").and_then(Value::as_bool).unwrap_or(false),
+            "schema validation must keep the keyless field"
+        );
+        let mapped = config(&parsed).unwrap();
+        assert!(mapped.keyless, "config() must map the stored keyless flag");
+        assert!(
+            !config(&serde_json::json!({})).unwrap().keyless,
+            "absent keyless stays false"
+        );
+        assert!(
+            Schema::validate(
+                &schema(),
+                super::super::json_to_settings_data(&serde_json::json!({"keyless":"yes"}))
+            )
+            .is_err(),
+            "non-boolean keyless must fail schema validation"
+        );
     }
     #[tokio::test]
     async fn native_catalog_settings_affect_visibility_capacity_and_names() {
