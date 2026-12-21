@@ -53,6 +53,8 @@ struct PwshProcess {
     stdout: Arc<dyn SubprocessOutputReader>,
     stderr: Arc<dyn SubprocessOutputReader>,
     done: Shared<BoxFuture<'static, ()>>,
+    abort_predicate: Option<dsh_subprocess::SubprocessAbort>,
+    facts: dsh_shell::ShellProcessFacts,
 }
 
 struct FailedPwshProcess {
@@ -96,6 +98,17 @@ impl ShellProcess for FailedPwshProcess {
 
     fn kill(&self) -> bool {
         false
+    }
+
+    fn result(self: Arc<Self>) -> BoxFuture<'static, Result<ShellRunResult, String>> {
+        let note = self.note.lock().take();
+        Box::pin(async move {
+            // A spawn failure settles as killed (or aborted) with the error
+            // on the read path; result() carries the same failure as its
+            // rejection.
+            Err(note
+                .unwrap_or_else(|| "pwsh-local: spawn failed without a failure note".to_string()))
+        })
     }
 }
 
@@ -285,6 +298,45 @@ impl ShellProcess for PwshProcess {
         self.handle.terminate();
         true
     }
+
+    fn result(self: Arc<Self>) -> BoxFuture<'static, Result<ShellRunResult, String>> {
+        Box::pin(async move {
+            self.done.clone().await;
+            let _ = self.handle.wait_for_exit(None).await;
+            let stdout_read = self.stdout.read_from(0);
+            let stderr_read = self.stderr.read_from(0);
+            let killed = *self.state.status.lock() == ShellProcessStatus::Killed;
+            Ok(ShellRunResult {
+                execution_context_id: self.facts.execution_context_id.clone(),
+                executable: self.facts.executable.clone(),
+                stdout_total_bytes: stdout_read.next_offset,
+                stderr_total_bytes: stderr_read.next_offset,
+                exit_code: *self.state.exit_code.lock(),
+                signal: self.state.signal.lock().clone(),
+                // The background lifecycle arms no executor deadline; a
+                // timeout kill is impossible and a cancel shows as the
+                // caller's abort predicate.
+                timed_out: false,
+                aborted: killed
+                    && self
+                        .abort_predicate
+                        .as_ref()
+                        .is_some_and(|abort| abort()),
+                timeout_ms: self.facts.timeout_ms,
+                stdout: CollectedOutput {
+                    text: stdout_read.text,
+                    truncated: stdout_read.lossy,
+                    spill_path: stdout_read.spill_path,
+                },
+                stderr: CollectedOutput {
+                    text: stderr_read.text,
+                    truncated: stderr_read.lossy,
+                    spill_path: stderr_read.spill_path,
+                },
+                sandbox: self.state.sandbox.lock().clone(),
+            })
+        })
+    }
 }
 
 impl LocalPwshExecutor {
@@ -340,6 +392,7 @@ impl ShellExecutor for LocalPwshExecutor {
                 .timeout_ms
                 .unwrap_or(self.config.timeout_ms.unwrap_or(120_000))
                 .clamp(1, self.config.max_timeout_ms.unwrap_or(600_000).max(1)),
+            on_expiry: request.on_expiry.unwrap_or_default(),
             stdout_max_bytes: request
                 .stdout_max_bytes
                 .unwrap_or(self.config.max_output_bytes.unwrap_or(64_000)),
@@ -384,7 +437,7 @@ impl ShellExecutor for LocalPwshExecutor {
             let startup = confined
                 .as_ref()
                 .and_then(|confined| confined.startup.clone());
-            if startup.is_some() {
+            if startup.is_some() && spec.on_expiry == dsh_shell::ShellExpiry::Kill {
                 let separator = argv
                     .iter()
                     .position(|argument| argument == "--")
@@ -481,37 +534,44 @@ impl ShellExecutor for LocalPwshExecutor {
                     return Err(error);
                 }
             }
-            let outcome = match tokio::time::timeout(
-                std::time::Duration::from_millis(if startup.is_some() {
-                    spec.timeout_ms.saturating_add(120_000)
-                } else {
-                    spec.timeout_ms
-                }),
-                handle.done(),
-            )
-            .await
-            {
-                Ok(outcome) => outcome?,
-                Err(_) => {
-                    if startup.is_some() {
+            // `onExpiry: none` arms no deadline anywhere: the command keeps
+            // running past the resolved timeout and the promote-on-timeout
+            // caller bounds its own wait.
+            let outcome = if spec.on_expiry == dsh_shell::ShellExpiry::None {
+                handle.done().await?
+            } else {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(if startup.is_some() {
+                        spec.timeout_ms.saturating_add(120_000)
+                    } else {
+                        spec.timeout_ms
+                    }),
+                    handle.done(),
+                )
+                .await
+                {
+                    Ok(outcome) => outcome?,
+                    Err(_) => {
+                        if startup.is_some() {
+                            handle.terminate();
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                handle.wait_for_exit(None),
+                            )
+                            .await;
+                            return Err("[SANDBOX_RUNNER_TIMEOUT] The runner did not settle within its command and cleanup budgets; inspect command effects before retrying.".into());
+                        }
+                        let _ = cause.compare_exchange(
+                            0,
+                            2,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                         handle.terminate();
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
-                            handle.wait_for_exit(None),
-                        )
-                        .await;
-                        return Err("[SANDBOX_RUNNER_TIMEOUT] The runner did not settle within its command and cleanup budgets; inspect command effects before retrying.".into());
+                        let outcome = handle.done().await?;
+                        let _ = handle.wait_for_exit(None).await;
+                        outcome
                     }
-                    let _ = cause.compare_exchange(
-                        0,
-                        2,
-                        std::sync::atomic::Ordering::SeqCst,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
-                    handle.terminate();
-                    let outcome = handle.done().await?;
-                    let _ = handle.wait_for_exit(None).await;
-                    outcome
                 }
             };
             process_guard.disarm();
@@ -592,6 +652,9 @@ impl ShellExecutor for LocalPwshExecutor {
             );
         }
         let abort_predicate = spec.signal.clone();
+        // The settlement closure owns the original predicate; the handle
+        // keeps a clone for result()'s abort classification.
+        let handle_abort = abort_predicate.clone();
         let max_output_bytes = self.config.max_output_bytes.unwrap_or(64_000);
         let collect = || {
             SubprocessOutputMode::Collect(SubprocessCollect {
@@ -606,6 +669,13 @@ impl ShellExecutor for LocalPwshExecutor {
             return failed_process(error);
         }
         let env = shell_environment(&spec, &argv[0]);
+        // The identity facts reference the selected executable, not the
+        // confined runner prefix applied below.
+        let facts = dsh_shell::ShellProcessFacts {
+            execution_context_id: spec.execution_context_id.clone(),
+            executable: argv[0].clone(),
+            timeout_ms: spec.timeout_ms,
+        };
         let (argv, confined) =
             match apply_sandbox(self.sandbox.as_ref(), argv, spec.sandbox_policy.as_ref()) {
                 Ok(argv) => argv,
@@ -689,6 +759,10 @@ impl ShellExecutor for LocalPwshExecutor {
             stdout,
             stderr,
             done,
+            // The settlement closure owns the original predicate; the handle
+            // keeps a clone for result()'s abort classification.
+            abort_predicate: handle_abort,
+            facts,
         })
     }
 }

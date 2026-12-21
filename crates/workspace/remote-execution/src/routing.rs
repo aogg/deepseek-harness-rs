@@ -703,6 +703,16 @@ impl ShellProcess for RemoteProcess {
             true
         }
     }
+    fn result(self: Arc<Self>) -> BoxFuture<'static, Result<ShellRunResult, String>> {
+        let done = self.done.clone();
+        let state = self.state.clone();
+        Box::pin(async move {
+            done.await;
+            state.lock().clone().unwrap_or_else(|| {
+                Err("[REMOTE_UNKNOWN] remote state missing after completion".into())
+            })
+        })
+    }
 }
 impl ShellExecutor for RemoteShell {
     fn sandbox_mode(&self) -> Option<SandboxMode> {

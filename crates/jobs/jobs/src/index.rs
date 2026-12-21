@@ -108,6 +108,12 @@ pub trait JobRegistry: Send + Sync + 'static {
         reason: Option<String>,
     ) -> Result<KillOutcome, String>;
 
+    /// Drop a settled record (TS `remove`). A caller that already carries the
+    /// call's result removes the record the model never saw as a job id, so
+    /// no completion notice follows and `list` no longer shows it. Errors
+    /// while the job is still live: kill it and wait for settlement first.
+    fn remove(&self, id: &JobId, caller: Option<&Arc<dyn Agent>>) -> Result<(), String>;
+
     /// Wait for settlement or timeout without cancelling the job. Caller
     /// abort rejects only while the job is live; after settlement the
     /// terminal snapshot wins.

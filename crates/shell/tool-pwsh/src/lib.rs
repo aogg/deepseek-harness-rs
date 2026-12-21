@@ -4,7 +4,10 @@ use cordis::{Context, EventOptions, Listener, NextFn, arc, downcast_arc};
 use dsh_jobs::{JobHooks, JobOutcome, JobOutcomeStatus, JobRegistry, JobStart};
 use dsh_llm::ContentBlock;
 use dsh_sandbox_policy::{SandboxPolicyRequest, SandboxPolicyService};
-use dsh_shell::{ShellExecRequest, ShellExecutor, ShellProcess, ShellProcessStatus};
+use dsh_shell::{
+    ShellExecRequest, ShellExecSpec, ShellExecutor, ShellProcess, ShellProcessStatus,
+    ShellRunResult,
+};
 use dsh_tools::{
     PreToolDecision, ToolBodyError, ToolDefinition, ToolExecution, ToolOutputDefinition,
     ToolRunContext, ToolRuntime,
@@ -420,8 +423,125 @@ async fn validate_profile(
         })
 }
 
+/// Runtime configuration for the pwsh tool plugin (TS `Config`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ToolPwshConfig {
+    /// Whether a foreground call whose timeout expires with the process still
+    /// running is promoted to a background job instead of being killed (TS
+    /// `promoteOnTimeout`; default true, matching the official default).
+    pub promote_on_timeout: Option<bool>,
+}
+
+/// Map one finished foreground run into the tool receipt, with the
+/// timeout/abort/sandbox/nonzero error contract of the plain foreground path.
+fn foreground_receipt(
+    result: ShellRunResult,
+    profiles: &Option<Arc<dyn dsh_shell::ExecutionProfileResolver>>,
+    retry_context: serde_json::Value,
+    call_id: &str,
+    allow_nonzero: bool,
+) -> Result<serde_json::Value, ToolBodyError> {
+    if result.exit_code != Some(0) || result.signal.is_some() || result.timed_out || result.aborted
+    {
+        if let (Some(profiles), Some(context)) = (profiles, &result.execution_context_id) {
+            profiles.report_failure(context, "shell");
+        }
+    }
+    let mut receipt = output::result_json(&result, call_id);
+    receipt["retryContext"] = retry_context;
+    let output = output::render_result(&receipt);
+    if result.aborted {
+        return Err(ToolBodyError::coded(
+            format!("PowerShell command cancelled\n{output}"),
+            "AbortError",
+            "SHELL_ABORTED",
+        )
+        .with_receipt(receipt));
+    }
+    if result.timed_out {
+        return Err(ToolBodyError::coded(
+            format!(
+                "PowerShell command timed out after {} ms\n{output}",
+                result.timeout_ms
+            ),
+            "ShellError",
+            "SHELL_TIMEOUT",
+        )
+        .with_receipt(receipt));
+    }
+    if let Some(sandbox) = &result.sandbox {
+        if sandbox.runner_failed == Some(true) {
+            return Err(ToolBodyError::coded(
+                format!("Sandbox startup or cleanup failed; inspect the runtime before retrying the command.\n{output}"),
+                "SandboxError",
+                "SANDBOX_RUNNER_FAILED",
+            )
+            .with_receipt(receipt));
+        }
+        if sandbox.denied {
+            return Err(ToolBodyError::coded(
+                format!("The execution policy denied an operation. Diagnose the specific target and authorized scope before requesting any additional permission.\n{output}"),
+                "SandboxError",
+                "SANDBOX_DENIED",
+            )
+            .with_receipt(receipt));
+        }
+    }
+    if (result.exit_code != Some(0) || result.signal.is_some()) && !allow_nonzero {
+        let hint = if output.contains("fatal: not a git repository") {
+            "\nThis directory is not a Git repository. For optional inspection, first use Invoke-DshNativeProbe -FilePath git -ArgumentList @('rev-parse','--is-inside-work-tree'); run Git status/log only if ExitCode is 0. Continue ordinary file inspection without Git."
+        } else if output.contains("Unable to read current working directory") {
+            "\nThe current directory is unreadable; this is not evidence that .git is missing. Check the resolved workdir and sandbox runtime permissions before retrying."
+        } else if output.contains("NativeCommandError") || output.contains("NativeCommandExitException") {
+            "\nPowerShell interrupted native stderr handling; stderr text alone is not a failing exit code. For native tests or dependency checks with redirected stderr, use Invoke-DshNativeProbe and inspect its ExitCode and complete Output; allow_nonzero alone cannot resume an interrupted script."
+        } else if result.sandbox.as_ref().is_some_and(|s| s.mode != dsh_sandbox::SandboxMode::DangerFullAccess)
+            && (output.contains("FileNotFoundError") || output.contains("不存在") || output.contains("No such file")) {
+            "\nVerify the exact path and chosen execution context before diagnosing a missing file or encoding issue. This message alone does not establish a sandbox denial. Diagnose the required target and inspect existing effects before any retry."
+        } else {
+            ""
+        };
+        return Err(ToolBodyError::coded(
+            format!(
+                "PowerShell command failed (exit: {:?}, signal: {:?})\n{output}{hint}",
+                result.exit_code, result.signal
+            ),
+            "ShellError",
+            "SHELL_FAILED",
+        )
+        .with_receipt(receipt));
+    }
+    Ok(receipt)
+}
+
+/// Run a resolved spec with the foreground lifecycle and shape its receipt.
+async fn run_foreground(
+    shell: &Arc<dyn ShellExecutor>,
+    spec: ShellExecSpec,
+    profiles: &Option<Arc<dyn dsh_shell::ExecutionProfileResolver>>,
+    context_id: &Option<String>,
+    retry_context: serde_json::Value,
+    call_id: &str,
+    allow_nonzero: bool,
+) -> Result<serde_json::Value, ToolBodyError> {
+    let result = shell.run(spec).await.map_err(|error| {
+        if let (Some(profiles), Some(context)) = (profiles, context_id) {
+            profiles.report_failure(context, "shell");
+        }
+        shell_runtime_failure(error)
+    })?;
+    foreground_receipt(result, profiles, retry_context, call_id, allow_nonzero)
+}
+
 impl ToolPwshService {
     pub fn install(ctx: &Context) -> Result<Arc<Self>, String> {
+        Self::install_with_config(ctx, ToolPwshConfig::default())
+    }
+
+    pub fn install_with_config(
+        ctx: &Context,
+        config: ToolPwshConfig,
+    ) -> Result<Arc<Self>, String> {
+        let promote_on_timeout = config.promote_on_timeout.unwrap_or(true);
         let tools = ctx
             .get_typed::<Arc<ToolRuntime>>("tools", false)
             .map(|slot| slot.as_ref().clone())
@@ -490,6 +610,7 @@ impl ToolPwshService {
         let execute_jobs = jobs.clone();
         let execute_policy = sandbox_policy.clone();
         let execute_approval = approval.clone();
+        let execute_ctx = ctx.clone();
         let execute_workspaces = ctx
             .get_typed::<Arc<dyn dsh_workspace_resources::ManagedWorkspaces>>(
                 "managedWorkspaces",
@@ -512,7 +633,7 @@ impl ToolPwshService {
                             "description": { "type": "string" },
                             "sandbox_permissions": { "type": "string", "enum": ["use_default", "with_additional_permissions", "require_escalated"], "description": "Request a wider sandbox for this exact command with justification and approval. with_additional_permissions changes read-only to workspace-write only; it grants no external paths and is invalid when already workspace-write. require_escalated requests unsandboxed execution; never escalate automatically after access denied." },
                             "justification": { "type": "string", "description": "Why this command needs the requested wider sandbox." },
-                        "timeout_ms": { "type": "integer", "description": "Foreground execution budget in milliseconds, from 1 to 600000; use a short budget for simple probes and background jobs for long work." },
+                        "timeout_ms": { "type": "integer", "description": if promote_on_timeout { "Foreground execution budget in milliseconds, from 1 to 600000; the executor applies its configured default and cap, and on expiry the command moves to the background as a job instead of being killed." } else { "Foreground execution budget in milliseconds, from 1 to 600000; use a short budget for simple probes and background jobs for long work." } },
                         "run_in_background": { "type": "boolean" },
                         "allow_nonzero": { "type": "boolean", "description": "Return read-only diagnostic output even when a probe exits nonzero; the exitCode remains visible." }
                     },
@@ -526,6 +647,8 @@ impl ToolPwshService {
                                 "started background job {}",
                                 value["jobId"].as_str().unwrap_or_default()
                             )
+                        } else if value["kind"] == "promoted" {
+                            output::render_promoted(value)
                         } else {
                             output::render_result(value)
                         };
@@ -543,6 +666,7 @@ impl ToolPwshService {
                     let workspaces=execute_workspaces.clone();
                     let profiles = execute_profiles.clone();
                     let sandbox = execute_sandbox.clone();
+                    let ctx = execute_ctx.clone();
                     let args = args.clone();
                     let signal = run.execution.signal.lock().clone();
                     let owner = run.execution.agent.clone();
@@ -690,9 +814,16 @@ impl ToolPwshService {
                                 "jobId": id.as_str(),
                             }));
                         }
-                        let mut request = ShellExecRequest::new(command);
+                        let allow_nonzero = args.get("allow_nonzero") == Some(&serde_json::Value::Bool(true));
+                        let mut request = ShellExecRequest::new(command.clone());
                         request.timeout_ms = timeout_ms;
-                        request.signal = Some(signal);
+                        if promote_on_timeout {
+                            // The executor arms no deadline: the process keeps
+                            // running past the timeout and this call bounds its
+                            // own wait on the job.
+                            request.on_expiry = Some(dsh_shell::ShellExpiry::None);
+                        }
+                        request.signal = Some(signal.clone());
                         if let Some(owner) = owner.as_ref() {
                             let policy = sandbox_policy
                                 .as_ref()
@@ -715,50 +846,131 @@ impl ToolPwshService {
                         let context_id = request.execution_context_id.clone();
                         if let (Some(sandbox),Some(policy))=(&sandbox,&request.sandbox_policy){sandbox.prepare_cancellable(policy, request.signal.clone()).await.map_err(shell_runtime_failure)?;}
                         mark_effects().map_err(|error| ToolBodyError::coded(error, "ExecutionContextError", "EXECUTION_CONTEXT_CHANGED"))?;
-                        let spec=shell.resolve(request);
+                        let mut spec=shell.resolve(request);
                         bind_context(executor_context(&spec)).map_err(ToolBodyError::plain)?;
-                        let result = shell
-                            .run(spec)
-                            .await
-                            .map_err(|error| {
-                                if let (Some(profiles),Some(context)) = (&profiles,&context_id) { profiles.report_failure(context,"shell"); }
-                                shell_runtime_failure(error)
-                            })?;
-                        let allow_nonzero = args.get("allow_nonzero") == Some(&serde_json::Value::Bool(true));
-                        if result.exit_code != Some(0) || result.signal.is_some() || result.timed_out || result.aborted {
-                            if let (Some(profiles),Some(context)) = (&profiles,&result.execution_context_id) { profiles.report_failure(context,"shell"); }
-                        }
-                        let mut receipt = output::result_json(&result, &call_id);
-                        receipt["retryContext"] = retry_context;
-                        let output = output::render_result(&receipt);
-                        if result.aborted {
-                            return Err(ToolBodyError::coded(format!("PowerShell command cancelled\n{output}"), "AbortError", "SHELL_ABORTED").with_receipt(receipt));
-                        }
-                        if result.timed_out {
-                            return Err(ToolBodyError::coded(format!("PowerShell command timed out after {} ms\n{output}", result.timeout_ms), "ShellError", "SHELL_TIMEOUT").with_receipt(receipt));
-                        }
-                        if let Some(sandbox) = &result.sandbox {
-                            if sandbox.runner_failed == Some(true) {
-                                return Err(ToolBodyError::coded(format!("Sandbox startup or cleanup failed; inspect the runtime before retrying the command.\n{output}"), "SandboxError", "SANDBOX_RUNNER_FAILED").with_receipt(receipt));
+                        // Promote-on-timeout (the official foreground-with-registry path):
+                        // the call registers its process as a job at its start, waits on the
+                        // job for the timeout budget, and a wait that expires with the
+                        // process still running hands the same id back that a
+                        // `run_in_background` call would have returned.
+                        if promote_on_timeout {
+                            let process_slot: Arc<std::sync::Mutex<Option<Arc<dyn ShellProcess>>>> =
+                                Arc::new(std::sync::Mutex::new(None));
+                            let process_shell = shell.clone();
+                            let job_spec = spec.clone();
+                            let job_profiles = profiles.clone();
+                            let job_slot = process_slot.clone();
+                            let registered = jobs.start(JobStart {
+                                kind: "pwsh".to_string(),
+                                label: command.to_string(),
+                                output_limit_bytes: None,
+                                owner: owner.clone(),
+                                run: Arc::new(move || {
+                                    let process = process_shell.start(job_spec.clone());
+                                    *job_slot
+                                        .lock()
+                                        .expect("pwsh job process slot poisoned") = Some(process.clone());
+                                    Arc::new(PwshJobHooks {
+                                        process,
+                                        profiles: job_profiles.clone(),
+                                        execution_context_id: job_spec.execution_context_id.clone(),
+                                        capability: Some("shell".into()),
+                                    })
+                                }),
+                            });
+                            match registered {
+                                // Registration refused: run in the foreground with the
+                                // timeout kill instead (the official fallback).
+                                Err(error) => {
+                                    ctx.logger.warn(&ctx, vec![arc(format!(
+                                        "pwsh: job registration refused, running in the foreground with the timeout kill instead: {error}"
+                                    ))]);
+                                    spec.on_expiry = dsh_shell::ShellExpiry::Kill;
+                                }
+                                Ok(id) => {
+                                    let wait_signal: Option<dsh_jobs::JobAbort> = Some(signal.clone());
+                                    match jobs
+                                        .wait(&id, spec.timeout_ms, owner.as_ref(), wait_signal)
+                                        .await
+                                    {
+                                        // Caller cancellation: stop the job on this call's own
+                                        // account and stay on it until it settles, so the
+                                        // settlement leaves with the call and no completion
+                                        // notice follows a result the caller never saw.
+                                        Err(_) => {
+                                            // A kill of our own registered id cannot hit an
+                                            // unknown-job or access error; the abort return wins
+                                            // either way.
+                                            let _ = jobs.kill(&id, owner.as_ref(), Some("tool call aborted".into()));
+                                            if let Ok(snapshot) = jobs
+                                                .wait(&id, spec.timeout_ms, owner.as_ref(), None)
+                                                .await
+                                            {
+                                                if snapshot.status.is_terminal() {
+                                                    let _ = jobs.remove(&id, owner.as_ref());
+                                                }
+                                            }
+                                            return Err(ToolBodyError::coded(
+                                                "PowerShell command cancelled".to_string(),
+                                                "AbortError",
+                                                "SHELL_ABORTED",
+                                            ));
+                                        }
+                                        // The wait expired with the process still running:
+                                        // promote. The one consuming read embeds the output so
+                                        // far; `job_output` continues exactly after it.
+                                        Ok(snapshot)
+                                            if matches!(
+                                                snapshot.status,
+                                                dsh_jobs::JobStatus::Running
+                                                    | dsh_jobs::JobStatus::Stopping
+                                            ) =>
+                                        {
+                                            let read = jobs
+                                                .read(&id, owner.as_ref())
+                                                .map_err(ToolBodyError::plain)?;
+                                            return Ok(output::promoted_json(
+                                                id.as_str(),
+                                                spec.timeout_ms,
+                                                read.text,
+                                            ));
+                                        }
+                                        // Settled before the timeout: the call carries the
+                                        // result, so the record the model never saw as a job id
+                                        // leaves with it (the official `registry.remove`).
+                                        Ok(_) => {
+                                            let process = process_slot
+                                                .lock()
+                                                .expect("pwsh job process slot poisoned")
+                                                .clone();
+                                            let result = match process {
+                                                Some(process) => process.result().await,
+                                                None => Err(
+                                                    "pwsh: job process handle missing after settlement"
+                                                        .to_string(),
+                                                ),
+                                            };
+                                            let result = result.map_err(|error| {
+                                                if let (Some(profiles),Some(context)) = (&profiles,&context_id) { profiles.report_failure(context,"shell"); }
+                                                shell_runtime_failure(error)
+                                            })?;
+                                            let receipt = foreground_receipt(
+                                                result,
+                                                &profiles,
+                                                retry_context,
+                                                &call_id,
+                                                allow_nonzero,
+                                            )?;
+                                            // Terminal by construction (the wait settled it);
+                                            // a removal failure cannot leave a live process.
+                                            let _ = jobs.remove(&id, owner.as_ref());
+                                            return Ok(receipt);
+                                        }
+                                    }
+                                }
                             }
-                            if sandbox.denied {
-                                return Err(ToolBodyError::coded(format!("The execution policy denied an operation. Diagnose the specific target and authorized scope before requesting any additional permission.\n{output}"), "SandboxError", "SANDBOX_DENIED").with_receipt(receipt));
-                            }
                         }
-                        if (result.exit_code != Some(0) || result.signal.is_some()) && !allow_nonzero {
-                            let hint = if output.contains("fatal: not a git repository") {
-                                "\nThis directory is not a Git repository. For optional inspection, first use Invoke-DshNativeProbe -FilePath git -ArgumentList @('rev-parse','--is-inside-work-tree'); run Git status/log only if ExitCode is 0. Continue ordinary file inspection without Git."
-                            } else if output.contains("Unable to read current working directory") {
-                                "\nThe current directory is unreadable; this is not evidence that .git is missing. Check the resolved workdir and sandbox runtime permissions before retrying."
-                            } else if output.contains("NativeCommandError") || output.contains("NativeCommandExitException") {
-                                "\nPowerShell interrupted native stderr handling; stderr text alone is not a failing exit code. For native tests or dependency checks with redirected stderr, use Invoke-DshNativeProbe and inspect its ExitCode and complete Output; allow_nonzero alone cannot resume an interrupted script."
-                            } else if result.sandbox.as_ref().is_some_and(|s| s.mode != dsh_sandbox::SandboxMode::DangerFullAccess)
-                                && (output.contains("FileNotFoundError") || output.contains("不存在") || output.contains("No such file")) {
-                                "\nVerify the exact path and chosen execution context before diagnosing a missing file or encoding issue. This message alone does not establish a sandbox denial. Diagnose the required target and inspect existing effects before any retry."
-                            } else { "" };
-                            return Err(ToolBodyError::coded(format!("PowerShell command failed (exit: {:?}, signal: {:?})\n{output}{hint}", result.exit_code, result.signal), "ShellError", "SHELL_FAILED").with_receipt(receipt));
-                        }
-                        Ok(receipt)
+                        run_foreground(&shell, spec, &profiles, &context_id, retry_context, &call_id, allow_nonzero).await
                     })
                 }),
                 finalize_content: None,
@@ -773,6 +985,37 @@ impl ToolPwshService {
 #[cfg(test)]
 mod tests {
     use super::escalation_mode_for_permissions;
+
+    #[test]
+    fn promoted_render_matches_the_official_wording_verbatim() {
+        let value = crate::output::promoted_json("pwsh-1", 80, "partial\n".to_string());
+        assert_eq!(
+            crate::output::render_promoted(&value),
+            "partial\n[still running after 80ms; moved to background job pwsh-1]\nThe command keeps running in the background. You will be notified when it finishes; read newer output with job_output, stop it with job_kill."
+        );
+        // Output without a trailing newline gains exactly one before the marker.
+        let value = crate::output::promoted_json("pwsh-2", 1500, "partial".to_string());
+        assert_eq!(
+            crate::output::render_promoted(&value),
+            "partial\n[still running after 1500ms; moved to background job pwsh-2]\nThe command keeps running in the background. You will be notified when it finishes; read newer output with job_output, stop it with job_kill."
+        );
+        // Empty output carries no leading blank line.
+        let value = crate::output::promoted_json("pwsh-3", 40, String::new());
+        assert_eq!(
+            crate::output::render_promoted(&value),
+            "[still running after 40ms; moved to background job pwsh-3]\nThe command keeps running in the background. You will be notified when it finishes; read newer output with job_output, stop it with job_kill."
+        );
+    }
+
+    #[test]
+    fn promote_config_defaults_on_and_off_is_expressible() {
+        assert!(super::ToolPwshConfig::default().promote_on_timeout.unwrap_or(true));
+        assert!(!super::ToolPwshConfig {
+            promote_on_timeout: Some(false),
+        }
+        .promote_on_timeout
+        .unwrap_or(true));
+    }
 
     #[test]
     fn managed_scratch_keeps_admitted_attachment_access_without_broadening_writes() {

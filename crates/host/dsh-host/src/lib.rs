@@ -4504,7 +4504,20 @@ fn compose_host_in_fiber(
                     );
                 }
                 Self::Pwsh => {
-                    dsh_tool_pwsh::ToolPwshService::install(ctx)
+                    // The pwsh tool's runtime config (the official
+                    // `promoteOnTimeout` plugin config; snake_case accepted as
+                    // the Rust-side alias). Absent fields default like the
+                    // official schema (promote-on-timeout on).
+                    let pwsh_config = config
+                        .downcast_ref::<serde_json::Value>()
+                        .map(|value| dsh_tool_pwsh::ToolPwshConfig {
+                            promote_on_timeout: value
+                                .get("promoteOnTimeout")
+                                .or_else(|| value.get("promote_on_timeout"))
+                                .and_then(serde_json::Value::as_bool),
+                        })
+                        .unwrap_or_default();
+                    dsh_tool_pwsh::ToolPwshService::install_with_config(ctx, pwsh_config)
                         .map_err(|error| PluginError::new(arc(error)))?;
                 }
                 Self::WorkflowEngine => {

@@ -1093,6 +1093,22 @@ impl JobRegistry for LocalJobRegistry {
         Ok(KillOutcome::Requested)
     }
 
+    fn remove(&self, id: &JobId, caller: Option<&Arc<dyn Agent>>) -> Result<(), String> {
+        let job = self.expect(id)?;
+        self.assert_access(&job, caller)?;
+        if !job.is_terminal() {
+            return Err(format!(
+                "job {id} is still {}; kill it and wait for settlement before removing it",
+                job.status.lock().as_str()
+            ));
+        }
+        let owner = job.owner.clone();
+        self.store.lock().remove(id);
+        // Removal is the one visible-set change no per-job record carries.
+        self.notify_changed(owner.as_ref());
+        Ok(())
+    }
+
     fn wait(
         &self,
         id: &JobId,

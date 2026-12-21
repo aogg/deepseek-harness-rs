@@ -21,6 +21,7 @@ impl ShellExecutor for RecordingExecutor {
             execution_context_id: request.execution_context_id,
             workdir: request.workdir.unwrap_or_default(),
             timeout_ms: request.timeout_ms.unwrap_or(1000),
+            on_expiry: request.on_expiry.unwrap_or_default(),
             stdout_max_bytes: 1024,
             signal: request.signal,
             stdin: request.stdin,

@@ -19,5 +19,6 @@ pub use profiles::{
 pub use render::{ParsedExitStatus, parse_exit_status};
 pub use types::{
     DSH_ENV_PREFIX, DshEnvironment, DshEnvironmentKey, ShellAbort, ShellExecRequest, ShellExecSpec,
-    ShellProcess, ShellProcessRead, ShellProcessStatus, ShellRunResult, ShellSandboxInfo,
+    ShellExpiry, ShellProcess, ShellProcessFacts, ShellProcessRead, ShellProcessStatus,
+    ShellRunResult, ShellSandboxInfo,
 };

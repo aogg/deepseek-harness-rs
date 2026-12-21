@@ -82,6 +82,17 @@ mod tests {
     }
 }
 
+/// What the executor arms at the spec's timeout expiry (TS `onExpiry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellExpiry {
+    /// Kill the command at expiry (the foreground default).
+    #[default]
+    Kill,
+    /// Arm no deadline: the command keeps running past the timeout and the
+    /// caller bounds its own wait (promote-on-timeout's registered run).
+    None,
+}
+
 /// A caller's execution REQUEST: `workdir` and `timeout_ms` are optional and
 /// filled by the executor's `resolve` from the implementation's config. This
 /// is the model-/plugin-facing shape (TS `ShellExecRequest`). Carries a
@@ -98,6 +109,9 @@ pub struct ShellExecRequest {
     pub workdir: Option<String>,
     /// Timeout override in milliseconds (implementations cap it).
     pub timeout_ms: Option<u64>,
+    /// What the executor arms at expiry; absent defaults to
+    /// [`ShellExpiry::Kill`].
+    pub on_expiry: Option<ShellExpiry>,
     /// Foreground stdout capture budget in bytes. Absent uses the executor's
     /// default output cap.
     pub stdout_max_bytes: Option<u64>,
@@ -123,6 +137,7 @@ impl ShellExecRequest {
             execution_context_id: None,
             workdir: None,
             timeout_ms: None,
+            on_expiry: None,
             stdout_max_bytes: None,
             signal: None,
             stdin: None,
@@ -145,6 +160,10 @@ pub struct ShellExecSpec {
     pub execution_context_id: Option<String>,
     pub workdir: String,
     pub timeout_ms: u64,
+    /// What the executor arms at expiry (TS `onExpiry`): [`ShellExpiry::Kill`]
+    /// kills at expiry, [`ShellExpiry::None`] arms no deadline and echoes the
+    /// timeout back on the result without ever firing it.
+    pub on_expiry: ShellExpiry,
     /// Resolved foreground stdout capture budget in bytes. `run()` uses it
     /// for stdout; background jobs and stderr keep the executor's own output
     /// cap.
@@ -175,7 +194,8 @@ pub struct ShellRunResult {
     /// Terminating signal (e.g. `SIGTERM`); `None` on normal exit.
     pub signal: Option<String>,
     /// True when the executor's own timeout was the FIRST cause to cut the
-    /// command short. Mutually exclusive with `aborted`.
+    /// command short. Mutually exclusive with `aborted`. Never true on a
+    /// spec resolved with [`ShellExpiry::None`] — that mode arms no deadline.
     pub timed_out: bool,
     /// True when the caller's abort signal was the FIRST cause to kill the
     /// command (and it was not the executor's own timeout).
@@ -222,6 +242,15 @@ pub struct ShellProcessRead {
     pub stderr_spill_path: Option<String>,
 }
 
+/// The spec facts a settled process handle echoes on
+/// [`ShellProcess::result`] (the TS `ShellExecution.result` identity fields).
+#[derive(Clone)]
+pub struct ShellProcessFacts {
+    pub execution_context_id: Option<String>,
+    pub executable: String,
+    pub timeout_ms: u64,
+}
+
 /// A background process handle returned by the executor's `start`. It is the
 /// only access path; buffered output remains readable after exit (TS
 /// `ShellProcess`).
@@ -244,4 +273,55 @@ pub trait ShellProcess: Send + Sync + 'static {
     /// Kill the process group. Returns false when it had already finished
     /// (no-op); idempotent.
     fn kill(&self) -> bool;
+    /// The foreground result (TS `ShellExecution.result`): resolves after
+    /// process close with the full run facts — exit status, retained output
+    /// and sandbox observations. Rejects only for infrastructure failures;
+    /// a spawn failure rejects with the same failure note its `done`
+    /// settlement put on the read path. The default synthesizes from the
+    /// handle's own facts; implementations that retain the separated streams
+    /// override it for faithful totals and identity. The `Arc` receiver keeps
+    /// the future `'static` without borrowing the caller's handle.
+    fn result(self: Arc<Self>) -> futures::future::BoxFuture<'static, Result<ShellRunResult, String>> {
+        Box::pin(async move {
+            self.done().await;
+            let mut read = self.read_output();
+            if self.status() == ShellProcessStatus::Killed
+                && self.exit_code().is_none()
+                && self.signal().is_none()
+            {
+                // A spawn failure settles as killed with the error on the
+                // read path; result() carries it as its rejection.
+                if read.delta.trim().is_empty() {
+                    read.delta = "process was killed without a failure note".to_string();
+                }
+                return Err(read.delta);
+            }
+            let (stdout, stderr) = match read.delta.split_once("\n[stderr]\n") {
+                Some((stdout, stderr)) => (stdout.to_string(), stderr.to_string()),
+                None => (std::mem::take(&mut read.delta), String::new()),
+            };
+            Ok(ShellRunResult {
+                execution_context_id: None,
+                executable: String::new(),
+                stdout_total_bytes: stdout.len() as u64,
+                stderr_total_bytes: stderr.len() as u64,
+                exit_code: self.exit_code(),
+                signal: self.signal(),
+                timed_out: false,
+                aborted: false,
+                timeout_ms: 0,
+                stdout: dsh_subprocess::CollectedOutput {
+                    text: stdout,
+                    truncated: read.lossy,
+                    spill_path: read.stdout_spill_path,
+                },
+                stderr: dsh_subprocess::CollectedOutput {
+                    text: stderr,
+                    truncated: false,
+                    spill_path: read.stderr_spill_path,
+                },
+                sandbox: self.sandbox(),
+            })
+        })
+    }
 }

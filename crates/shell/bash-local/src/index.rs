@@ -248,6 +248,7 @@ struct BashShellProcess {
     stderr: Arc<dyn SubprocessOutputReader>,
     done: Shared<BoxFuture<'static, ()>>,
     abort_predicate: Option<SubprocessAbort>,
+    facts: dsh_shell::ShellProcessFacts,
 }
 
 impl BashShellProcess {
@@ -349,6 +350,43 @@ impl ShellProcess for BashShellProcess {
         self.subprocess.terminate();
         true
     }
+
+    fn result(self: Arc<Self>) -> BoxFuture<'static, Result<ShellRunResult, String>> {
+        Box::pin(async move {
+            let done = self.done.clone();
+            done.await;
+            let _ = self.subprocess.wait_for_exit(None).await;
+            let stdout_read = self.stdout.read_from(0);
+            let stderr_read = self.stderr.read_from(0);
+            let killed = *self.state.status.lock() == ShellProcessStatus::Killed;
+            let abort_predicate = self.abort_predicate.clone();
+            Ok(ShellRunResult {
+                execution_context_id: self.facts.execution_context_id.clone(),
+                executable: self.facts.executable.clone(),
+                stdout_total_bytes: stdout_read.next_offset,
+                stderr_total_bytes: stderr_read.next_offset,
+                exit_code: *self.state.exit_code.lock(),
+                signal: self.state.signal.lock().clone(),
+                // The background lifecycle arms no executor deadline; a
+                // timeout kill is impossible and a cancel shows as the
+                // caller's abort predicate.
+                timed_out: false,
+                aborted: killed && abort_predicate.as_ref().is_some_and(|abort| abort()),
+                timeout_ms: self.facts.timeout_ms,
+                stdout: CollectedOutput {
+                    text: stdout_read.text,
+                    truncated: stdout_read.lossy,
+                    spill_path: stdout_read.spill_path,
+                },
+                stderr: CollectedOutput {
+                    text: stderr_read.text,
+                    truncated: stderr_read.lossy,
+                    spill_path: stderr_read.spill_path,
+                },
+                sandbox: self.state.sandbox.lock().clone(),
+            })
+        })
+    }
 }
 
 /// The handle for a spawn that failed before any process ran (the TS
@@ -385,6 +423,17 @@ impl ShellProcess for FailedShellProcess {
 
     fn kill(&self) -> bool {
         false
+    }
+
+    fn result(self: Arc<Self>) -> BoxFuture<'static, Result<ShellRunResult, String>> {
+        let note = self.state.spawn_failure_note.lock().take();
+        Box::pin(async move {
+            // A spawn failure settles as killed with the error on the read
+            // path; result() carries the same failure as its rejection.
+            Err(note.unwrap_or_else(|| {
+                "bash-local: spawn failed without a failure note".to_string()
+            }))
+        })
     }
 }
 
@@ -572,9 +621,16 @@ impl LocalBashExecutor {
                 return Err("[SANDBOX_UNAVAILABLE] bash-local has no sandbox adapter; refusing restricted execution".into());
             }
             let executable = argv[0].clone();
-            // disposal clears its timer.
+            // disposal clears its timer. `onExpiry: none` arms no deadline:
+            // timeout 0 is the deadline helper's internal no-timer sentinel,
+            // so only upstream cancellation can cut the run short (the
+            // promote-on-timeout caller bounds its own wait).
+            let expiry_ms = match spec.on_expiry {
+                dsh_shell::ShellExpiry::Kill => spec.timeout_ms,
+                dsh_shell::ShellExpiry::None => 0,
+            };
             let upstream = DeadlineSignal::never();
-            let mut deadline = deadline(Some(&upstream), spec.timeout_ms, "BASH_TIMEOUT");
+            let mut deadline = deadline(Some(&upstream), expiry_ms, "BASH_TIMEOUT");
             let fused = Arc::new(std::mem::replace(
                 &mut deadline.signal,
                 DeadlineSignal::never(),
@@ -653,6 +709,11 @@ impl LocalBashExecutor {
         }
         // Background runs ignore timeoutMs; callers stop them through kill()
         // or spec.signal.
+        let identity = dsh_shell::ShellProcessFacts {
+            execution_context_id: spec.execution_context_id.clone(),
+            executable: argv[0].clone(),
+            timeout_ms: spec.timeout_ms,
+        };
         let config = self.config();
         let abort_predicate = spec.signal.clone();
         let spawn = Self::spawn_spec(
@@ -754,6 +815,7 @@ impl LocalBashExecutor {
             stderr,
             done,
             abort_predicate,
+            facts: identity,
         })
     }
 }
@@ -789,6 +851,7 @@ impl ShellExecutor for LocalBashExecutor {
                     .unwrap_or_else(|_| ".".to_string())
             }),
             timeout_ms,
+            on_expiry: request.on_expiry.unwrap_or_default(),
             stdout_max_bytes,
             signal: request.signal,
             stdin: request.stdin,

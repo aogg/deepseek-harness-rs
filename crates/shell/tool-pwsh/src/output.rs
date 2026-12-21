@@ -106,7 +106,7 @@ pub(crate) fn render_result(value: &Value) -> String {
 
 pub(crate) fn schema() -> Value {
     json!({"type":"object", "properties": {
-        "kind":{"type":"string"}, "jobId":{"type":"string"},
+        "kind":{"type":"string"}, "jobId":{"type":"string"}, "timeoutMs":{"type":"integer"}, "output":{"type":"string"},
         "executionId":{"type":"string"}, "executionContextId":{"oneOf":[{"type":"string"},{"type":"null"}]},
         "executable":{"type":"string"}, "phase":{"type":"string"},
         "processState":{"type":"string"}, "exitCode":{"oneOf":[{"type":"integer"},{"type":"null"}]},
@@ -115,6 +115,36 @@ pub(crate) fn schema() -> Value {
         "stdout":{"type":"string"}, "streams":{"type":"object"}, "diagnostics":{"type":"array"},
         "steps":{"type":"array"}
     }, "required":["kind"]})
+}
+
+/// The structured value a foreground call returns when its wait expired with
+/// the process still running (the official `kind: "promoted"` shape).
+pub(crate) fn promoted_json(job_id: &str, timeout_ms: u64, output: String) -> Value {
+    json!({
+        "kind": "promoted",
+        "jobId": job_id,
+        "timeoutMs": timeout_ms,
+        "output": output,
+    })
+}
+
+/// Shape a promoted call into the text the model sees: the output captured so
+/// far (one consuming registry read taken at that point, so `job_output`
+/// continues exactly after it), then the still-running marker and the job
+/// hand-off guidance (the official `renderPromoted`, kept verbatim).
+pub(crate) fn render_promoted(value: &Value) -> String {
+    let output = value["output"].as_str().unwrap_or_default();
+    let output = if !output.is_empty() && !output.ends_with('\n') {
+        format!("{output}\n")
+    } else {
+        output.to_string()
+    };
+    format!(
+        "{}[still running after {}ms; moved to background job {}]\nThe command keeps running in the background. You will be notified when it finishes; read newer output with job_output, stop it with job_kill.",
+        output,
+        value["timeoutMs"].as_u64().unwrap_or_default(),
+        value["jobId"].as_str().unwrap_or_default()
+    )
 }
 
 #[cfg(test)]
