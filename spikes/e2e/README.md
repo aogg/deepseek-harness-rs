@@ -20,19 +20,31 @@ spikes/e2e/run_e2e.py --mode api
 
 # 只要浏览器 UI 流程；浏览器未连接时最多等 5 分钟再判阻塞
 spikes/e2e/run_e2e.py --mode ui --browser-wait-min 5
+
+# CDP 通道（现行有效，2026-12-21 起）：六步 UI 流程 + 6 张截图
+# 前置两条 SSH 隧道与 gs-mac 隔离调试实例，见 docs/e2e-report.md §6
+spikes/e2e/ui_cdp.py
 ```
 
-## 两个通道
+## 通道
 
 - **api**：直接打公开 HTTP RPC（`POST /api/<method>` 旧信封 +
   `POST /api/<ns>/<method>` Typert Remote 信封），覆盖会话列表 → 新建 →
   mock 流式回复 → 会话切换/隔离 → pluginManager/remoteRegistry →
   列表含新会话，全部带断言。
-- **ui**：gs-mac 的 **ego lite 有头浏览器**（约束：禁无头、禁下载浏览器）。
-  bsk CLI 只存在于 browser-skill-server 容器内，脚本经 http-shell 服务把
-  `docker exec browser-skill-server bsk ...` 命令送进去执行；aria snapshot
-  驱动（`@eN` ref 定位，不写死 CSS），每步 `bsk screenshot` 后用 base64 经
-  同一文本通道带回本地解码保存。
+- **ui（CDP，现行）**：`ui_cdp.py` + `cdp_session.mjs`（node ≥22 内置
+  WebSocket）经 CDP 直驱 gs-mac 有头 ego lite **隔离实例**
+  （`--remote-debugging-port=9223 --user-data-dir=/tmp/ego-e2e`，不碰
+  mac 上既有实例）。CDP 只绑回环 → 走 `ssh -L 19223:127.0.0.1:9223`；
+  gs-mac 无到容器 docker 网段的路由 → 被测页面走
+  `ssh -R 38090:127.0.0.1:38090` 反向隧道。六步语义与 api 模式对齐，
+  截图经 `Page.captureScreenshot` 直接落 `/code/www/.dsh/tmp/e2e/pic/`，
+  输入用 CDP `Input.insertText` 真实键入（React 受控 composer 不吃合成
+  value-set）。约束遵循：无头禁用、不下载浏览器、不动 bsk。
+- **ui（bsk，已废弃留档）**：`run_e2e.py --mode ui` 保留旧 bsk 桥接实现
+  （aria snapshot `@eN` ref 驱动 + base64 文本通道回传截图）。自
+  2026-12-20 起该通道不可用（bsk daemon 无浏览器连接且无远程拉起通道），
+  仅作历史参考，勿再投入。
 
 ## 浏览器在线前提
 
