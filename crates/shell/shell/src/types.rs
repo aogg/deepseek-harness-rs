@@ -117,6 +117,10 @@ pub struct ShellExecRequest {
     pub stdout_max_bytes: Option<u64>,
     /// Abort signal — implementations kill the command when it fires.
     pub signal: Option<ShellAbort>,
+    /// Optional push-side abort event mirroring [`Self::signal`]; lets
+    /// executors bridge the caller's abort without polling the predicate.
+    /// Must come from the same abort source as `signal`.
+    pub abort_event: Option<tokio::sync::watch::Receiver<bool>>,
     /// Bytes to write to the command's stdin, then close it.
     pub stdin: Option<String>,
     /// Ordinary environment entries, merged after the credential scrub.
@@ -140,6 +144,7 @@ impl ShellExecRequest {
             on_expiry: None,
             stdout_max_bytes: None,
             signal: None,
+            abort_event: None,
             stdin: None,
             env: None,
             dsh_env: None,
@@ -170,6 +175,9 @@ pub struct ShellExecSpec {
     pub stdout_max_bytes: u64,
     /// Abort signal — implementations kill the command when it fires.
     pub signal: Option<ShellAbort>,
+    /// Optional push-side abort event mirroring [`Self::signal`] (carried
+    /// through from the request). Must come from the same abort source.
+    pub abort_event: Option<tokio::sync::watch::Receiver<bool>>,
     /// Bytes to write to stdin before closing it; absent means no stdin.
     pub stdin: Option<String>,
     /// Ordinary environment entries carried through from the request;

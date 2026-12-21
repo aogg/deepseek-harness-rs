@@ -590,6 +590,11 @@ pub struct GenerateOptions {
     pub stop: Option<Vec<String>>,
     /// Cancellation predicate (TS `AbortSignal`); `Some(|| true)` = aborted.
     pub signal: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Optional push-side abort event mirroring [`Self::signal`]: adapters
+    /// with event-aware cancel waits wake at the abort instant instead of
+    /// polling the predicate on a timer. `None` keeps the legacy poll. Must
+    /// come from the same abort source as `signal`.
+    pub signal_event: Option<tokio::sync::watch::Receiver<bool>>,
     /// Session identity stamped by the loop (TS branded `SessionId`; the
     /// llm crate cannot depend on dsh-session, so it is a plain string).
     pub session_id: Option<String>,

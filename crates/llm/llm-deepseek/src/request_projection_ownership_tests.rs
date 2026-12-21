@@ -18,6 +18,8 @@ fn request(content: Vec<dsh_llm::ContentBlock>) -> GenerateOptions {
         max_tokens: Some(8192),
         stop: Some(vec!["END".into()]),
         signal: Some(Arc::new(|| false)),
+        // No push-side abort event at this call site; adapters keep the predicate poll.
+        signal_event: None,
         session_id: Some("projection-fixture".into()),
         purpose: None,
         agent_loop_request: true,

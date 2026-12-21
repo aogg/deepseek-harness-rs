@@ -556,6 +556,7 @@ impl EnvironmentCapabilities {
             },
             grace_ms: 200,
             signal: Some(signal),
+            abort_event: None,
             env: Some(vec![
                 ("NODE_OPTIONS".into(), None),
                 ("PYTHONSTARTUP".into(), None),

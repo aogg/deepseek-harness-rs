@@ -168,6 +168,8 @@ async fn admitted_files_reach_the_provider_as_handles_and_only_their_session_can
         max_tokens: None,
         stop: None,
         signal: None,
+        // No push-side abort event at this call site; adapters keep the predicate poll.
+        signal_event: None,
         session_id: Some(agent.id().to_string()),
         purpose: None,
         agent_loop_request: false,

@@ -50,6 +50,7 @@ pub(crate) async fn request(
         encoded,
         &headers,
         options.signal.clone(),
+        options.signal_event.clone(),
         options.telemetry.clone(),
     )
     .await
@@ -97,8 +98,10 @@ pub(crate) async fn consume_response(
                     .map_err(|error| failure(format!("Anthropic stream failed: {error}"), "TRANSPORT"))?,
                 _ = sender.closed() => return Err(failure("Anthropic consumer closed", "CANCELLED")),
                 _ = tokio::time::sleep_until(progress_deadline) => return Err(failure("[phase:stream_progress] No observable Anthropic progress before the deadline", "TIMEOUT")),
-                _ = tokio::time::sleep(Duration::from_millis(15)) => {
-                    if options.signal.as_ref().is_some_and(|signal| signal()) { return Err(failure("Anthropic stream cancelled", "CANCELLED")); }
+                // Push-side abort event when provided; the same helper keeps
+                // the legacy 15 ms predicate poll for closure-only sources.
+                _ = transport::wait_for_cancel(options.signal.clone(), options.signal_event.clone()) => {
+                    return Err(failure("Anthropic stream cancelled", "CANCELLED"));
                 }
             }
         };

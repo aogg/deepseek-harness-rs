@@ -217,6 +217,7 @@ impl Manager {
                     },
                     grace_ms: 2000,
                     signal: Some(Arc::new(move || cancel.cancelled.load(Ordering::Acquire))),
+                    abort_event: None,
                     env: Some(vec![
                         ("DSH_HOME".into(), Some(home.to_string_lossy().into_owned())),
                         ("DSH_PLUGIN_OPERATION_ID".into(), Some(status.operation_id)),

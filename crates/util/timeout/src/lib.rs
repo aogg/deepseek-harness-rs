@@ -89,6 +89,10 @@ struct SignalInner {
     cancelled: AtomicBool,
     reason: Mutex<Option<TimeoutReason>>,
     notify: Notify,
+    /// Push-side mirror of `cancelled` so event-driven waiters (subprocess
+    /// abort watchers, shell bridges) observe the abort without polling the
+    /// predicate. Final value `true`; sent once at the first abort.
+    watch: tokio::sync::watch::Sender<bool>,
 }
 
 impl DeadlineSignal {
@@ -98,8 +102,15 @@ impl DeadlineSignal {
                 cancelled: AtomicBool::new(false),
                 reason: Mutex::new(None),
                 notify: Notify::new(),
+                watch: tokio::sync::watch::channel(false).0,
             }),
         }
+    }
+
+    /// An event-side handle mirroring this signal's abort: waiters subscribe
+    /// and are woken at the abort instant instead of polling the predicate.
+    pub fn abort_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.inner.watch.subscribe()
     }
 
     /// A signal that never aborts.
@@ -125,6 +136,7 @@ impl DeadlineSignal {
         *current_reason = reason;
         drop(current_reason);
         self.inner.notify.notify_waiters();
+        self.inner.watch.send_replace(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -437,5 +449,49 @@ pub fn timeout_of(reason: Option<&TimeoutReason>, code: Option<&str>) -> Option<
         None => Some(reason.clone()),
         Some(code) if reason.code == code => Some(reason.clone()),
         Some(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod abort_watch_tests {
+    //! The push-side abort event mirrors `cancel`: subscribers wake at the
+    //! cancel instant (no poll cadence) and pre-cancelled signals read
+    //! immediately.
+
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancel_wakes_subscribers_immediately() {
+        let signal = DeadlineSignal::new();
+        let mut watch = signal.abort_watch();
+        // Subscribe first so the event wait is parked before the cancel.
+        assert!(!*watch.borrow_and_update());
+
+        let started = std::time::Instant::now();
+        let waiter = tokio::spawn(async move {
+            watch.changed().await.expect("sender outlives the test");
+            *watch.borrow_and_update()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        signal.cancel(None);
+        let fired = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("abort event wakes the parked subscriber")
+            .expect("waiter task completes");
+        assert!(fired);
+        let reaction = started.elapsed();
+        assert!(
+            reaction < Duration::from_millis(100),
+            "subscriber wakes at the cancel instant, took {reaction:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_signal_reads_true_without_wait() {
+        let signal = DeadlineSignal::never();
+        signal.cancel(None);
+        let mut watch = signal.abort_watch();
+        assert!(*watch.borrow_and_update(), "pre-cancelled event reads true");
     }
 }

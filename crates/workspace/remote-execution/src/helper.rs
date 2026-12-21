@@ -538,6 +538,7 @@ pub async fn worker(root: PathBuf, id: &str) -> Result<(), String> {
                 .collect(),
         ),
         signal: None,
+        abort_event: None,
         grace_ms: 500,
         stdio: SubprocessStdio {
             stdin: execution

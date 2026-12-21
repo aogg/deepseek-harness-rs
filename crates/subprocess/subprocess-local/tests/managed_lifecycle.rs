@@ -23,6 +23,7 @@ fn spec(mode: &str) -> SubprocessSpawnSpec {
         },
         grace_ms: 100,
         signal: None,
+        abort_event: None,
         env: None,
     }
 }

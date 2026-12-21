@@ -288,6 +288,7 @@ impl Manager {
                     stderr: collect(),
                 },
                 signal: Some(Arc::new(move || signal.load(Ordering::SeqCst))),
+                abort_event: None,
                 env: None,
             })
             .map_err(|_| "无法启动 OpenSSH，请安装 SSH 客户端")?;

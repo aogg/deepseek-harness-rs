@@ -233,6 +233,7 @@ async fn run_command(
             },
             grace_ms: cfg.grace_ms,
             signal: Some(signal),
+            abort_event: None,
             env: None,
         })
         .map_err(|error| {

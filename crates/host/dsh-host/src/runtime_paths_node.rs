@@ -109,6 +109,7 @@ async fn output(
             },
             grace_ms: 300,
             signal: None,
+            abort_event: None,
             env: Some(vec![("NODE_OPTIONS".into(), None)]),
         })
         .map_err(|_| "Node 运行程序无法启动".to_string())?;

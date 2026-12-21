@@ -182,6 +182,7 @@ async fn read_owned(
     limit: usize,
     sender: &tokio::sync::mpsc::Sender<StreamChunk>,
     cancelled: &Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: &Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Vec<u8>, LlmFailure> {
     let read = tokio::time::timeout(Duration::from_secs(25), read_limited(response, limit));
     tokio::pin!(read);
@@ -189,7 +190,9 @@ async fn read_owned(
         tokio::select! {
             result=&mut read=>return result.map_err(|_|failure("Devin response body timed out","TIMEOUT"))?.map_err(|error|failure(error,"TRANSPORT")),
             _=sender.closed()=>return Err(failure("Devin consumer closed","CANCELLED")),
-            _=tokio::time::sleep(Duration::from_millis(15))=>if cancelled.as_ref().is_some_and(|signal|signal()){
+            // Push-side abort event when provided; the same helper keeps the
+            // legacy 15 ms predicate poll for closure-only sources.
+            _=crate::transport::wait_for_cancel(cancelled.clone(),event.clone())=>{
                 return Err(failure("Devin request cancelled","CANCELLED"));
             }
         }
@@ -220,6 +223,7 @@ async fn send(
     request: reqwest::RequestBuilder,
     sender: &tokio::sync::mpsc::Sender<StreamChunk>,
     cancelled: &Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: &Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<reqwest::Response, LlmFailure> {
     let response = tokio::time::timeout(Duration::from_secs(60), request.send());
     tokio::pin!(response);
@@ -228,7 +232,9 @@ async fn send(
             result=&mut response=>return result.map_err(|_|failure("Devin response headers timed out","TIMEOUT"))?
                 .map_err(|_|failure("Devin connection failed","TRANSPORT")),
             _=sender.closed()=>return Err(failure("Devin stream consumer closed","CANCELLED")),
-            _=tokio::time::sleep(Duration::from_millis(15))=>if cancelled.as_ref().is_some_and(|signal|signal()){
+            // Push-side abort event when provided; the same helper keeps the
+            // legacy 15 ms predicate poll for closure-only sources.
+            _=crate::transport::wait_for_cancel(cancelled.clone(),event.clone())=>{
                 return Err(failure("Devin request cancelled","CANCELLED"));
             }
         }
@@ -258,10 +264,11 @@ pub(crate) async fn request(
             .timeout(Duration::from_secs(25)),
         sender,
         &cancelled,
+        &options.signal_event,
     )
     .await?;
     let status = response.status();
-    let bytes = read_owned(response, MAX_FRAME, sender, &cancelled).await?;
+    let bytes = read_owned(response, MAX_FRAME, sender, &cancelled, &options.signal_event).await?;
     if !status.is_success() {
         return Err(safe_error(status, &bytes, &[token]));
     }
@@ -312,6 +319,7 @@ pub(crate) async fn request(
             .body(envelope),
         sender,
         &cancelled,
+        &options.signal_event,
     )
     .await?;
     if let Some(telemetry) = &options.telemetry {
@@ -319,7 +327,7 @@ pub(crate) async fn request(
     }
     let status = response.status();
     if !status.is_success() {
-        let bytes = read_owned(response, 1024 * 1024, sender, &cancelled).await?;
+        let bytes = read_owned(response, 1024 * 1024, sender, &cancelled, &options.signal_event).await?;
         let details = (bytes.len() <= 16 * 1024)
             .then(|| serde_json::from_slice::<Value>(&bytes).ok())
             .flatten();
@@ -348,7 +356,9 @@ pub(crate) async fn request(
                     .map_err(|_|failure("Devin stream connection failed","TRANSPORT"))?,
                 _=sender.closed()=>return Err(failure("Devin stream consumer closed","CANCELLED")),
                 _=tokio::time::sleep_until(progress_deadline)=>return Err(failure("[phase:stream_progress] No observable Devin progress before the deadline","TIMEOUT")),
-                _=tokio::time::sleep(Duration::from_millis(15))=>if cancelled.as_ref().is_some_and(|signal|signal()){
+                // Push-side abort event when provided; the same helper keeps
+                // the legacy 15 ms predicate poll for closure-only sources.
+                _=crate::transport::wait_for_cancel(cancelled.clone(),options.signal_event.clone())=>{
                     return Err(failure("Devin stream cancelled","CANCELLED"));
                 }
             }

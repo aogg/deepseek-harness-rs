@@ -189,6 +189,7 @@ impl StdioClient {
                 },
                 grace_ms: config.close_timeout.as_millis().min(u64::MAX as u128) as u64,
                 signal: None,
+                abort_event: None,
                 env: Some(
                     config
                         .env

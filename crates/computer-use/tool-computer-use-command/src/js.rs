@@ -161,6 +161,7 @@ impl ComputerJs {
                 },
                 grace_ms: 1000,
                 signal: None,
+                abort_event: None,
                 env: Some(vec![("NODE_OPTIONS".into(), None)]),
             })
             .map_err(ToolBodyError::plain)?;

@@ -344,6 +344,10 @@ pub async fn generate_session_title_with_llm(
         max_tokens: Some(config.max_output_tokens),
         stop: None,
         signal: Some(signal_predicate),
+        // The predicate fuses a request-side flag with this deadline signal;
+        // the deadline's watch alone would miss the request half, so no
+        // event is offered and adapters keep the predicate poll.
+        signal_event: None,
         session_id: Some(request.session.id().to_string()),
         purpose: Some("session-title".to_string()),
         agent_loop_request: false,

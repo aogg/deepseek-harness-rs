@@ -447,6 +447,7 @@ impl SubagentProvider for CodexProvider {
                 },
                 grace_ms: self.config.dispose_grace_ms,
                 signal: None,
+                abort_event: None,
                 env: Some(
                     self.config
                         .env

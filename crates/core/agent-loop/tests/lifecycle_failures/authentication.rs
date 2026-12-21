@@ -833,6 +833,8 @@ async fn auxiliary_llm_stream_binds_the_turn_before_any_conversation_request() {
                         max_tokens: None,
                         stop: None,
                         signal: None,
+                        // No push-side abort event at this call site; adapters keep the predicate poll.
+                        signal_event: None,
                         session_id: None,
                         telemetry: None,
                     };

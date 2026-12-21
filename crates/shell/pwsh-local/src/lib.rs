@@ -397,6 +397,7 @@ impl ShellExecutor for LocalPwshExecutor {
                 .stdout_max_bytes
                 .unwrap_or(self.config.max_output_bytes.unwrap_or(64_000)),
             signal: request.signal,
+            abort_event: request.abort_event,
             stdin: request.stdin,
             env: request.env,
             dsh_env: request.dsh_env,
@@ -487,6 +488,10 @@ impl ShellExecutor for LocalPwshExecutor {
                 },
                 grace_ms: config.grace_ms.unwrap_or(3_000),
                 signal,
+                // Same abort source as the wrapped predicate above (the
+                // caller's `spec.signal`); lets the subprocess watcher react
+                // by event instead of polling the closure.
+                abort_event: spec.abort_event.clone(),
                 env: Some(env),
             })?;
             let mut process_guard = dsh_subprocess::SubprocessRunGuard::new(handle.clone());
@@ -694,6 +699,7 @@ impl ShellExecutor for LocalPwshExecutor {
             },
             grace_ms: self.config.grace_ms.unwrap_or(3_000),
             signal: spec.signal,
+            abort_event: spec.abort_event,
             env: Some(env),
         }) {
             Ok(handle) => handle,

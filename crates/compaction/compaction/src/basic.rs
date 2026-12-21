@@ -666,6 +666,9 @@ impl BasicCompactionEngine {
             max_tokens: Some(policy.max_tokens),
             stop: None,
             signal: signal.cloned(),
+            // Closure-only abort source at this seam; adapters keep the
+            // predicate poll.
+            signal_event: None,
             session_id: Some(agent.session.id().to_string()),
             purpose: Some("compaction".to_string()),
             agent_loop_request: false,

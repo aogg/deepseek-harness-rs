@@ -160,6 +160,7 @@ pub(crate) async fn clone_repository(
             signal: Some(Arc::new(move || {
                 signal.load(Ordering::SeqCst) || deadline.elapsed() >= Duration::from_secs(600)
             })),
+            abort_event: None,
             env: Some(vec![
                 ("GIT_TERMINAL_PROMPT".into(), Some("0".into())),
                 ("GCM_INTERACTIVE".into(), Some("Never".into())),

@@ -16,6 +16,8 @@ mod tool_schema;
 mod translate;
 
 #[cfg(test)]
+mod cancel_event_tests;
+#[cfg(test)]
 mod reasoning_mapping_tests;
 mod transport;
 mod upload_index;
@@ -814,6 +816,7 @@ fn request_with_messages(
         max_tokens: options.max_tokens,
         stop: options.stop.clone(),
         signal: options.signal.clone(),
+        signal_event: options.signal_event.clone(),
         session_id: options.session_id.clone(),
         purpose: options.purpose.clone(),
         agent_loop_request: options.agent_loop_request,
@@ -1288,10 +1291,11 @@ fn project_exact_request<'a>(
 async fn prepare_attachments<T>(
     future: impl std::future::Future<Output = Result<T, LlmFailure>>,
     signal: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<T, LlmFailure> {
     tokio::select! {
         biased;
-        _=transport::wait_for_cancel(signal.clone())=>Err(failure("[phase:attachment_prepare] request cancelled", "CANCELLED")),
+        _=transport::wait_for_cancel(signal.clone(),event.clone())=>Err(failure("[phase:attachment_prepare] request cancelled", "CANCELLED")),
         result=tokio::time::timeout(Duration::from_secs(120),future)=>{
             if signal.as_ref().is_some_and(|cancelled|cancelled()) {return Err(failure("[phase:attachment_prepare] request cancelled", "CANCELLED"));}
             result.map_err(|_|failure("[phase:attachment_prepare] total preparation deadline exceeded (120000 ms)","TIMEOUT"))?
@@ -1312,9 +1316,13 @@ mod preparation_budget_tests {
     #[tokio::test(start_paused = true)]
     async fn preparation_has_one_total_budget() {
         let started = tokio::time::Instant::now();
-        let error = prepare_attachments(std::future::pending::<Result<(), LlmFailure>>(), None)
-            .await
-            .unwrap_err();
+        let error = prepare_attachments(
+            std::future::pending::<Result<(), LlmFailure>>(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.code, "TIMEOUT");
         assert!(error.message.contains("attachment_prepare"));
         assert_eq!(started.elapsed(), Duration::from_secs(120));
@@ -1328,6 +1336,7 @@ mod preparation_budget_tests {
                 Ok(())
             },
             Some(Arc::new(|| true)),
+            None,
         )
         .await
         .unwrap_err();
@@ -1940,6 +1949,7 @@ async fn request_chunks(
         let (image_urls, image_meta) = prepare_attachments(
             resolve_image_urls(&options, attachment_store.as_ref()),
             cancelled.clone(),
+            options.signal_event.clone(),
         )
         .await?;
         let exact_options = project_exact_request(
@@ -1995,6 +2005,7 @@ async fn request_chunks(
             ),
             sender,
             cancelled.clone(),
+            options.signal_event.clone(),
             options.session_id.as_deref(),
             &exact_options.messages,
             options.telemetry.clone(),
@@ -2063,7 +2074,9 @@ async fn request_chunks(
             };
             Ok(prepared)
         };
-        let (mut body, used_files) = prepare_attachments(preparation, cancelled.clone()).await?;
+        let (mut body, used_files) =
+            prepare_attachments(preparation, cancelled.clone(), options.signal_event.clone())
+                .await?;
         if !messages_api {
             compat::apply_chat(
                 &mut body,
@@ -2104,6 +2117,7 @@ async fn request_chunks(
             encoded,
             &headers,
             cancelled.clone(),
+            options.signal_event.clone(),
             options.telemetry.clone(),
         )
         .await
@@ -2190,6 +2204,7 @@ async fn request_chunks(
                 ),
                 sender,
                 cancelled.clone(),
+                options.signal_event.clone(),
                 options.session_id.as_deref(),
                 &exact_options.messages,
                 options.telemetry.clone(),
@@ -2221,7 +2236,7 @@ async fn request_chunks(
                     }
                 })?,
             _ = sender.closed() => return Err(failure("DeepSeek stream consumer closed", "CANCELLED")),
-            _ = transport::wait_for_cancel(cancelled.clone()) => return Err(failure("DeepSeek stream cancelled", "CANCELLED")),
+            _ = transport::wait_for_cancel(cancelled.clone(), options.signal_event.clone()) => return Err(failure("DeepSeek stream cancelled", "CANCELLED")),
             _ = tokio::time::sleep_until(progress_deadline) => return Err(failure("[phase:stream_progress] No observable model progress before the deadline", "TIMEOUT")),
         };
         let Some(bytes) = bytes else {
@@ -2289,6 +2304,7 @@ async fn request_responses_chunks(
     attribution: &[(String, String)],
     sender: &tokio::sync::mpsc::Sender<StreamChunk>,
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: Option<tokio::sync::watch::Receiver<bool>>,
     session_id: Option<&str>,
     history: &[dsh_llm::Message],
     telemetry: Option<dsh_llm::RequestTelemetry>,
@@ -2367,6 +2383,7 @@ async fn request_responses_chunks(
         encoded,
         attribution,
         cancelled.clone(),
+        event.clone(),
         telemetry.clone(),
     )
     .await
@@ -2409,12 +2426,9 @@ async fn request_responses_chunks(
                     .map_err(|error| failure(format!("Responses API stream failed: {error}"), "TRANSPORT"))?,
             _ = sender.closed() => return Err(failure("Responses stream consumer closed", "CANCELLED")),
             _ = tokio::time::sleep_until(progress_deadline) => return Err(failure("[phase:stream_progress] No observable Responses progress before the deadline", "TIMEOUT")),
-            _ = async {
-                loop {
-                    if cancelled.as_ref().is_some_and(|is_cancelled| is_cancelled()) { break; }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            } => return Err(failure("Responses stream cancelled", "CANCELLED")),
+            // Push-side abort event when provided; the same helper keeps the
+            // legacy 10 ms predicate poll for closure-only sources.
+            _ = transport::wait_for_cancel(cancelled.clone(), event.clone()) => return Err(failure("Responses stream cancelled", "CANCELLED")),
         };
         let Some(bytes) = bytes else { break };
         for payload in parser.push(&bytes) {

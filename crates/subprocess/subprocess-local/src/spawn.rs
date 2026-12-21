@@ -107,7 +107,12 @@ pub trait LocalSubprocessHandle: SubprocessHandle {
     fn terminate_for_host_exit(&self);
 }
 
-/// Liveness-poll cadence for tree-exit waits (TS `sleepTick`).
+/// Fallback probe cadence for waits that have no event source: the
+/// tree-exit observer now follows the direct-child exit event (watch) and
+/// only falls back to probing while detached descendants keep the tree
+/// alive; closure-only abort predicates keep this cadence (Rust closures
+/// have no wakeable event target — TS `sleepTick` alignment was replaced by
+/// event-driven waits; the tick remains solely as the closure fallback).
 const SLEEP_TICK_MS: u64 = 15;
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -454,7 +459,12 @@ struct TreeShared {
     platform: String,
     grace_ms: u64,
     abort: Option<SubprocessAbort>,
+    /// Push-side mirror of `abort` (TS has no equivalent — the closure seam
+    /// cannot wake waiters). `None` keeps the legacy predicate poll.
+    abort_event: Option<tokio::sync::watch::Receiver<bool>>,
     abort_reacted: AtomicBool,
+    /// Exit event for the direct child, fired by settlement (`exit_tx`).
+    exit_watch: tokio::sync::watch::Receiver<bool>,
     taskkill: Arc<dyn Fn(i32) + Send + Sync>,
     /// Linux-only group probe; unused on non-POSIX builds.
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -595,6 +605,29 @@ impl TreeShared {
             .get_or_init(|| {
                 let shared = self.clone();
                 async move {
+                    // Event phase: the direct child's settlement watch wakes
+                    // this wait at the exit instant — no periodic wake while
+                    // the child runs. The old code probed tree liveness on a
+                    // 15 ms cadence instead; every exit fact it could observe
+                    // was already gated on the child being reaped, so the
+                    // event only ever fires earlier.
+                    let mut exit = shared.exit_watch.clone();
+                    loop {
+                        if *exit.borrow_and_update() {
+                            break;
+                        }
+                        if exit.changed().await.is_err() {
+                            // Settlement dropped without firing (wait-error
+                            // path); the probe loop below keeps the old
+                            // liveness semantics.
+                            break;
+                        }
+                    }
+                    // The tree can outlive the leader only through detached
+                    // descendants. Probe once for the common whole-tree-exit
+                    // case (event-immediate confirmation), then fall back to
+                    // the legacy cadence only while a lingering tree has no
+                    // portable exit event to wait on.
                     loop {
                         if !shared.tree_alive() {
                             break;
@@ -610,6 +643,30 @@ impl TreeShared {
                 .shared()
             })
             .clone()
+    }
+
+    /// Wait for the abort to fire: through the push-side event when the
+    /// spec carried one, otherwise the legacy 15 ms predicate poll (Rust
+    /// closures have no wakeable abort-event target). The predicate is
+    /// re-checked on every wake so closure-only abort sources stay honored.
+    fn abort_fired(self: &Arc<Self>, signal: SubprocessAbort) -> BoxFuture<'static, ()> {
+        let Some(mut event) = self.abort_event.clone() else {
+            return legacy_abort_probe(signal);
+        };
+        async move {
+            loop {
+                if signal() || *event.borrow_and_update() {
+                    return;
+                }
+                if event.changed().await.is_err() {
+                    // Event source dropped without firing; no further event
+                    // wakes are possible. Degrade to the legacy probe so a
+                    // closure-side flip still resolves.
+                    return legacy_abort_probe(signal).await;
+                }
+            }
+        }
+        .boxed()
     }
 
     /// Begin the SIGTERM → `graceMs` → SIGKILL escalation on the process
@@ -654,6 +711,23 @@ impl TreeShared {
     fn terminate_for_host_exit(&self) {
         self.kill_tier(sig_kill());
     }
+}
+
+/// Legacy closure-only abort probe: a 15 ms interval that calls the
+/// predicate, with the interval's immediate first tick preserving the old
+/// check-before-first-wait ordering (TS `sleepTick` fallback).
+fn legacy_abort_probe(signal: SubprocessAbort) -> BoxFuture<'static, ()> {
+    let mut tick = tokio::time::interval(Duration::from_millis(SLEEP_TICK_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    async move {
+        loop {
+            tick.tick().await;
+            if signal() {
+                return;
+            }
+        }
+    }
+    .boxed()
 }
 
 /// The concrete local handle. Cheap to clone; every clone shares one tree.
@@ -746,17 +820,12 @@ impl SubprocessHandle for LocalHandle {
             if signal() {
                 return false;
             }
-            let mut tick = tokio::time::interval(Duration::from_millis(SLEEP_TICK_MS));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = observed.clone() => return true,
-                    _ = tick.tick() => {
-                        if signal() {
-                            return false;
-                        }
-                    }
-                }
+            // Exit side: event-driven via the observer (settlement watch);
+            // abort side: push event when provided, legacy probe otherwise.
+            let abort = shared.abort_fired(signal);
+            tokio::select! {
+                _ = observed.clone() => true,
+                _ = abort => false,
             }
         })
     }
@@ -1019,33 +1088,77 @@ pub fn spawn_subprocess(
         platform: platform.clone(),
         grace_ms: spec.grace_ms,
         abort: spec.signal.clone(),
+        abort_event: spec.abort_event.clone(),
         abort_reacted: AtomicBool::new(false),
         taskkill,
         linux_live,
         grace_timer: Mutex::new(None),
+        exit_watch: exit_rx.clone(),
         observer: OnceLock::new(),
     });
 
     // The caller owns timeout classification; this layer only reacts to
-    // abort. The predicate is polled because Rust has no abort-event target.
+    // abort. With a push-side event the watcher sleeps until the abort or
+    // the child-exit event wakes it (no periodic wake); closure-only aborts
+    // keep the legacy 15 ms poll because a Rust closure has no abort-event
+    // target to wait on.
     if shared.abort.is_some() {
         let watcher = shared.clone();
         tokio::spawn(async move {
+            let Some(abort) = watcher.abort.clone() else {
+                return;
+            };
+            let Some(mut event) = watcher.abort_event.clone() else {
+                // Legacy predicate poll (verbatim old loop).
+                loop {
+                    tokio::time::sleep(Duration::from_millis(SLEEP_TICK_MS)).await;
+                    if watcher.observed.load(SeqCst) || !watcher.tree_alive() {
+                        return;
+                    }
+                    if abort() {
+                        // React exactly once (the TS `{ once: true }` listener).
+                        if !watcher.abort_reacted.swap(true, SeqCst) {
+                            watcher.terminate();
+                        }
+                        return;
+                    }
+                }
+            };
+            let mut exit = watcher.exit_watch.clone();
             loop {
-                tokio::time::sleep(Duration::from_millis(SLEEP_TICK_MS)).await;
+                if abort() || *event.borrow_and_update() {
+                    break;
+                }
                 if watcher.observed.load(SeqCst) || !watcher.tree_alive() {
                     return;
                 }
-                let Some(abort) = &watcher.abort else {
-                    return;
-                };
-                if abort() {
-                    // React exactly once (the TS `{ once: true }` listener).
-                    if !watcher.abort_reacted.swap(true, SeqCst) {
-                        watcher.terminate();
+                tokio::select! {
+                    changed = event.changed() => {
+                        if changed.is_err() {
+                            // Event source dropped without firing; degrade to
+                            // the legacy poll so a closure-side flip still
+                            // reacts, still bounded by tree death.
+                            loop {
+                                tokio::time::sleep(Duration::from_millis(SLEEP_TICK_MS)).await;
+                                if watcher.observed.load(SeqCst) || !watcher.tree_alive() {
+                                    return;
+                                }
+                                if abort() {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
                     }
-                    return;
+                    _ = exit.changed() => {
+                        // Woken by the child-exit event; the liveness checks
+                        // at the loop top decide whether the watcher ends.
+                    }
                 }
+            }
+            // React exactly once (the TS `{ once: true }` listener).
+            if !watcher.abort_reacted.swap(true, SeqCst) {
+                watcher.terminate();
             }
         });
     }

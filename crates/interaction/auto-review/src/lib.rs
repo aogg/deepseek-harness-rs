@@ -81,6 +81,10 @@ impl State {
             max_tokens: None,
             stop: None,
             signal: Some(signal.clone()),
+            // The predicate fuses several sources (caller, review state,
+            // cancel flag); no single watch mirrors all of them, so adapters
+            // keep the predicate poll.
+            signal_event: None,
             session_id: None,
             purpose: Some("auto-review".into()),
             agent_loop_request: false,

@@ -2347,6 +2347,7 @@ impl PreviewService {
             },
             grace_ms: 8_000,
             signal: None,
+            abort_event: None,
             env: Some(vec![
                 ("NO_COLOR".to_string(), Some("1".to_string())),
                 ("BROWSER".to_string(), Some("none".to_string())),

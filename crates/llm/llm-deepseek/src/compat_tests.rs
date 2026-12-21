@@ -53,6 +53,8 @@ fn options() -> GenerateOptions {
         temperature: None,
         stop: None,
         signal: None,
+        // No push-side abort event at this call site; adapters keep the predicate poll.
+        signal_event: None,
         session_id: None,
         purpose: None,
         agent_loop_request: false,

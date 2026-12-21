@@ -37,27 +37,39 @@ fn run_bounded(program: &str, args: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
     let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut text = String::new();
-                child
-                    .stdout
-                    .take()?
-                    .take(16 * 1024)
-                    .read_to_string(&mut text)
-                    .ok()?;
-                return Some(text);
+    // Event-driven reap: a helper thread blocks on the exit event and
+    // delivers the outcome through a channel, replacing the old 10 ms
+    // `try_wait` poll. The deadline still bounds the wait; a hung helper is
+    // force-killed by pid and reaped by the helper thread itself.
+    let pid = child.id() as i32;
+    let stdout = child.stdout.take();
+    let (status_tx, status_rx) = std::sync::mpsc::channel();
+    let _waiter = std::thread::Builder::new()
+        .name("dsh-scope-run-bounded".into())
+        .spawn(move || {
+            let status = child.wait();
+            let _ = status_tx.send(status.is_ok_and(|status| status.success()));
+        })
+        .ok()?;
+    let budget = deadline.saturating_duration_since(Instant::now());
+    match status_rx.recv_timeout(budget) {
+        Ok(success) if success => {
+            let mut text = String::new();
+            stdout?.take(16 * 1024).read_to_string(&mut text).ok()?;
+            Some(text)
+        }
+        // Nonzero exit or wait error: same refusal as before.
+        Ok(_) => None,
+        Err(_) => {
+            // Deadline exceeded: force-kill. The pid-recycling window is the
+            // leftover lifetime of an already-failed 2 s helper, the same
+            // exposure the old kill-after-poll loop had.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
             }
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+            // Give the helper thread its reaping wake before dropping.
+            let _ = status_rx.recv_timeout(Duration::from_secs(1));
+            None
         }
     }
 }

@@ -24,6 +24,7 @@ impl ShellExecutor for RecordingExecutor {
             on_expiry: request.on_expiry.unwrap_or_default(),
             stdout_max_bytes: 1024,
             signal: request.signal,
+            abort_event: request.abort_event,
             stdin: request.stdin,
             env: request.env,
             dsh_env: request.dsh_env,

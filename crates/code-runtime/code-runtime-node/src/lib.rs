@@ -572,6 +572,7 @@ async fn run_one(
             },
             grace_ms: 1_000,
             signal: request.signal.clone(),
+            abort_event: None,
             // SubprocessRuntime supplies its canonical credential/DSH-scrubbed
             // startup environment. The runner clears process.env before it
             // creates the model Worker, after Node/AppContainer initialization

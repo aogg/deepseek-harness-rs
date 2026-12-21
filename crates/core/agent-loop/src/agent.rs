@@ -1956,6 +1956,7 @@ impl ReactLoopAgent {
             max_tokens: header.config.max_tokens,
             stop: header.config.stop.clone(),
             signal: None,
+            signal_event: None,
             session_id: Some(self.session.id().as_str().to_string()),
             purpose: None,
             agent_loop_request: false,
@@ -1964,6 +1965,9 @@ impl ReactLoopAgent {
         mark_agent_loop_request(&mut request);
         let signal_for_request = Arc::clone(signal);
         request.signal = Some(Arc::new(move || signal_for_request.aborted()));
+        // Push-side abort event: transports with event-aware cancel waits
+        // wake at the abort instant instead of polling the predicate.
+        request.signal_event = Some(signal.abort_watch());
         Ok(request)
     }
 }

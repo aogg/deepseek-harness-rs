@@ -895,6 +895,7 @@ impl ExecutionProfiles {
                         .collect(),
                 ),
                 signal: Some(signal.clone()),
+                abort_event: None,
                 grace_ms: 200,
                 stdio: SubprocessStdio {
                     stdin: SubprocessStdinMode::Ignore,

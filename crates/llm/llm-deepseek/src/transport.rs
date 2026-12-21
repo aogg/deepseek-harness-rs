@@ -50,6 +50,9 @@ pub(crate) struct CancelableResponse {
     pub headers: HeaderMap,
     response: ResponseBody,
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Push-side abort event mirroring `cancelled`; event-aware cancel waits
+    /// wake at the abort instant instead of polling the predicate.
+    event: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 struct ConnectionDriver(Option<tokio::task::JoinHandle<()>>);
@@ -63,7 +66,23 @@ impl Drop for ConnectionDriver {
 
 pub(crate) async fn wait_for_cancel(
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
+    if let Some(mut event) = event {
+        loop {
+            if cancelled.as_ref().is_some_and(|cancelled| cancelled())
+                || *event.borrow_and_update()
+            {
+                return;
+            }
+            if event.changed().await.is_err() {
+                // Event source dropped without firing: no further event
+                // wakes are possible. Degrade to the legacy predicate poll
+                // so a closure-side flip still resolves.
+                break;
+            }
+        }
+    }
     loop {
         if cancelled.as_ref().is_some_and(|cancelled| cancelled()) {
             return;
@@ -102,11 +121,12 @@ impl CancelableResponse {
 
     pub async fn collect_limited(mut self, limit: usize) -> Result<Vec<u8>, String> {
         let cancelled = self.cancelled.clone();
+        let event = self.event.clone();
         tokio::select! {
             result=tokio::time::timeout(std::time::Duration::from_secs(15),async {
                 self.collect_inner(limit).await
             })=>result.map_err(|_|"[phase:error_body] response body deadline exceeded (15000 ms)".to_string())?,
-            _=wait_for_cancel(cancelled)=>Err("[phase:error_body] request cancelled".into()),
+            _=wait_for_cancel(cancelled,event)=>Err("[phase:error_body] request cancelled".into()),
         }
     }
 
@@ -145,6 +165,7 @@ pub(crate) async fn post(
     body: Vec<u8>,
     attribution: &[(String, String)],
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<CancelableResponse, String> {
     post_with_deadline(
         url,
@@ -152,6 +173,7 @@ pub(crate) async fn post(
         body,
         attribution,
         cancelled,
+        event,
         std::time::Duration::from_secs(60),
     )
     .await
@@ -163,12 +185,13 @@ pub(crate) async fn post_tracked(
     body: Vec<u8>,
     attribution: &[(String, String)],
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: Option<tokio::sync::watch::Receiver<bool>>,
     telemetry: Option<dsh_llm::RequestTelemetry>,
 ) -> Result<CancelableResponse, String> {
     if let Some(telemetry) = &telemetry {
         telemetry.network_start();
     }
-    let response = post(url, api_key, body, attribution, cancelled).await?;
+    let response = post(url, api_key, body, attribution, cancelled, event).await?;
     if let Some(telemetry) = &telemetry {
         telemetry.phase("response_headers", None);
     }
@@ -181,11 +204,12 @@ async fn post_with_deadline(
     body: Vec<u8>,
     attribution: &[(String, String)],
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: Option<tokio::sync::watch::Receiver<bool>>,
     deadline: std::time::Duration,
 ) -> Result<CancelableResponse, String> {
     tokio::select! {
-        result=tokio::time::timeout(deadline,post_inner(url,api_key,body,attribution,cancelled.clone()))=>result.map_err(|_|format!("[phase:response_headers] deadline exceeded ({} ms)",deadline.as_millis()))?,
-        _=wait_for_cancel(cancelled)=>Err("[phase:response_headers] request cancelled".into()),
+        result=tokio::time::timeout(deadline,post_inner(url,api_key,body,attribution,cancelled.clone(),event.clone()))=>result.map_err(|_|format!("[phase:response_headers] deadline exceeded ({} ms)",deadline.as_millis()))?,
+        _=wait_for_cancel(cancelled,event)=>Err("[phase:response_headers] request cancelled".into()),
     }
 }
 
@@ -195,6 +219,7 @@ async fn post_inner(
     body: Vec<u8>,
     attribution: &[(String, String)],
     cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    event: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<CancelableResponse, String> {
     let url = reqwest::Url::parse(url).map_err(|error| format!("invalid provider URL: {error}"))?;
     let host = url
@@ -252,12 +277,7 @@ async fn post_inner(
         let response = tokio::select! {
             result = sender.send_request(request) => result
                 .map_err(|error| format!("provider HTTP request failed: {error}"))?,
-            _ = async {
-                loop {
-                    if cancelled.as_ref().is_some_and(|is_cancelled| is_cancelled()) { break; }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            } => {
+            _ = wait_for_cancel(cancelled.clone(), event.clone()) => {
                 return Err("provider request cancelled before response headers".to_string());
             }
         };
@@ -269,6 +289,7 @@ async fn post_inner(
                 driver: driver.0.take().expect("connection driver"),
             },
             cancelled,
+            event,
         });
     }
     let client = client()?;
@@ -286,14 +307,7 @@ async fn post_inner(
     let send = request.body(body).send();
     tokio::pin!(send);
     let response = if let Some(cancelled) = cancelled.clone() {
-        let cancel_wait = async move {
-            loop {
-                if cancelled() {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        };
+        let cancel_wait = wait_for_cancel(Some(cancelled), event.clone());
         tokio::pin!(cancel_wait);
         tokio::select! {
             result = &mut send => result
@@ -312,6 +326,7 @@ async fn post_inner(
         headers,
         response: ResponseBody::Reqwest(response),
         cancelled,
+        event,
     })
 }
 
@@ -344,6 +359,7 @@ mod tests {
             None,
             b"{}".to_vec(),
             &[],
+            None,
             None,
             std::time::Duration::from_millis(50),
         )
@@ -379,6 +395,7 @@ mod tests {
             b"{}".to_vec(),
             &[],
             Some(Arc::new(move || flag.load(Ordering::SeqCst))),
+            None,
         )
         .await
         .unwrap();
@@ -411,6 +428,7 @@ mod tests {
             b"{}".to_vec(),
             &[],
             None,
+            None,
         )
         .await;
         let Err(error) = result else {
@@ -437,7 +455,7 @@ mod tests {
             String::from_utf8_lossy(&bytes[..read]).into_owned()
         });
         let url = format!("http://{address}/v1/chat/completions");
-        let _ = post(&url, api_key, b"{}".to_vec(), &[], None)
+        let _ = post(&url, api_key, b"{}".to_vec(), &[], None, None)
             .await
             .expect("request succeeds");
         server.await.expect("capture task")

@@ -556,6 +556,7 @@ impl LocalBashExecutor {
         argv: Vec<String>,
         stdout_max_bytes: u64,
         signal: Option<SubprocessAbort>,
+        abort_event: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> SubprocessSpawnSpec {
         let collect = |max_bytes: u64| SubprocessCollect {
             max_bytes,
@@ -598,6 +599,7 @@ impl LocalBashExecutor {
             },
             grace_ms: config.grace_ms,
             signal,
+            abort_event,
             env: Some(env),
         }
     }
@@ -636,16 +638,42 @@ impl LocalBashExecutor {
                 DeadlineSignal::never(),
             ));
             // Bridge the caller's abort predicate onto the fused signal.
+            // With a push-side event the bridge sleeps until the abort
+            // arrives (no periodic wake); a closure-only predicate keeps the
+            // legacy 15 ms poll because a Rust closure has no abort-event
+            // target to await.
             let _poller = spec.signal.as_ref().map(|abort| {
                 let abort = abort.clone();
                 let fused_for_poll = fused.clone();
+                let event = spec.abort_event.clone();
                 dsh_timeout::AbortTaskOnDrop::new(tokio::spawn(async move {
-                    loop {
-                        if abort() {
-                            fused_for_poll.cancel(None);
-                            return;
-                        }
-                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    match event {
+                        Some(mut event) => loop {
+                            if abort() || *event.borrow_and_update() {
+                                fused_for_poll.cancel(None);
+                                return;
+                            }
+                            if event.changed().await.is_err() {
+                                // Event source dropped without firing; no
+                                // further event wakes are possible, but a
+                                // closure-side flip must still land — degrade
+                                // to the legacy poll.
+                                loop {
+                                    if abort() {
+                                        fused_for_poll.cancel(None);
+                                        return;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(15)).await;
+                                }
+                            }
+                        },
+                        None => loop {
+                            if abort() {
+                                fused_for_poll.cancel(None);
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        },
                     }
                 }))
             });
@@ -653,12 +681,15 @@ impl LocalBashExecutor {
                 let fused = fused.clone();
                 Arc::new(move || fused.is_cancelled())
             };
+            // The fused deadline signal carries the push-side abort event the
+            // subprocess watcher waits on instead of polling the predicate.
             let spawn = Self::spawn_spec(
                 &config,
                 &spec,
                 argv,
                 spec.stdout_max_bytes,
                 Some(spawn_signal),
+                Some(fused.abort_watch()),
             );
             let handle = subprocess.spawn(spawn)?;
             let mut process_guard = dsh_subprocess::SubprocessRunGuard::new(handle.clone());
@@ -722,6 +753,7 @@ impl LocalBashExecutor {
             argv,
             config.max_output_bytes,
             spec.signal.clone(),
+            spec.abort_event.clone(),
         );
         let handle = match self.subprocess.spawn(spawn) {
             Ok(handle) => handle,
@@ -854,6 +886,7 @@ impl ShellExecutor for LocalBashExecutor {
             on_expiry: request.on_expiry.unwrap_or_default(),
             stdout_max_bytes,
             signal: request.signal,
+            abort_event: request.abort_event,
             stdin: request.stdin,
             env: request.env,
             dsh_env: request.dsh_env,

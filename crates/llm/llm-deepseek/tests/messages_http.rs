@@ -73,6 +73,8 @@ fn options() -> GenerateOptions {
         max_tokens: Some(128),
         stop: None,
         signal: None,
+        // No push-side abort event at this call site; adapters keep the predicate poll.
+        signal_event: None,
         session_id: Some("fixture-session".into()),
         purpose: None,
         agent_loop_request: false,

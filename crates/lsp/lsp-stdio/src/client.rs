@@ -55,6 +55,7 @@ impl LspClient {
             },
             grace_ms: spec.kill_grace_ms,
             signal: None,
+            abort_event: None,
             env: None,
         })?;
         let stdin = handle

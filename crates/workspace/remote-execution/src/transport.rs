@@ -115,6 +115,7 @@ impl RemoteRuntime {
                 .into_owned(),
             env: None,
             signal,
+            abort_event: None,
             grace_ms: 300,
             stdio: SubprocessStdio {
                 stdin: SubprocessStdinMode::Data(frame),

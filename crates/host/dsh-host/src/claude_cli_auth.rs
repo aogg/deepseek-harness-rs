@@ -92,6 +92,7 @@ impl ClaudeCliAuth {
                 signal: cancelled.map(|flag| {
                     Arc::new(move || flag.load(Ordering::SeqCst)) as dsh_subprocess::SubprocessAbort
                 }),
+                abort_event: None,
                 env: None,
             })
             .map_err(|_| "无法启动 Claude Code，请检查官方客户端安装".to_string())

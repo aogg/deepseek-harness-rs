@@ -115,6 +115,12 @@ pub struct SubprocessSpawnSpec {
     /// Abort signal — starts the terminate escalation on the process tree
     /// when it fires. The caller owns deadlines and cause classification.
     pub signal: Option<SubprocessAbort>,
+    /// Optional push-side abort event mirroring [`Self::signal`]. When
+    /// present, the implementation reacts to the abort and to tree exit
+    /// through this watch channel instead of polling the predicate every
+    /// tick; `None` keeps the legacy poll cadence. The event must come from
+    /// the same abort source as `signal`.
+    pub abort_event: Option<tokio::sync::watch::Receiver<bool>>,
     /// Explicit environment entries merged onto the implementation's
     /// scrubbed parent base. `None` in a pair is a tombstone that removes an
     /// ordinary ambient entry from the child.
