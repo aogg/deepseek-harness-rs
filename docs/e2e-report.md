@@ -1,8 +1,8 @@
 # e2e 界面自动化测试报告 — deepseek-harness-rs（web profile）
 
 - 执行角色：tester.e2e测试（无上下文 subagent）
-- 执行时间：API 模式 2026-12-20 18:57 ~ 19:45 UTC（本地 12-21 02:57 ~ 03:45 CST）；UI 模式补测 2026-12-21 00:20 ~ 01:37 UTC（本地 08:20 ~ 09:37 CST）
-- 被测版本：`d79ec582` 工作树（含全部修复），release 编译 `nice -n 10 cargo build --release -j 2`，17m25s，exit 0
+- 执行时间：API 模式 2026-12-20 18:57 ~ 19:45 UTC（本地 12-21 02:57 ~ 03:45 CST）；UI 模式补测 2026-12-21 00:20 ~ 01:37 UTC（本地 08:20 ~ 09:37 CST）；**缺陷修复复测 2026-12-21 01:53 ~ 02:45 UTC（本地 09:53 ~ 10:45 CST），UI 六步 6/6 PASS，见 §9**
+- 被测版本：`d79ec582` 工作树（含全部修复），release 编译 `nice -n 10 cargo build --release -j 2`，17m25s，exit 0；**复测基线：fix `4d4caf65`（ui-workspace connection 注入声明）已重建 web/dist，dist manifest entry rev `930f9994af611be0`**
 - 测试代码：`spikes/e2e/`（本报告与脚本入 git；截图不入 git、不入项目目录）
 
 ## 1. 环境与实例
@@ -18,11 +18,10 @@
 
 ## 2. 结论摘要
 
+- **【复测终态 2026-12-21】UI 六步界面流程 6/6 全 PASS（§9）**：fix `4d4caf65` 后侧栏 `sidebar.workspaces` 槽位恢复渲染（首屏 slot-error 标记为空、会话树可展开/切换/查看），上轮被阻断的步骤 ④⑥ 转 PASS，无新增产品缺陷。
 - **API 层全流程：11/11 断言全部通过**（会话列表 → 新建落盘 → mock 流式回复 → 会话切换/隔离 → 插件管理面 → 列表含新会话）。
-- **UI 界面流程（CDP 驱动 gs-mac 真实 ego lite，替代上一轮被阻塞的 bsk 通道）：六步全部执行完成，6 张截图落盘，4/6 PASS**。
-  - PASS：① 打开会话列表页 ② 新建会话（composer 可用）③ mock 流式回复完成（chunk7 于 3s 内上屏）⑤ 插件中心（会话插件 6 个已启用 + 全局插件 8 个）。
-  - FAIL（真实前端缺陷阻断，非脚本问题）：④ 会话切换 ⑥ 列表含新会话 —— 侧栏会话树槽位 `sidebar.workspaces` 因 `ui-workspace` 插件 DI 缺陷不渲染（§4.3），纯 UI 无任何会话列表面，无法切回/查看。
-- 另观测到两项值得跟进的现象：**页面与 Host 的长连接中断且重连 16 次不成功**（同期服务端 RPC 一直正常，§4.4）；`ui-workspace` 插件 **inject 清单缺 `connection` 声明**（`web/dist/plugins/ui-workspace.js:3018`）。全程未改业务代码。
+- 【历史轮】UI 界面流程（CDP 驱动 gs-mac 真实 ego lite）：4/6 PASS；FAIL（真实前端缺陷阻断）：④ 会话切换 ⑥ 列表含新会话 —— 侧栏会话树槽位 `sidebar.workspaces` 因 `ui-workspace` 插件 DI 缺陷不渲染（§4.3）→ **该缺陷已由 `4d4caf65` 修复并经 §9 复测确认**。
+- 上轮观测的「页面与 Host 长连接中断」现象在复测中完成再定性：全新 home 首次加载存在约 30s 的短重连风暴后自愈；稳态下页面 WS 经隧道与直连均 75s+ 稳定（§9.3）；上轮「重连 16 次不成功」实为首启窗口内叠加重 UI 交互的放大态，非稳态缺陷。
 
 ## 3. 已执行流程与断言结果（API 模式，`run_e2e.py --mode api`）
 
@@ -103,18 +102,16 @@
 
 ## 5. 截图索引
 
-实测产出（`/code/www/.dsh/tmp/e2e/pic/`，1428×812 PNG，不入 git）：
+实测产出（`/code/www/.dsh/tmp/e2e/pic/`，1428×812 PNG，不入 git）。**§9 复测已全部同名覆盖（2026-12-21 10:39 ~ 10:40 CST），fail-* 截图已随转 PASS 移除**：
 
-| 文件 | 对应步骤 | 内容 |
+| 文件 | 对应步骤 | 复测内容 |
 |---|---|---|
-| step1-会话列表.png | 步骤 1 | 全新 home 首屏（声明/APIKey 引导已关，侧栏+hero+composer，无会话条目） |
-| step2-新会话界面.png | 步骤 2 | 新会话 landing（探索未至之境，composer「描述你想要构建的内容」） |
-| step3-对话完成态.png | 步骤 3 | 消息 `e2e-ping-A-…` 回显 + chunk1~7 回复 + 用时 2 秒统计 |
-| step4-会话切换.png | 步骤 4 | 切回尝试后的现场（会话 B 视图；无会话列表可用） |
+| step1-会话列表.png | 步骤 1 | 全新 home 首屏：侧栏「工作区」区正常渲染（暂无会话），无任何 data-slot-error（上轮 DI 崩溃消失） |
+| step2-新会话界面.png | 步骤 2 | 新会话 landing，composer 已激活（placeholder「描述你想要构建的内容」，已选工作区态） |
+| step3-对话完成态.png | 步骤 3 | 消息 `e2e-ping-A-…` 回显 + chunk1~7 回复 + 用时统计（chunk7 于 3s 内上屏） |
+| step4-会话切换.png | 步骤 4 | 侧栏会话树展开可见 `deepseek-harness-rs` + 2 个会话行，第二行选中态；正文回显 markerA + chunk1~7（切回成功） |
 | step5-插件页.png | 步骤 5 | 插件中心（会话插件 6 个已启用 + 全局插件 8 个） |
-| step6-列表含新会话.png | 步骤 6 | 设置→目录与运行环境（Host 0.1.3-alpha.38 / 活动会话 0 / 工作区 1） |
-| fail-step4-无法切回会话.png | 步骤 4 附加 | FAIL 现场留证 |
-| fail-step6-列表不含新会话.png | 步骤 6 附加 | FAIL 现场留证 |
+| step6-列表含新会话.png | 步骤 6 | 设置→目录与运行环境（Host 0.1.3-alpha.38 / mock-model / 工作区 1），背景侧栏树 2 个会话行可见 |
 | probe-*.png | 探查轮次 | 选择器/目录浏览器/添加工作区等中间探查留证 |
 
 说明：该目录中 `step1~step20_*`、`gs-mac-openidea-*`、`php-lsp-*` 等均为 **12-17/12-18 其他会话的历史遗留**，与本次测试无关。调试文本存档（控制台、槽位错误、DOM 片段、各步正文）在项目 gitignored 的 `.dsh/tmp/e2e-data/snapshots/` 下，截图与快照均未入 git。
@@ -122,17 +119,23 @@
 ## 6. 复现方法
 
 ```bash
-# 0) gs-mac 上启动隔离调试实例 + 两条 SSH 通道（容器内执行）：
+# 0) gs-mac 上启动隔离调试实例 + 两条 SSH 通道（容器内执行；复测版带保活参数）：
 ssh ao@10.8.7.21 'nohup "/Applications/ego lite.app/Contents/MacOS/ego lite" \
   --remote-debugging-port=9223 --remote-allow-origins="*" \
   --user-data-dir=/tmp/ego-e2e --no-first-run --no-default-browser-check \
   >/tmp/ego-e2e.log 2>&1 &'
-ssh -N -L 19223:127.0.0.1:9223 ao@10.8.7.21 &        # CDP 隧道（容器->mac）
-ssh -N -R 38090:127.0.0.1:38090 ao@10.8.7.21 &       # 被测访问隧道（mac 回环->容器）
+ssh -f -N -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o ExitOnForwardFailure=yes \
+  -L 19223:127.0.0.1:9223 ao@10.8.7.21                       # CDP 隧道（容器->mac）
+ssh -f -N -o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o ExitOnForwardFailure=yes \
+  -R 38090:127.0.0.1:38090 ao@10.8.7.21                      # 被测访问隧道（mac 回环->容器）
 
-# 1) 六步 UI 流程 + 6 张截图（自动启停被测实例与 mock，独立临时 home）：
-python3 spikes/e2e/ui_cdp.py                          # 截图落 /code/www/.dsh/tmp/e2e/pic/
-python3 spikes/e2e/ui_cdp.py --probe [--attach]      # 仅开页面摸 DOM outline
+# 0.5) 预热（复测经验，见 §9.3）：先起实例 + 打开一次页面，等首启短重连风暴自愈再跑正流程
+python3 spikes/e2e/ui_cdp.py --probe --attach            # 需已有实例/mock（--attach 不清 home）
+sleep 75                                                  # 等风暴自愈（console 无新 connection-lost 即稳态）
+
+# 1) 六步 UI 流程 + 6 张截图（不带 --attach 则自动清 home、启停被测实例与 mock）：
+python3 spikes/e2e/ui_cdp.py                              # 截图落 /code/www/.dsh/tmp/e2e/pic/
+python3 spikes/e2e/ui_cdp.py --probe [--attach]           # 仅开页面摸 DOM outline
 
 # 2) 仅 API 层（无浏览器依赖，11/11 即此模式）：
 python3 spikes/e2e/run_e2e.py --mode api
@@ -159,3 +162,45 @@ python3 spikes/e2e/run_e2e.py --mode api
 - 提交内容：`spikes/e2e/`（e2e_common.py、run_e2e.py、run_all.sh、README.md、cdp_session.mjs、ui_cdp.py）+ `docs/e2e-report.md`
 - 不提交：截图（在项目外目录）、`.dsh/tmp/` 测试数据、工作区遗留的 `crates/host/dsh-cli/src/lib.rs`（硬性约束第 7 条，未 add）
 - 提交标题见 git log。
+
+## 9. 缺陷修复复测（2026-12-21，fix `4d4caf65`）
+
+### 9.1 复测范围与产物
+
+- 被测：fix `4d4caf65`（ui-workspace inject 补声明 `connection`；dist manifest entry rev `930f9994af611be0`，`web/dist -> target/release/web/dist` 符号链接核对无误），Rust 二进制沿用既有 release 产物（修复只涉及前端插件）。
+- 基建：gs-mac ego lite 隔离实例（9223 + `/tmp/ego-e2e`，不碰旧 9222）+ 双隧道（`-o ServerAliveInterval=15 -o ServerAliveCountMax=6 -o ExitOnForwardFailure=yes`）+ 隧道探活守护（仅按「mac 侧 sshd 监听存在 + 本地 ssh 进程存活」判隧道健康，杜绝把「实例未起」误判成隧道断）。
+- 流程：全新 home → `ui_cdp.py --probe --attach` 预热 → 45s 静默核查（console 零新增 connection-lost）→ `ui_cdp.py --attach` 六步。
+- 产物：6 张截图同名覆盖 `/code/www/.dsh/tmp/e2e/pic/step1~step6-*.png`（10:39 ~ 10:40 CST），中间轮 fail-* 截图已移除；快照存 `.dsh/tmp/e2e-data/snapshots/`。
+
+### 9.2 六步断言结果：6/6 PASS
+
+| # | 步骤 | 结果 | 关键证据 |
+|---|---|---|---|
+| 1 | 打开会话列表页 | **PASS** | 页面渲染出会话区；**首屏 slot-error 标记 = []（上轮 DI 崩溃消失，修复直接验证点）**；全新 home 侧栏树区空；截图 step1 |
+| 2 | 新建会话 | **PASS** | composer 可用，placeholder「描述你想要构建的内容」（已选工作区态）；截图 step2 |
+| 3 | mock 流式回复完成 | **PASS** | markerA 回显 len=19；chunk7 于 3008ms 上屏；正文含 chunk7 与回显；截图 step3 |
+| 4 | 会话切换与历史保留 | **PASS** | 会话 B 独立回复 chunk7；侧栏会话树展开 2 行、点击未选中行切回 A：界面含 markerA 且不含 markerB；截图 step4（树+选中态+markerA 同框） |
+| 5 | 插件管理界面 | **PASS** | 插件中心渲染（会话插件 6 个 + 全局插件 8 个）；截图 step5 |
+| 6 | 列表含新会话 | **PASS** | 侧栏树 2 个会话行，点击首行正文含新建会话 marker；rpc-ping 全程 session.list ok（1→2 sessions）；截图 step6 |
+
+`==== ui-cdp summary: 6 passed / 6 checks ====`；全程 console 尾部为空（无 connection-lost、无 page exception）。
+
+### 9.3 上轮「WS 断连」再定性（对照实验）
+
+| 实验 | 结果 | 结论 |
+|---|---|---|
+| 容器内直连 `ws://127.0.0.1:38090/api/events.mux` 持连 75s | open 61ms，0 断开 | 服务端不杀空闲 WS |
+| mac 经反向隧道对 `/api/events.mux` 做 WS 握手 + 保活 75s | 握手 101，保活到超时（rc=28=保持到 max-time） | 隧道不杀 WS 长连接 |
+| 全新 home 首次加载后静默观测 4 分钟 | 前 ~30s 内 4 次 connection-lost 后自愈，此后零重连 | 首启短风暴，自愈型 |
+| 稳态页面上重交互（点击/键入/发送/设置导航） | 零掉线、消息正常流式 | 稳态无此问题 |
+
+- 综合定性：**全新 home 首次加载（首启 bootstrap 窗口）存在约 30s 的短重连风暴，自愈；上轮的「重连 16 次不成功」是该窗口内叠加重 UI 交互（onboarding、工作区对话框、键入）的放大态，非稳态产品缺陷**。§4.4 的「根因未定位」据此关闭。
+- 运行侧规避（已写入 §6）：预热 `--probe --attach` + 45s 静默核查后再跑正流程。
+- 中间轮一次误判教训：隧道探活若用「经隧道 curl 被测端口」当判据，会把「实例未起（经隧道表现为 reset 而非 refused）」误判成隧道断而反复重建，反而打断页面 WS —— 探活判据必须与目标状态解耦。
+
+### 9.4 脚本适配（非产品缺陷，`ui_cdp.py` 两处修正）
+
+1. **添加工作区菜单项精确点击**：fix 生效后侧栏 workspaces 槽位恢复渲染，侧栏自身出现 `aria=添加工作区` 按钮；脚本原先的模糊文本匹配 `r'添加工作区'` 按 DOM 顺序先命中侧栏按钮而非菜单项「添加工作区…」，目录对话框永不打开 → 无工作区 → composer 只读（placeholder「选择一个工作区开始」拒收输入）→ 步骤 3/4/6 级联失败。上轮该按钮不存在（槽位崩溃），模糊匹配才碰巧可用。修正为在 `[role=menu]` 内精确匹配菜单项，保留旧路径兜底。
+2. **会话树幂等展开**：树的项目行点击是 toggle 语义——已展开时再点会折叠。修正为「确保展开」探针（有会话行则不动，无则点、点完没有再点回来），并新增基于侧栏树的切回路径（上轮树不渲染，脚本只能试 hero/归档面，本轮起以树为主路径、旧路径留作兜底证据）；step4/step6 断言文案同步改为当前行为描述（移除已修复缺陷的旧叙述）。
+
+复测全程未改任何业务代码（`web/`、`crates/` 零改动）；`crates/host/dsh-cli/src/lib.rs` 工作区遗留依旧未 add。

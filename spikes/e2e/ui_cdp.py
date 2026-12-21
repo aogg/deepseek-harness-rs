@@ -306,13 +306,56 @@ def dismiss_onboarding(session: CdpSession, rounds: int = 3) -> list[str]:
     return dismissed
 
 
+JS_CLICK_MENU_ITEM = r"""(() => {
+  const label = %LABEL%;
+  for (const menu of document.querySelectorAll('[role="menu"]')) {
+    const r0 = menu.getBoundingClientRect();
+    if (r0.width < 2 && r0.height < 2) continue;
+    for (const el of menu.querySelectorAll('button, [role="menuitem"], li')) {
+      const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      const st = getComputedStyle(el);
+      if (t !== label || st.visibility === 'hidden' || st.display === 'none') continue;
+      el.scrollIntoView({block: 'center'});
+      el.click();
+      return JSON.stringify({found: true, text: t});
+    }
+  }
+  return JSON.stringify({found: false});
+})()""".replace("%LABEL%", json.dumps("添加工作区…"))
+
+
+JS_TREE_ENSURE_OPEN = r"""(async () => {
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const rows = () => [...document.querySelectorAll('[class*="treeBody"] [class*="sessionRow"]')];
+  const proj = () => document.querySelector('[class*="treeBody"] [class*="projectRow"]')
+                   || document.querySelector('[class*="projectRow"]');
+  for (let i = 0; i < 4; i++) {
+    if (rows().length > 0) return JSON.stringify({open: true, total: rows().length, toggled: i});
+    const p = proj();
+    if (!p) return JSON.stringify({open: false, why: 'no-project-row'});
+    p.click();
+    await sleep(900);
+  }
+  return JSON.stringify({open: rows().length > 0, total: rows().length, toggled: 4});
+})()"""
+
+
 def add_workspace_via_ui(session: CdpSession, path: str) -> dict:
     """Select a workspace purely through the UI: hero picker -> add -> path
-    edit -> server-side directory browser -> open -> confirm."""
+    edit -> server-side directory browser -> open -> confirm.
+
+    复测注（2026-12-21）：ui-workspace connection 注入修复后侧栏 workspaces
+    槽位恢复渲染，侧栏自身出现 aria=添加工作区 按钮；模糊文本匹配会先命中
+    它而非菜单项「添加工作区…」，导致目录对话框永不打开（上轮侧栏崩溃时
+    该按钮不存在，模糊匹配才碰巧可用）。因此这里必须精确点击菜单项。
+    """
     log: list[str] = []
     log.append(f"hero选择工作区:{session.eval(js_click_aria('选择工作区'))}")
     time.sleep(1.0)
-    log.append(f"添加工作区:{session.eval(js_click_text(r'添加工作区'))}")
+    click_add = session.eval(JS_CLICK_MENU_ITEM)
+    if not json.loads(click_add or "{}").get("found"):
+        click_add = session.eval(js_click_text(r"添加工作区"))  # 旧版兜底
+    log.append(f"添加工作区菜单项:{click_add}")
     time.sleep(1.2)
     log.append(f"编辑路径:{session.eval(js_click_text(r'编辑路径'))}")
     time.sleep(0.8)
@@ -455,32 +498,47 @@ def run_six_steps(session: CdpSession, host_port: int) -> None:
     dismiss_onboarding(session)
     sent4 = send_and_wait(session, marker_b)
     body_b = body_text(session)
-    # switch-back attempts over every plausible list surface
+    # switch-back via the sidebar session tree (the surface the fix restored)
     attempts = {}
-    # hero picker button: its label becomes the workspace name once selected
-    attempts["hero工作区选择器"] = session.eval(
-        r"""(() => {
-          const el = document.querySelector('button._7HN4pG_workspace');
-          if (!el) return JSON.stringify({found: false});
-          el.click();
-          return JSON.stringify({found: true, label: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 30)});
-        })()""")
-    time.sleep(1.2)
-    body_after_hero = body_text(session)
-    save_snapshot("step4-heropicker-bodytext", body_after_hero[:600])
-    if marker_a not in body_after_hero:
+    expand = session.eval(JS_TREE_ENSURE_OPEN, await_promise=True, timeout_s=15)
+    time.sleep(0.5)
+    attempts["侧栏树展开"] = expand
+    switch = session.eval(r"""(() => {
+      const rows = [...document.querySelectorAll('[class*="treeBody"] [class*="sessionRow"]')];
+      const target = rows.find(el => !String(el.className).includes('selected'));
+      if (!target) return JSON.stringify({step: 'switch', found: false, total: rows.length});
+      target.scrollIntoView({block: 'center'});
+      target.click();
+      return JSON.stringify({step: 'switch', found: true, total: rows.length,
+                             cls: String(target.className).slice(0, 40)});
+    })()""")
+    time.sleep(2.0)
+    attempts["侧栏树切回未选中会话"] = switch
+    body_after_tree = body_text(session)
+    save_snapshot("step4-tree-bodytext", body_after_tree[:600])
+    if not (marker_a in body_after_tree and marker_b not in body_after_tree):
+        # fallback surfaces (kept for evidence; tree path is the expected one)
         session.cmd("key", key="Escape")
         time.sleep(0.6)
-        attempts["设置归档管理"] = session.eval(js_click_aria("设置"))
-        time.sleep(1.5)
-        attempts["归档管理段"] = session.eval(js_click_text(r"归档管理"))
-        time.sleep(1.5)
-        attempts["归档段工作区行"] = session.eval(js_click_text(r"deepseek-harness-rs"))
-        time.sleep(1.5)
-        body_after_archive = body_text(session)
-        save_snapshot("step4-archive-bodytext", body_after_archive[:600])
-    else:
-        body_after_archive = body_after_hero
+        attempts["hero工作区选择器"] = session.eval(
+            r"""(() => {
+              const el = document.querySelector('button._7HN4pG_workspace');
+              if (!el) return JSON.stringify({found: false});
+              el.click();
+              return JSON.stringify({found: true, label: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 30)});
+            })()""")
+        time.sleep(1.2)
+        body_after_hero = body_text(session)
+        save_snapshot("step4-heropicker-bodytext", body_after_hero[:600])
+        if marker_a not in body_after_hero:
+            session.cmd("key", key="Escape")
+            time.sleep(0.6)
+            attempts["设置归档管理"] = session.eval(js_click_aria("设置"))
+            time.sleep(1.5)
+            attempts["归档管理段"] = session.eval(js_click_text(r"归档管理"))
+            time.sleep(1.5)
+            attempts["归档段工作区行"] = session.eval(js_click_text(r"deepseek-harness-rs"))
+            time.sleep(1.5)
     session.cmd("key", key="Escape")
     time.sleep(0.6)
     rpc_ping(host_port, "after-step4-attempts")
@@ -491,10 +549,9 @@ def run_six_steps(session: CdpSession, host_port: int) -> None:
     expect("step4-会话切换与历史保留",
            bool(sent4.get("wait", {}).get("hit")) and switched_back,
            f"会话B 独立回复 chunk7={sent4.get('wait', {}).get('hit')}；"
-           f"UI 切回 A 尝试={json.dumps(attempts, ensure_ascii=False)[:260]}；"
+           f"侧栏会话树切回={json.dumps(attempts, ensure_ascii=False)[:260]}；"
            f"切回成功（界面含 markerA 且不含 markerB）={switched_back}；"
-           f"现象：侧栏会话树槽位 sidebar.workspaces 因 ui-workspace 插件 DI 缺陷不渲染，"
-           f"UI 无任何会话列表面，无法切回；截图 {shot4}（附加 fail-step4 证据）")
+           f"slot-error={json.loads(session.eval(JS_SLOT_ERRORS) or '[]')}；截图 {shot4}")
     if not switched_back:
         session.shot("fail-step4-无法切回会话.png")
         dump_evidence(session, "step4-fail")
@@ -522,7 +579,7 @@ def run_six_steps(session: CdpSession, host_port: int) -> None:
            f"界面文本 len={len(body5)}；截图 {shot5}")
 
     # ------------------------------------------------------------- step 6
-    # When: 返回会话列表  Then: 列表出现刚创建的会话
+    # When: 返回主界面并展开侧栏会话树  Then: 列表出现刚创建的会话
     session.cmd("key", key="Escape")
     time.sleep(0.8)
     session.eval(js_click_aria("设置"))
@@ -535,16 +592,35 @@ def run_six_steps(session: CdpSession, host_port: int) -> None:
     shot6 = session.shot("step6-列表含新会话.png")
     session.cmd("key", key="Escape")
     time.sleep(0.8)
+    # expand the sidebar tree and enumerate session rows
+    expand6 = session.eval(JS_TREE_ENSURE_OPEN, await_promise=True, timeout_s=15)
+    time.sleep(0.5)
+    tree6 = json.loads(session.eval(r"""(() => {
+      const rows = [...document.querySelectorAll('[class*="treeBody"] [class*="sessionRow"]')];
+      return JSON.stringify({total: rows.length,
+                             labels: rows.map(el => (el.innerText||'').replace(/\s+/g,' ').slice(0, 24))});
+    })()""") or "{}")
+    # open the first listed session and confirm its history renders
+    open6 = session.eval(r"""(() => {
+      const row = document.querySelector('[class*="treeBody"] [class*="sessionRow"]');
+      if (!row) return JSON.stringify({clicked: false});
+      row.scrollIntoView({block: 'center'});
+      row.click();
+      return JSON.stringify({clicked: true});
+    })()""")
+    time.sleep(2.0)
     body6 = body_text(session)
     slot_errors6 = json.loads(session.eval(JS_SLOT_ERRORS) or "[]")
-    listed = marker_a in body6 or marker_b in body6
+    marker_visible = marker_a in body6 or marker_b in body6
+    listed = tree6.get("total", 0) >= 2 and marker_visible
     save_snapshot("step6-bodytext", body6[:3000])
-    expect("step6-列表含新会话", listed,
-           f"侧栏会话树未渲染（slot-error={slot_errors6}），UI 无会话列表面，"
-           f"marker 不出现在任何列表：{marker_a[:14]}…/…{marker_b[-8:]} 可见性={listed}；"
-           f"UI 佐证：设置→目录与运行环境 页面文本含 活动会话="
-           f"{count_m.group(1) if count_m else '未见'}（连接中断期间 RPC 计数不可信）；"
-           f"截图 {shot6}（附加 fail-step6 证据）")
+    expect("step6-列表含新会话", bool(listed),
+           f"侧栏会话树渲染（slot-error={slot_errors6}）；展开项目行={expand6}；"
+           f"会话条目={tree6.get('total')} 行 labels={tree6.get('labels')}；"
+           f"点击首行={open6} 后正文含新建会话 marker={marker_visible}"
+           f"（{marker_a[:14]}…/…{marker_b[-8:]}）；"
+           f"UI 佐证：设置→目录与运行环境 文本含 活动会话="
+           f"{count_m.group(1) if count_m else '未见'}；截图 {shot6}")
     if not listed:
         session.shot("fail-step6-列表不含新会话.png")
         dump_evidence(session, "step6-fail")
