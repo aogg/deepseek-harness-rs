@@ -31,7 +31,7 @@ use futures::FutureExt;
 use parking_lot::Mutex;
 use serde_json::{Map, Value as JsonValue};
 
-use crate::json::snapshot_json_value;
+use crate::json::is_json_value;
 use crate::surface::{SurfaceManager, derive_event_message};
 use crate::types::{
     CreateSessionOptions, EpochHeader, LEGACY_SESSION_FORMAT_VERSION, RequestContext, SessionEvent,
@@ -1067,9 +1067,16 @@ impl Session {
     where
         F: FnOnce(&SessionEventReader<'_>) -> Result<bool, String>,
     {
-        let data_snapshot = snapshot_json_value(&data).ok_or_else(|| {
-            format!("session event \"{type_}\" carries non-JSON-serializable data")
-        })?;
+        // The caller's owned payload is the snapshot: validate the lossless
+        // JSON boundary in place instead of deep-copying through
+        // `snapshot_json_value` on every append.
+        let data_snapshot = if is_json_value(&data) {
+            data
+        } else {
+            return Err(format!(
+                "session event \"{type_}\" carries non-JSON-serializable data"
+            ));
+        };
         assert_supported_request_header(
             type_,
             &data_snapshot,
@@ -1106,6 +1113,12 @@ impl Session {
                 return Ok(None);
             }
         }
+        // Consume the caller's intent once instead of cloning `surface_op`
+        // out of a borrow.
+        let (surface_op, source_event_seqs) = match intent {
+            Some(intent) => (Some(intent.surface_op), intent.source_event_seqs),
+            None => (None, None),
+        };
         let event = SessionEvent {
             type_: type_.to_string(),
             seq: SessionSeq::new(state.len() as u64)?,
@@ -1120,8 +1133,8 @@ impl Session {
                     | "agent/native-auth-paused"
             )
             .then_some(true),
-            surface_op: intent.as_ref().map(|intent| intent.surface_op.clone()),
-            source_event_seqs: intent.and_then(|intent| intent.source_event_seqs),
+            surface_op,
+            source_event_seqs,
         };
         {
             let state = &mut *state;

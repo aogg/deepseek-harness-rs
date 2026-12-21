@@ -20,7 +20,7 @@ use std::sync::Arc;
 use cordis::{Context, EventOptions, Listener, arc, downcast, make_disposer};
 use dsh_session::{
     SESSION_FORMAT_VERSION, Session, SessionEvent, SessionHeader, SessionId, SessionLogOffset,
-    SessionStore, interrupted_turn_closers, snapshot_json_value,
+    SessionStore, interrupted_turn_closers, is_json_value, snapshot_json_value,
 };
 use dsh_timeout::MAX_TIMER_DELAY_MS;
 use futures::FutureExt;
@@ -977,20 +977,23 @@ impl<TornMarker: Clone + Send + Sync + 'static> PersistenceCoordinator<TornMarke
         id: &SessionId,
         events: &[SessionEvent],
     ) -> Result<(), String> {
-        let batch_value = serde_json::to_value(events).map_err(|_| {
-            "session event batch is not losslessly JSON-serializable because it contains non-JSON-serializable data"
-                .to_string()
-        })?;
-        let batch = snapshot_json_value(&batch_value).ok_or_else(|| {
-            "session event batch is not losslessly JSON-serializable because it contains non-JSON-serializable data"
-                .to_string()
-        })?;
-        let batch: Vec<SessionEvent> = serde_json::from_value(batch).map_err(|_| {
-            "session event batch is not losslessly JSON-serializable because it contains non-JSON-serializable data"
-                .to_string()
-        })?;
+        // The batch payload is already the lossless JSON domain: validate the
+        // boundary directly on the typed events instead of paying the
+        // to_value → snapshot clone → from_value round trip. `data` is the
+        // only field that can carry a `-0` (all other fields are typed
+        // strings/integers), so per-event validation is equivalent to the
+        // previous whole-tree check, and the writer serializes the original
+        // events instead of a reconstructed batch.
+        for event in events {
+            if !is_json_value(&event.data) {
+                return Err(
+                    "session event batch is not losslessly JSON-serializable because it contains non-JSON-serializable data"
+                        .to_string(),
+                );
+            }
+        }
         let id_owned = id.clone();
-        self.serialize(id, self.append_core(id_owned, batch)).await
+        self.serialize(id, self.append_core(id_owned, events.to_vec())).await
     }
 
     /// Append feedback without acquiring or waking an Agent runtime.
