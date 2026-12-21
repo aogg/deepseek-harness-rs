@@ -2951,7 +2951,8 @@ window.__ModuleLoader__.load({
 			"layout",
 			"sessions",
 			"workspaces",
-			"locale"
+			"locale",
+			"connection"
 		];
 		/**
 		* Register the browser and picker once their slot declarations are on the
