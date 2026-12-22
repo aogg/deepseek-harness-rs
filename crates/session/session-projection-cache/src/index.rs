@@ -11,9 +11,10 @@
 //! - The TS storage hub injects `storageDomain`/`sessionPersistence`; the
 //!   Rust install takes the [`DomainFacility`] and an erased
 //!   [`SessionPersistenceApi`] explicitly (the hub seam is not ported yet).
-//! - The domain opens synchronously at install (blocked once; the TS
-//!   `Service.init` generator is async) — install is the one-time I/O
-//!   boundary.
+//! - The domain opens in a background task after install (首次就绪不被全量
+//!   会话扫描阻塞): the service publishes immediately, reads miss the cache
+//!   until the load lands, and writes await the same slot. The TS
+//!   `Service.init` generator is async too; the Rust install stays sync.
 //! - `put`'s non-JSON state rejection collapses: checkpoint state is
 //!   already constrained to plain JSON by the registry (the loud failure
 //!   moved to checkpoint time).
@@ -64,6 +65,10 @@ pub struct Config {
     pub write_interval_ms: u64,
 }
 
+/// Blocking-open helper retained for the populated-domain budget test: the
+/// production install path no longer opens inline (the domain open moved to
+/// a background task), so only the test needs the historical semantics.
+#[cfg(test)]
 fn open_domain_sync(facility: &Arc<DomainFacility>) -> Result<Arc<Domain>, String> {
     // An external executor cannot replenish the enclosing Tokio task's
     // cooperative budget. Populated caches must not park setup forever.
@@ -116,8 +121,11 @@ where
 pub struct SessionProjectionCache {
     ctx: Context,
     config: Config,
-    domain: Arc<Domain>,
-    table: Arc<dyn KvTable>,
+    facility: Arc<DomainFacility>,
+    /// 域打开后台化（首次就绪不被全量会话扫描阻塞）：install 立即发布服务，
+    /// `load_all` 在后台任务里完成，结果（含错误原文）整体放入本槽。并发
+    /// 访问经由 `OnceCell::get_or_init` 合并为同一次打开。
+    domain_slot: tokio::sync::OnceCell<Result<Arc<Domain>, String>>,
     persistence: Arc<dyn SessionPersistenceApi>,
     dirty: Mutex<HashMap<usize, DirtyState>>,
     /// One writer and at most one superseding cut per resident session.
@@ -132,8 +140,14 @@ impl Service for SessionProjectionCache {
 }
 
 impl SessionProjectionCache {
-    /// Open the domain, install the write-behind listeners, and publish the
-    /// service (TS constructor + `Service.init`).
+    /// Publish the service, install the write-behind listeners, and open
+    /// the domain in a background task (TS constructor + `Service.init`).
+    /// The historical full-corpus `load_all` is the sessions-proportional
+    /// cost that used to sit between process start and host readiness, so
+    /// the open now completes off the startup path: the service is usable
+    /// immediately (reads miss the cache and fold from the log; writes
+    /// await the same slot), and the loaded domain replaces the slot
+    /// wholesale once the background task finishes.
     pub fn install(
         ctx: &Context,
         config: Config,
@@ -146,13 +160,11 @@ impl SessionProjectionCache {
                     .to_string(),
             );
         }
-        let domain = open_domain_sync(facility)?;
-        let table = domain.table("sessions");
         let service = Arc::new(Self {
             ctx: ctx.clone(),
             config,
-            domain: domain.clone(),
-            table,
+            facility: facility.clone(),
+            domain_slot: tokio::sync::OnceCell::new(),
             persistence,
             dirty: Mutex::new(HashMap::new()),
             flushes: Mutex::new(HashMap::new()),
@@ -160,15 +172,40 @@ impl SessionProjectionCache {
         });
         ctx.register_service(service.clone());
 
+        // Start the background open immediately so the first cache-aware
+        // request joins an in-flight load instead of paying it inline.
+        spawn_detached({
+            let service = service.clone();
+            async move {
+                if let Err(error) = service.opened_domain().await {
+                    // The same error is returned to every later caller with
+                    // its original text; surface it once here so the open
+                    // failure is never silent.
+                    service
+                        .ctx
+                        .named_logger(Some("session-projection-cache"))
+                        .error(vec![arc(format!(
+                            "session projection cache: domain open failed (cache stays cold): {error}"
+                        ))]);
+                }
+            }
+        });
+
         // Close the domain with the plugin (TS `sessionProjectionCache.domainClose`).
-        let domain_for_dispose = domain.clone();
+        let domain_for_dispose = service.clone();
         let _ = ctx.effect(
             "sessionProjectionCache.domainClose",
             Box::pin(async move {
                 Some(make_disposer(move || {
-                    let domain = domain_for_dispose.clone();
+                    let domain_for_dispose = domain_for_dispose.clone();
                     Box::pin(async move {
-                        domain.close().await;
+                        // Only an open that already completed owns a close;
+                        // never start a fresh open while disposing.
+                        if let Some(domain) = domain_for_dispose.domain_slot.get()
+                            && let Ok(domain) = domain
+                        {
+                            domain.close().await;
+                        }
                     })
                 }))
             }),
@@ -262,6 +299,30 @@ impl SessionProjectionCache {
         Ok(service)
     }
 
+    /// The loaded domain, opening it once on first use. Concurrent callers
+    /// join the same background open; an open failure is cached with its
+    /// original error text.
+    async fn opened_domain(&self) -> Result<Arc<Domain>, String> {
+        self.domain_slot
+            .get_or_init(|| {
+                let facility = self.facility.clone();
+                async move { facility.open(&projection_cache_domain_spec()).await }
+            })
+            .await
+            .clone()
+    }
+
+    /// The sessions table when the background open already completed. The
+    /// cache is a fold shortcut, never an authority: `None` here is a cache
+    /// miss, and callers fall back to the persistence fold with unchanged
+    /// results.
+    fn loaded_table(&self) -> Option<Arc<dyn KvTable>> {
+        self.domain_slot
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .map(|domain| domain.table("sessions"))
+    }
+
     fn registry(&self) -> Arc<SessionProjectionRegistry> {
         self.ctx
             .get_typed::<Arc<SessionProjectionRegistry>>("sessionProjections", false)
@@ -277,7 +338,8 @@ impl SessionProjectionCache {
         id: &SessionId,
         expected: &CheckpointIdentity,
     ) -> Option<CheckpointRecord> {
-        let record = self.table.get(id.as_str())?;
+        let table = self.loaded_table()?;
+        let record = table.get(id.as_str())?;
         let record: CheckpointRecord =
             serde_json::from_value(record).expect("stored checkpoint record shape");
         if identity_matches(&record.identity, expected) {
@@ -631,8 +693,8 @@ impl SessionProjectionCache {
     async fn cold_snapshot_inner(&self, id: &SessionId) -> Result<ProjectionSnapshot, String> {
         let registry = self.registry();
         let record: Option<CheckpointRecord> = self
-            .table
-            .get(id.as_str())
+            .loaded_table()
+            .and_then(|table| table.get(id.as_str()))
             .map(|raw| serde_json::from_value(raw).expect("stored checkpoint record shape"));
         let mut cached = rows_of(record.as_ref());
         let rail_needs_seed = cached
@@ -863,6 +925,10 @@ impl SessionProjectionCache {
         identity: &CheckpointIdentity,
         rows: &ProjectionCheckpoint,
     ) -> Result<(), String> {
+        // Writes must not land before the loaded domain replaces the slot:
+        // awaiting the same slot keeps the write-after-load order and lets a
+        // failed open surface its original error.
+        let table = self.opened_domain().await?.table("sessions");
         let record = JsonValue::Object(serde_json::Map::from_iter([
             (
                 "identity".to_string(),
@@ -873,7 +939,7 @@ impl SessionProjectionCache {
                 serde_json::to_value(rows).expect("checkpoint serializes"),
             ),
         ]));
-        self.table.put(id.as_str(), record).await
+        table.put(id.as_str(), record).await
     }
 
     /// Fail-soft [`put`] (TS `putSoft`).
@@ -894,9 +960,13 @@ impl SessionProjectionCache {
         }
     }
 
-    /// The domain-close disposer (kept for the plugin path symmetry).
-    pub fn domain(&self) -> &Arc<Domain> {
-        &self.domain
+    /// The domain once the background open completed, `None` while the load
+    /// is still in flight or failed (the domain-close disposer reads this).
+    pub fn domain(&self) -> Option<Arc<Domain>> {
+        self.domain_slot
+            .get()
+            .and_then(|result| result.as_ref().ok())
+            .cloned()
     }
 }
 
@@ -972,7 +1042,9 @@ pub const INJECT: [&str; 4] = [
 
 #[cfg(test)]
 mod compatibility_tests {
+    use super::{Config, ProjectionCheckpoint, SessionProjectionCache, identity_of};
     use dsh_session::{SessionHeader, SessionLogOffset, session_id};
+    use dsh_storage::StorageBackend;
 
     #[test]
     fn populated_cache_opens_inside_a_tokio_task_without_exhausting_its_budget() {
@@ -1036,6 +1108,111 @@ mod compatibility_tests {
                 .await
                 .unwrap();
             });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #4 启动扫描异步化：install 不再内联打开域——发布服务立即返回（就绪
+    /// 不被全量 load_all 阻塞），后台打开完成后结果整体放入槽位，写入等待
+    /// 同一槽位保证写后于载。
+    #[test]
+    fn install_publishes_immediately_and_the_background_open_replaces_the_slot() {
+        let root = std::env::temp_dir().join(format!(
+            "dsh-projcache-lazy-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("session_projcache/sessions")).unwrap();
+        for id in 0..12 {
+            let row = serde_json::json!({"version":5,"record":{"identity":{"createdAt":7,"cwd":"workspace"},"rows":{"title":{"ver":1,"seq":4,"val":format!("Session {id}")}}}});
+            std::fs::write(
+                root.join(format!("session_projcache/sessions/session-{id}.json")),
+                serde_json::to_vec(&row).unwrap(),
+            )
+            .unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let ctx = cordis::Context::root();
+            let storage = dsh_storage::Storage::install(&ctx);
+            let backend =
+                dsh_storage_json::JsonStorageBackend::new(root.to_string_lossy());
+            let _registration = storage.backend.register("json", backend.clone()).unwrap();
+            let facility = dsh_storage_domain::DomainFacility::install(
+                &ctx,
+                dsh_storage_domain::DomainFacilityConfig {
+                    backend: "json".into(),
+                    routes: Default::default(),
+                },
+            )
+            .unwrap();
+            let sessions_root = root.join("jsonl-root");
+            std::fs::create_dir_all(&sessions_root).unwrap();
+            let persistence = dsh_session_persistence_jsonl::JsonlSessionPersistence::install(
+                &ctx,
+                dsh_session_persistence_jsonl::JsonlConfig {
+                    root: sessions_root.to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let cache = SessionProjectionCache::install(
+                &ctx,
+                Config {
+                    write_every_events: 256,
+                    write_interval_ms: 5_000,
+                },
+                &facility,
+                persistence,
+            )
+            .unwrap();
+
+            // 当前线程运行时：spawn 的后台打开尚未被轮询，服务已发布且域未载。
+            assert!(
+                cache.domain().is_none(),
+                "install must not block on the domain load_all"
+            );
+
+            // 等待后台打开完成：12 行全部载入（整体替换槽位）。
+            let domain = loop {
+                if let Some(domain) = cache.domain() {
+                    break domain;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            assert_eq!(domain.table("sessions").keys().len(), 12);
+
+            // 打开完成后的写入落在已载域上（写后于载）。
+            let header = dsh_session::SessionHeader {
+                version: dsh_session::SESSION_FORMAT_VERSION,
+                id: dsh_session::session_id("lazy-write"),
+                created_at: 7,
+                cwd: Some("workspace".to_string()),
+                parent_session: None,
+                is_seeded: false,
+                origin: None,
+                delegation_depth: None,
+                agent_preset: None,
+            };
+            let identity = identity_of(&header, dsh_session::SessionLogOffset::ZERO);
+            let mut rows = ProjectionCheckpoint::new();
+            rows.insert(
+                "title".to_string(),
+                dsh_session_projection::ProjectionCheckpointRow {
+                    ver: 1,
+                    seq: 4,
+                    val: serde_json::json!("lazy"),
+                },
+            );
+            cache.put(&header.id, &identity, &rows).await.unwrap();
+            assert!(cache.loaded_table().unwrap().get("lazy-write").is_some());
+
+            domain.close().await;
+            use dsh_storage::StorageBackend as _;
+            backend.close().await.unwrap();
+            ctx.fiber.dispose().await;
+        });
         std::fs::remove_dir_all(root).unwrap();
     }
 

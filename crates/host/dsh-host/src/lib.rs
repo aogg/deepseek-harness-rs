@@ -2504,6 +2504,16 @@ fn compose_host_in_fiber(
     bind_host: BindHost,
     bind_port: u16,
 ) -> Result<HostSpine, String> {
+    // TEMP boot-mark instrumentation (removed before commit).
+    let __boot_t0 = std::time::Instant::now();
+    macro_rules! __boot_mark {
+        ($name:expr) => {{
+            if std::env::var_os("DSH_BOOT_MARK").is_some() {
+                eprintln!("[boot-mark] +{}ms {}", __boot_t0.elapsed().as_millis(), $name);
+            }
+        }};
+    }
+    __boot_mark!("compose:start");
     // Package-owned invariant companions run first so every later append is
     // validated.
     let _invariants = InvariantRegistry::new(
@@ -2514,6 +2524,7 @@ fn compose_host_in_fiber(
             package_blocklist: vec![],
         },
     );
+    __boot_mark!("invariants:done");
     let owns_data_root = configured_root.is_none();
     let requested_root = configured_root
         .unwrap_or_else(|| std::env::temp_dir().join(format!("dsh-host-{}", uuid::Uuid::new_v4())));
@@ -2553,6 +2564,7 @@ fn compose_host_in_fiber(
     );
     let sessions_root = data_root.join("sessions");
     let search_path = runtime_paths.paths["cacheDirectory"].join("search.db");
+    __boot_mark!("paths:done");
 
     let sessions = SessionStore::install(ctx);
     let session_projections = dsh_session_projection::SessionProjectionRegistry::install(ctx);
@@ -2577,6 +2589,7 @@ fn compose_host_in_fiber(
         Some(session_projections.clone()),
     )
     .map_err(|error| format!("session-title: {error}"))?;
+    __boot_mark!("projections+title:done");
     // Persistence and the derived search index are installed before active
     // agent fibers. Cordis disposes effects in reverse order, so agent work is
     // quiescent before the durability barrier and backend close run.
@@ -2591,6 +2604,11 @@ fn compose_host_in_fiber(
         },
     )
     .map_err(|error| format!("sessionPersistence: {error}"))?;
+    // #4 启动扫描异步化：把根目录发现（全量会话头扫描 + 列表缓存预热）转到
+    // 后台任务，就绪不再与其串行；发现完成前的列表语义不变（list 自行按
+    // revision 复用/回填缓存）。
+    persistence.start_background_discovery();
+    __boot_mark!("persistence:done");
     let search = SqliteSearch::install(
         ctx,
         &SqliteSearchConfig {
@@ -2604,6 +2622,7 @@ fn compose_host_in_fiber(
         .get_typed::<Arc<SessionQueryEngine>>("sessionQuery", false)
         .map(|slot| slot.as_ref().clone())
         .ok_or_else(|| "sessionQuery service missing".to_string())?;
+    __boot_mark!("search+query:done");
     let shutdown_failures = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let sessions_for_shutdown = Arc::clone(&sessions);
     let failures_for_shutdown = Arc::clone(&shutdown_failures);
@@ -2727,6 +2746,7 @@ fn compose_host_in_fiber(
         )
         .map_err(|error| format!("feedback delivery settings: {error}"))?;
     futures::executor::block_on(settings.ready()).map_err(|error| format!("settings: {error}"))?;
+    __boot_mark!("settings:done");
     sidebar_settings::register(ctx, &settings)?;
     let resources = workspace_resources::Resources::install(
         ctx,
@@ -3546,6 +3566,7 @@ fn compose_host_in_fiber(
         dsh_home.to_string_lossy().into_owned(),
     ));
     futures::executor::block_on(account_auth.restore_catalog_bindings());
+    __boot_mark!("default-model+auth-catalog:done");
     let initial_pi = openai_profiles(&(pi_scope.get)())?;
     let pi_profiles = Arc::new(parking_lot::Mutex::new(initial_pi.providers));
     let pi_discovery_profiles = pi_profiles.clone();
@@ -3934,6 +3955,7 @@ fn compose_host_in_fiber(
         .map_err(|error| format!("capabilities: {error}"))?;
     let turn_changes =
         futures::executor::block_on(turn_changes::TurnChanges::install(ctx, &data_root))?;
+    __boot_mark!("workers:done");
     {
         let memory_root = data_root.join("memory");
         dsh_tool_memory_local::install(ctx, memory_root.clone())
@@ -4441,6 +4463,7 @@ fn compose_host_in_fiber(
     // The loader service anchors the plugin inventory and profile
     // composition (the Rust static registry serves empty for now).
     let loader = futures::executor::block_on(dsh_cordis_loader::LoaderService::new(ctx));
+    __boot_mark!("presets+loader:done");
     enum PresetBuiltinPlugin {
         Persona,
         AgentInstructions { dsh_home: std::path::PathBuf },
@@ -4774,6 +4797,7 @@ fn compose_host_in_fiber(
         }),
     )
     .map_err(|error| format!("workspace: {error}"))?;
+    __boot_mark!("workspace-registry:done");
     let team_service = dsh_agent_team::install(ctx, 8)?;
     team_service.configure(dsh_agent_team::config::Config::parse(
         (team_scope.get)()
@@ -4851,7 +4875,10 @@ fn compose_host_in_fiber(
     };
     #[cfg(not(windows))]
     let connection_filter = None;
-    let web_server = futures::executor::block_on(WebServer::install_with_connection_filter(
+    // 同步绑定安装（#4 启动优化）：组合线程经 std listener 绑定后把 accept
+    // 循环交给运行时，启动路径不再 block_on 阻塞执行器线程；绑定失败文案与
+    // 异步安装一致。
+    let web_server = WebServer::install_sync_with_connection_filter(
         ctx,
         WebConfig {
             host: bind_host,
@@ -4859,8 +4886,9 @@ fn compose_host_in_fiber(
             websocket_compression: Default::default(),
         },
         connection_filter,
-    ))
+    )
     .map_err(|error| format!("webserver: {error}"))?;
+    __boot_mark!("webserver:bound");
     let _web_surface = system_prompt.section(
         ctx,
         PromptSection {
@@ -4886,6 +4914,128 @@ fn compose_host_in_fiber(
             complete: None,
         },
     );
+    // Ensure the inventory service exists even when no profile entry mounted it.
+    if ctx.get("pluginInventory", false).is_none() {
+        let _ = PluginInventoryGateway::install(ctx);
+    }
+    // The apiproxy gateway wires the 52-RPC surface onto the spine.
+    let api_proxy = ApiProxyService::install(
+        ctx,
+        ApiProxyDefaults {
+            #[cfg(windows)]
+            history_read_cleanup: Some(Arc::new(collect_allocator_after_history_scan)),
+            initialize_session: Some(Arc::new({
+                let teams = agent_teams.clone();
+                move |agent| {
+                    let teams = teams.clone();
+                    Box::pin(async move {
+                        if let Some(teams) = teams {
+                            teams.initialize_session(agent).await?;
+                        }
+                        Ok(())
+                    })
+                }
+            })),
+            cancel_collaboration: Some(Arc::new({
+                let teams = agent_teams.clone();
+                move |agent| {
+                    let teams = teams.clone();
+                    Box::pin(async move {
+                        if let Some(teams) = teams {
+                            if teams.manages_cancellation(&agent) {
+                                teams
+                                    .control(agent, serde_json::json!({"action":"stopAll"}))
+                                    .await?;
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })
+                }
+            })),
+            default_model_selection: Arc::new({
+                let default_model = default_model.clone();
+                move || {
+                    let selection = default_model.current_selection();
+                    dsh_host_apiproxy::ModelSelection {
+                        execution_mode: selection.execution_mode,
+                        provider: selection.provider,
+                        model: selection.model,
+                        reasoning_effort: selection
+                            .reasoning_effort
+                            .map(|effort| effort.to_string()),
+                    }
+                }
+            }),
+            dsh_home: data_root.to_string_lossy().into_owned(),
+            plugins_document: profile.map(|profile| {
+                data_root
+                    .join("profiles")
+                    .join(profile)
+                    .join("plugins.json")
+            }),
+            open_path: Some(Arc::new(|path, signal| {
+                Box::pin(async move {
+                    let abort: dsh_native_command::NativeCommandAbort =
+                        Arc::new(move || signal.aborted());
+                    dsh_host_apiproxy::native_path_opener::open_native_path(
+                        &path,
+                        Some(abort),
+                        &dsh_host_apiproxy::native_path_opener::PathOpenerInternals::default(),
+                    )
+                    .await
+                    .map_err(|error| error.message)
+                })
+            })),
+            ..Default::default()
+        },
+    );
+    __boot_mark!("apiproxy:installed");
+
+    // #4 两级就绪收敛：/api 前缀路由以真实 API 网关就绪为准——在 SPA 回退
+    // 座位注册之前先完成网关安装与 /api（含事件升级路由）注册，GET / 返回
+    // 200 时 POST /api 不再落入 SPA 回退。响应字节与稳态路由表不变。
+    let allow_remote_host = bind_host == BindHost::AllInterfaces;
+    let runtime_for_api = runtime_paths.clone();
+    let fetch_handler = Arc::new(to_fetch_handler(api_proxy.clone()));
+    let api_route = web_server.register(WebRoute {
+        kind: WebRouteKind::Prefix,
+        path: "/api".to_string(),
+        handler: Arc::new(move |request| {
+            let fetch_handler = Arc::clone(&fetch_handler);
+            let runtime = runtime_for_api.clone();
+            Box::pin(async move {
+                let Some(_guard) = runtime.begin_api_request() else {
+                    return Ok(http::Response::builder()
+                        .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                        .header("content-type", "application/json")
+                        .body(WebBody::from("{\"error\":\"服务正在重启，请稍后重试\"}"))
+                        .expect("restart response"));
+                };
+                Ok(bridge_api_request(request, fetch_handler, allow_remote_host).await)
+            })
+        }),
+    });
+    let mux_api = api_proxy.clone();
+    let _ = web_server.register_upgrade(WebUpgradeRoute {
+        path: "/api/events.mux".to_string(),
+        handler: Arc::new(move |request, socket| {
+            let api = mux_api.clone();
+            Box::pin(async move {
+                pump_websocket_downlink(request, socket, api, allow_remote_host, false).await
+            })
+        }),
+    });
+    let host_api = api_proxy.clone();
+    let _ = web_server.register_upgrade(WebUpgradeRoute {
+        path: "/api/events.host".to_string(),
+        handler: Arc::new(move |request, socket| {
+            let api = host_api.clone();
+            Box::pin(async move {
+                pump_websocket_downlink(request, socket, api, allow_remote_host, true).await
+            })
+        }),
+    });
     artifacts::register(
         ctx,
         &web_server,
@@ -4901,6 +5051,7 @@ fn compose_host_in_fiber(
         .into_owned();
     let _ = apply_frontend_static(ctx, FrontendConfig { dist_index })
         .map_err(|error| format!("frontend-static: {error}"))?;
+    __boot_mark!("spa-fallback:registered");
     let manifest_path = packaged_resource("web/dist/plugins/manifest.json");
     let manifest_text = std::fs::read_to_string(&manifest_path)
         .unwrap_or_else(|_| include_str!("../../../../web/dist/plugins/manifest.json").to_string());
@@ -4996,86 +5147,11 @@ fn compose_host_in_fiber(
     } else {
         BrowseDirectoryPicker::install(ctx, PickerConfig::default());
     }
-    // Ensure the inventory service exists even when no profile entry mounted it.
-    if ctx.get("pluginInventory", false).is_none() {
-        let _ = PluginInventoryGateway::install(ctx);
-    }
-    // The apiproxy gateway wires the 52-RPC surface onto the spine.
-    let api_proxy = ApiProxyService::install(
-        ctx,
-        ApiProxyDefaults {
-            #[cfg(windows)]
-            history_read_cleanup: Some(Arc::new(collect_allocator_after_history_scan)),
-            initialize_session: Some(Arc::new({
-                let teams = agent_teams.clone();
-                move |agent| {
-                    let teams = teams.clone();
-                    Box::pin(async move {
-                        if let Some(teams) = teams {
-                            teams.initialize_session(agent).await?;
-                        }
-                        Ok(())
-                    })
-                }
-            })),
-            cancel_collaboration: Some(Arc::new({
-                let teams = agent_teams.clone();
-                move |agent| {
-                    let teams = teams.clone();
-                    Box::pin(async move {
-                        if let Some(teams) = teams {
-                            if teams.manages_cancellation(&agent) {
-                                teams
-                                    .control(agent, serde_json::json!({"action":"stopAll"}))
-                                    .await?;
-                                return Ok(true);
-                            }
-                        }
-                        Ok(false)
-                    })
-                }
-            })),
-            default_model_selection: Arc::new({
-                let default_model = default_model.clone();
-                move || {
-                    let selection = default_model.current_selection();
-                    dsh_host_apiproxy::ModelSelection {
-                        execution_mode: selection.execution_mode,
-                        provider: selection.provider,
-                        model: selection.model,
-                        reasoning_effort: selection
-                            .reasoning_effort
-                            .map(|effort| effort.to_string()),
-                    }
-                }
-            }),
-            dsh_home: data_root.to_string_lossy().into_owned(),
-            plugins_document: profile.map(|profile| {
-                data_root
-                    .join("profiles")
-                    .join(profile)
-                    .join("plugins.json")
-            }),
-            open_path: Some(Arc::new(|path, signal| {
-                Box::pin(async move {
-                    let abort: dsh_native_command::NativeCommandAbort =
-                        Arc::new(move || signal.aborted());
-                    dsh_host_apiproxy::native_path_opener::open_native_path(
-                        &path,
-                        Some(abort),
-                        &dsh_host_apiproxy::native_path_opener::PathOpenerInternals::default(),
-                    )
-                    .await
-                    .map_err(|error| error.message)
-                })
-            })),
-            ..Default::default()
-        },
-    );
     let _schedule_boundaries = futures::executor::block_on(
         dsh_schedule::host_boundary::install_host_schedule_tool_boundaries(ctx),
     )
     .map_err(|error| format!("schedule-boundaries: {error}"))?;
+    __boot_mark!("schedule-boundaries:done");
     let schedule = dsh_schedule::host_service::ScheduleService::install(
         ctx,
         api_proxy.schedule_session_controller(),
@@ -5136,14 +5212,13 @@ fn compose_host_in_fiber(
             }
         }
     }
+    __boot_mark!("plugin-profile:mounted");
     let runtime_route = runtime_paths.register(
         &web_server,
         agents.clone(),
         subprocess.clone(),
         bind_host == BindHost::AllInterfaces,
     );
-    let fetch_handler = Arc::new(to_fetch_handler(api_proxy.clone()));
-    let allow_remote_host = bind_host == BindHost::AllInterfaces;
     let discovery_settings_route =
         discovery_settings::register(&web_server, &data_root, tools.clone(), allow_remote_host);
     let plugin_manager_route = plugin_manager::register(
@@ -5211,46 +5286,8 @@ fn compose_host_in_fiber(
         Some(persistence.clone()),
         allow_remote_host,
     );
-    let runtime_for_api = runtime_paths.clone();
-    let api_route = web_server.register(WebRoute {
-        kind: WebRouteKind::Prefix,
-        path: "/api".to_string(),
-        handler: Arc::new(move |request| {
-            let fetch_handler = Arc::clone(&fetch_handler);
-            let runtime = runtime_for_api.clone();
-            Box::pin(async move {
-                let Some(_guard) = runtime.begin_api_request() else {
-                    return Ok(http::Response::builder()
-                        .status(http::StatusCode::SERVICE_UNAVAILABLE)
-                        .header("content-type", "application/json")
-                        .body(WebBody::from("{\"error\":\"服务正在重启，请稍后重试\"}"))
-                        .expect("restart response"));
-                };
-                Ok(bridge_api_request(request, fetch_handler, allow_remote_host).await)
-            })
-        }),
-    });
-    let mux_api = api_proxy.clone();
-    let _ = web_server.register_upgrade(WebUpgradeRoute {
-        path: "/api/events.mux".to_string(),
-        handler: Arc::new(move |request, socket| {
-            let api = mux_api.clone();
-            Box::pin(async move {
-                pump_websocket_downlink(request, socket, api, allow_remote_host, false).await
-            })
-        }),
-    });
-    let host_api = api_proxy.clone();
-    let _ = web_server.register_upgrade(WebUpgradeRoute {
-        path: "/api/events.host".to_string(),
-        handler: Arc::new(move |request, socket| {
-            let api = host_api.clone();
-            Box::pin(async move {
-                pump_websocket_downlink(request, socket, api, allow_remote_host, true).await
-            })
-        }),
-    });
     data_root_transferred.store(true, std::sync::atomic::Ordering::SeqCst);
+    __boot_mark!("compose:end");
     Ok(HostSpine {
         ctx: ctx.clone(),
         sessions,
@@ -5494,8 +5531,13 @@ pub fn mount_companions(spine: &HostSpine) -> Result<(), String> {
         slot.get_or_insert_with(|| spine.ctx.plugin(Arc::new(HostCompanionsPlugin), arc(())))
             .clone()
     };
-    futures::executor::block_on(fiber.settle())
-        .map_err(|error| format!("host companions: {}", error.message()))
+    let began = std::time::Instant::now();
+    let mount = futures::executor::block_on(fiber.settle())
+        .map_err(|error| format!("host companions: {}", error.message()));
+    if std::env::var_os("DSH_BOOT_MARK").is_some() {
+        eprintln!("[boot-mark] +companions settle {}ms", began.elapsed().as_millis());
+    }
+    mount
 }
 
 // Re-exported anchors for compositions.

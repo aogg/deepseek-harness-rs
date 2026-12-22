@@ -20,7 +20,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use cordis::{Context, Service};
+use cordis::{Context, Service, arc};
 use dsh_session::{
     SessionEvent, SessionHeader, SessionId, SessionLogOffset, SessionPreparation, StorageRecord,
     decode_storage_record, visit_decoded_storage_record_tail,
@@ -68,6 +68,10 @@ const MAX_AUTHORITY_WINDOW_LOG: u32 = 21;
 #[cfg(test)]
 #[path = "authority_header_tests.rs"]
 mod authority_header_tests;
+
+#[cfg(test)]
+#[path = "startup_discovery_tests.rs"]
+mod startup_discovery_tests;
 
 /// Authority-header read accounting for cold/warm listing quantification
 /// (docs/session-v4-conformance.md §6). Counts every completed header read
@@ -608,6 +612,37 @@ impl JsonlSessionPersistence {
             .get_or_init(|| async { self.check_root_encoding().await })
             .await;
         result.clone()
+    }
+
+    /// Kick the root listing-cache warm walk onto a background task so host
+    /// readiness is not serialized behind the full-corpus header scan. The
+    /// walk itself, its ordering, and its error surface are exactly
+    /// [`Self::ensure_root_encoding`]: the shared `root_encoding_check`
+    /// cell merges concurrent callers and the background task into one
+    /// traversal, and any caller that needs the gate still awaits that same
+    /// completion. Returns `false` when no Tokio runtime is available (the
+    /// walk then happens inline on first use, as before).
+    pub fn start_background_discovery(self: &Arc<Self>) -> bool {
+        if self.root_encoding_check.initialized() {
+            return true;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let backend = self.clone();
+        handle.spawn(async move {
+            if let Err(error) = backend.ensure_root_encoding().await {
+                // The gate caches this same error for every later caller;
+                // surface it once here so the failure is never silent.
+                backend
+                    .ctx
+                    .named_logger(Some("session-persistence-jsonl"))
+                    .warn(vec![arc(format!(
+                        "background session discovery failed: {error}"
+                    ))]);
+            }
+        });
+        true
     }
 
     async fn check_root_encoding(&self) -> Result<(), String> {

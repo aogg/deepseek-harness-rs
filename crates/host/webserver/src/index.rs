@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -342,6 +343,51 @@ impl WebServer {
         Ok(server)
     }
 
+    /// Synchronous install for startup-composition callers that run on a
+    /// blocking (non-runtime) thread: binds through the std listener and
+    /// hands the accept loop to the runtime handle, so composition never
+    /// parks on `block_on` and never occupies a runtime worker. Ordering,
+    /// service registration, and the teardown effect are identical to
+    /// [`Self::install_with_connection_filter`].
+    pub fn install_sync_with_connection_filter(
+        ctx: &Context,
+        config: Config,
+        filter: Option<ConnectionFilter>,
+    ) -> Result<Arc<Self>, String> {
+        let server = Self::with_connection_filter(ctx, config, filter);
+        let unregister = ctx.register_service(server.clone());
+        if let Err(error) = server.listen_sync() {
+            // Same failure contract as the async install: a bind failure
+            // unregisters the service. Detach the await when a runtime is
+            // available; otherwise fall back to the inline bridge on this
+            // already-failing path.
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(unregister());
+                }
+                Err(_) => {
+                    futures::executor::block_on(unregister());
+                }
+            }
+            return Err(error);
+        }
+        let weak = Arc::downgrade(&server);
+        let _ = ctx.effect(
+            "webServer.listen",
+            Box::pin(async move {
+                Some(make_disposer(move || {
+                    let weak = weak.clone();
+                    Box::pin(async move {
+                        if let Some(server) = weak.upgrade() {
+                            server.shutdown().await;
+                        }
+                    })
+                }))
+            }),
+        );
+        Ok(server)
+    }
+
     /// The listening port (the OS-assigned value when `config.port` is 0).
     pub fn port(&self) -> u16 {
         self.bound_addr
@@ -464,13 +510,59 @@ impl WebServer {
                 address.0, address.1
             )
         })?;
+        self.serve_on(listener)
+    }
+
+    /// Bind through the std listener and dispatch the accept loop onto the
+    /// current runtime handle (the synchronous-composition entry; see
+    /// [`Self::install_sync_with_connection_filter`]).
+    fn listen_sync(self: &Arc<Self>) -> Result<u16, String> {
+        if self.bound_addr.lock().is_some() {
+            return Err("webServer: already listening".to_string());
+        }
+        let address = (self.config.host.as_str(), self.config.port);
+        let std_listener = std::net::TcpListener::bind(address).map_err(|error| {
+            format!(
+                "webServer: failed to listen on {}:{}: {error}",
+                address.0, address.1
+            )
+        })?;
+        let handle = tokio::runtime::Handle::try_current().map_err(|error| {
+            format!("webServer: no Tokio runtime is available to serve the listener: {error}")
+        })?;
+        let listener = {
+            let _runtime = handle.enter();
+            TcpListener::from_std(std_listener)
+                .map_err(|error| format!("webServer: failed to adopt the std listener: {error}"))?
+        };
         let bound_addr = listener
             .local_addr()
             .map_err(|error| format!("webServer: failed to read local address: {error}"))?;
         *self.bound_addr.lock() = Some(bound_addr);
+        let accept = handle.spawn(self.accept_future(listener));
+        *self.accept_task.lock() = Some(accept);
+        Ok(bound_addr.port())
+    }
 
+    /// Publish the bound listener and run the accept loop (shared by the
+    /// async and synchronous listen entries).
+    fn serve_on(self: &Arc<Self>, listener: TcpListener) -> Result<u16, String> {
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|error| format!("webServer: failed to read local address: {error}"))?;
+        *self.bound_addr.lock() = Some(bound_addr);
+        let accept = tokio::spawn(self.accept_future(listener));
+        *self.accept_task.lock() = Some(accept);
+        Ok(bound_addr.port())
+    }
+
+    /// The accept loop future over one bound listener.
+    fn accept_future(
+        self: &Arc<Self>,
+        listener: TcpListener,
+    ) -> impl Future<Output = ()> + Send + 'static {
         let weak = Arc::downgrade(self);
-        let accept = tokio::spawn(async move {
+        async move {
             loop {
                 if weak
                     .upgrade()
@@ -540,9 +632,7 @@ impl WebServer {
                     }
                 }
             }
-        });
-        *self.accept_task.lock() = Some(accept);
-        Ok(bound_addr.port())
+        }
     }
 
     async fn dispatch(self: &Arc<Self>, request: WebRequest) -> WebResponse {
