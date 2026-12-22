@@ -10,7 +10,7 @@ pub fn install(
     settings: &Arc<SettingsProvider>,
     registry: Arc<dsh_workspace::WorkspaceRegistry>,
     server: &Arc<dsh_host_webserver::WebServer>,
-    allow_remote: bool,
+    policy: crate::WebTrustPolicy,
 ) -> Result<dsh_host_webserver::RouteDisposer, String> {
     settings.register(
         ctx,
@@ -31,8 +31,8 @@ pub fn install(
     let imports = Arc::new(super::memory_import::Imports::new(ctx, home, registry));
     imports.start(ctx);
     Ok(server.register(dsh_host_webserver::WebRoute{kind:dsh_host_webserver::WebRouteKind::Prefix,path:"/__dsh-productivity".into(),handler:Arc::new(move|request|{
-        let imports=imports.clone();Box::pin(async move{
-            let allowed=request.method()==http::Method::POST&&super::trusted_web_request(&request,allow_remote);
+        let imports=imports.clone();let policy=policy.clone();Box::pin(async move{
+            let allowed=request.method()==http::Method::POST&&super::trusted_web_request(&request,&policy);
             let operation=request.uri().path().trim_start_matches("/__dsh-productivity/").to_string();
             if allowed && operation.starts_with("tasks/") {
                 let value=json!({"error":"项目任务功能已退役","code":"feature-retired","feature":"project-tasks"});

@@ -77,7 +77,7 @@ pub(crate) fn register(
     server: &Arc<WebServer>,
     root: &std::path::Path,
     tools: Arc<ToolRuntime>,
-    allow_remote: bool,
+    policy: crate::WebTrustPolicy,
 ) -> RouteDisposer {
     let service = Arc::new(Settings {
         path: root.join("tool-discovery.json"),
@@ -89,13 +89,14 @@ pub(crate) fn register(
         path: "/__dsh-tool-discovery".into(),
         handler: Arc::new(move |request| {
             let service = service.clone();
+            let policy = policy.clone();
             Box::pin(async move {
                 let trusted = request
                     .headers()
                     .get(header::HOST)
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|host| super::allowed_web_authority(host, allow_remote))
-                    && super::trusted_web_request(&request, allow_remote);
+                    .is_some_and(|host| super::allowed_web_authority(host, &policy))
+                    && super::trusted_web_request(&request, &policy);
                 let method = request.method().clone();
                 let (status, result) = if !trusted {
                     (StatusCode::FORBIDDEN, json!({"error":"forbidden"}))

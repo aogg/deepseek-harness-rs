@@ -16,7 +16,7 @@ pub(crate) fn register(
     profile: String,
     runtime: Arc<dyn dsh_subprocess::SubprocessRuntime>,
     api: Arc<dsh_host_apiproxy::proxy::ApiProxyService>,
-    allow_remote: bool,
+    policy: crate::WebTrustPolicy,
 ) -> RouteDisposer {
     let manager = operations::Manager::install(ctx, home.clone(), profile.clone(), runtime, api.clone());
     // 5.2/5.3/5.4: the official remote method face rides the Typert
@@ -37,13 +37,14 @@ pub(crate) fn register(
         path: "/__dsh-plugin-manager".into(),
         handler: Arc::new(move |request| {
             let manager = manager.clone();
+            let policy = policy.clone();
             Box::pin(async move {
                 let trusted = request
                     .headers()
                     .get(header::HOST)
                     .and_then(|value| value.to_str().ok())
-                    .is_some_and(|host| super::allowed_web_authority(host, allow_remote))
-                    && super::trusted_web_request(&request, allow_remote);
+                    .is_some_and(|host| super::allowed_web_authority(host, &policy))
+                    && super::trusted_web_request(&request, &policy);
                 let (status, value) = if !trusted {
                     (StatusCode::FORBIDDEN, json!({"error":"请求来源不可信"}))
                 } else if request.method() != Method::POST {

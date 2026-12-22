@@ -265,9 +265,9 @@ async fn handle(
     request: WebRequest,
     ctx: Context,
     catalog: Arc<Catalog>,
-    allow_remote: bool,
+    policy: crate::WebTrustPolicy,
 ) -> WebResponse {
-    if !super::trusted_web_request(&request, allow_remote) {
+    if !super::trusted_web_request(&request, &policy) {
         return error(StatusCode::FORBIDDEN, "forbidden", "请求来源不可信");
     }
     if request.method() != Method::POST {
@@ -348,7 +348,7 @@ async fn handle(
         }
     }
 }
-pub(super) fn register(server: &Arc<WebServer>, ctx: &Context, allow_remote: bool) {
+pub(super) fn register(server: &Arc<WebServer>, ctx: &Context, policy: crate::WebTrustPolicy) {
     let catalog = Arc::new(Catalog::default());
     let ctx = ctx.clone();
     let _ = server.register(WebRoute {
@@ -357,7 +357,8 @@ pub(super) fn register(server: &Arc<WebServer>, ctx: &Context, allow_remote: boo
         handler: Arc::new(move |request| {
             let ctx = ctx.clone();
             let catalog = catalog.clone();
-            Box::pin(async move { Ok(handle(request, ctx, catalog, allow_remote).await) })
+            let policy = policy.clone();
+            Box::pin(async move { Ok(handle(request, ctx, catalog, policy).await) })
         }),
     });
 }

@@ -1193,7 +1193,7 @@ impl ExecutionProfiles {
     pub(super) fn register(
         self: &Arc<Self>,
         server: &Arc<WebServer>,
-        allow_remote: bool,
+        policy: crate::WebTrustPolicy,
     ) -> RouteDisposer {
         let service = self.clone();
         server.register(WebRoute {
@@ -1201,8 +1201,9 @@ impl ExecutionProfiles {
             path: "/__dsh-environment".into(),
             handler: Arc::new(move |request| {
                 let service = service.clone();
+                let policy = policy.clone();
                 Box::pin(async move {
-                    let trusted = crate::trusted_web_request(&request, allow_remote);
+                    let trusted = crate::trusted_web_request(&request, &policy);
                     let is_post = request.method() == http::Method::POST
                         && request
                             .headers()

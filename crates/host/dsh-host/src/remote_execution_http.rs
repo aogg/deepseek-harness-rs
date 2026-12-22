@@ -28,7 +28,7 @@ pub(super) fn register(web: &Arc<WebServer>, remote: Arc<RemoteRuntime>) -> Rout
         handler: Arc::new(move |request| {
             let remote = remote.clone();
             Box::pin(async move {
-                let trusted = crate::trusted_web_request(&request, false);
+                let trusted = crate::trusted_web_request(&request, &crate::WebTrustPolicy::loopback_only());
                 let result = if !trusted {
                     Err("只允许本机可信页面管理远端执行环境".into())
                 } else if request.method() != http::Method::POST {

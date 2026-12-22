@@ -226,6 +226,7 @@ pub async fn run_profile_with_interrupt(
                 web.host,
                 web.port,
                 js_root,
+                web.trusted_hosts,
             )?;
             let companions = dsh_host::mount_companions(&host);
             let (host, ()) = own_host_result(host, companions).await?;
@@ -245,6 +246,7 @@ struct WebLaunchOptions {
     host: dsh_host::BindHost,
     port: u16,
     js: dsh_host::js_bundle::JsSourceRequest,
+    trusted_hosts: Vec<dsh_host::TrustedHostAuthority>,
 }
 
 fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
@@ -252,6 +254,7 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
         host: dsh_host::BindHost::Loopback,
         port: 3080,
         js: dsh_host::js_bundle::JsSourceRequest::default(),
+        trusted_hosts: Vec::new(),
     };
     let mut saw_host = false;
     let mut saw_port = false;
@@ -261,6 +264,21 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
+        if flag == "--trusted-host" {
+            let start = index + 1;
+            let mut end = start;
+            while end < args.len() && !args[end].starts_with("--") {
+                launch
+                    .trusted_hosts
+                    .push(dsh_host::TrustedHostAuthority::parse(&args[end])?);
+                end += 1;
+            }
+            if end == start {
+                return Err("dsh: --trusted-host needs a value".to_string());
+            }
+            index = end;
+            continue;
+        }
         let Some(value) = args.get(index + 1) else {
             return Err(format!("dsh: {flag} needs a value"));
         };
@@ -318,7 +336,7 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
             }
             _ => {
                 return Err(format!(
-                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0>, --port <port>, --js-dir <dir>, --js-url <url> and --js-sha256 <hex>, got {args:?}"
+                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0>, --port <port>, --trusted-host <host[:port]> (repeatable), --js-dir <dir>, --js-url <url> and --js-sha256 <hex>, got {args:?}"
                 ));
             }
         }
@@ -695,6 +713,7 @@ fn headless_outcome(events: &[dsh_session::SessionEvent]) -> Result<String, Stri
 
 #[cfg(test)]
 mod web_bind_tests {
+    use super::parse_web_launch;
     use super::parse_web_port;
 
     #[test]
@@ -717,6 +736,50 @@ mod web_bind_tests {
             ]),
             Ok(4096)
         );
+    }
+
+    #[test]
+    fn web_launch_parses_repeatable_trusted_hosts() {
+        let launch = parse_web_launch(&[
+            "--trusted-host".to_string(),
+            "app.example".to_string(),
+            "--trusted-host".to_string(),
+            "tunnel.example:3080".to_string(),
+        ])
+        .expect("trusted hosts parse");
+        assert_eq!(launch.trusted_hosts.len(), 2);
+        assert_eq!(
+            launch.trusted_hosts[0],
+            dsh_host::TrustedHostAuthority::parse("app.example").unwrap()
+        );
+        assert_eq!(
+            launch.trusted_hosts[1],
+            dsh_host::TrustedHostAuthority::parse("tunnel.example:3080").unwrap()
+        );
+
+        let variadic = parse_web_launch(&[
+            "--trusted-host".to_string(),
+            "a.example".to_string(),
+            "b.example:8443".to_string(),
+            "--port".to_string(),
+            "3080".to_string(),
+        ])
+        .expect("variadic trusted hosts parse");
+        assert_eq!(variadic.trusted_hosts.len(), 2);
+        assert_eq!(variadic.port, 3080);
+    }
+
+    #[test]
+    fn web_launch_rejects_malformed_trusted_host() {
+        let error = parse_web_launch(&[
+            "--trusted-host".to_string(),
+            "user@app.example/path".to_string(),
+        ])
+        .expect_err("malformed trusted host must fail");
+        assert!(error.contains("bare host[:port] authority"), "{error}");
+        let missing = parse_web_launch(&["--trusted-host".to_string()])
+            .expect_err("missing trusted host value must fail");
+        assert!(missing.contains("needs a value"), "{missing}");
     }
 }
 

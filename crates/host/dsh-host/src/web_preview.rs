@@ -2630,7 +2630,7 @@ impl PreviewService {
             .expect("preview file response")
     }
 
-    async fn handle(self: Arc<Self>, request: WebRequest, allow_remote_host: bool) -> WebResponse {
+    async fn handle(self: Arc<Self>, request: WebRequest, policy: crate::WebTrustPolicy) -> WebResponse {
         let tail = request
             .uri()
             .path()
@@ -2650,9 +2650,9 @@ impl PreviewService {
             .headers()
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|authority| super::allowed_web_authority(authority, allow_remote_host));
+            .is_some_and(|authority| super::allowed_web_authority(authority, &policy));
         if !allowed_host
-            || (!site_request && !super::trusted_web_request(&request, allow_remote_host))
+            || (!site_request && !super::trusted_web_request(&request, &policy))
         {
             return error(StatusCode::FORBIDDEN, "forbidden", "预览请求来源不可信");
         }
@@ -3292,7 +3292,7 @@ pub fn register(
     sandbox: Arc<dyn SandboxProvider>,
     code_index: BackgroundIndex,
     turn_changes: Arc<crate::turn_changes::TurnChanges>,
-    allow_remote_host: bool,
+    policy: crate::WebTrustPolicy,
 ) -> RouteDisposer {
     let mut service = PreviewService::new(
         registry,
@@ -3312,8 +3312,9 @@ pub fn register(
         path: ROUTE.to_string(),
         handler: Arc::new(move |request| {
             let service = Arc::clone(&service);
+            let policy = policy.clone();
             Box::pin(async move {
-                Ok::<_, WebHandlerError>(service.handle(request, allow_remote_host).await)
+                Ok::<_, WebHandlerError>(service.handle(request, policy).await)
             })
         }),
     })

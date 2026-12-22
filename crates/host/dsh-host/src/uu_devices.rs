@@ -450,12 +450,13 @@ pub(crate) fn register(
         handler: Arc::new(move |request: WebRequest| {
             let bridge = route_bridge.clone();
             Box::pin(async move {
-                if !super::trusted_web_request(&request, false)
+                let loopback_only = super::WebTrustPolicy::loopback_only();
+                if !super::trusted_web_request(&request, &loopback_only)
                     || !request
                         .headers()
                         .get(header::HOST)
                         .and_then(|v| v.to_str().ok())
-                        .is_some_and(|v| super::allowed_web_authority(v, false))
+                        .is_some_and(|v| super::allowed_web_authority(v, &loopback_only))
                 {
                     return Ok(reply(
                         StatusCode::FORBIDDEN,

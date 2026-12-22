@@ -117,6 +117,8 @@ DSH_JS_DIR=/path/to/deepseek-harness-rs-js dsh web --port 58080
 dsh web --port 58080 --js-url https://example.com/dsh-js-bundle-v0.1.3-alpha.38.tar.gz --js-sha256 <sha256>
 ```
 
+Web 面支持 `--host 127.0.0.1|0.0.0.0` 与 `--trusted-host <host[:port]>`（可重复，或在一个参数后连续传多个值）。`--trusted-host` 为 `/api` Host/Origin 栅栏追加可信 authority：`host:port` 精确匹配，不带端口匹配任意端口，回环地址始终可信；非法的裸 authority（带路径、用户信息或前导零端口等）会在启动时直接报错。
+
 
 ## 数据、Profile与工作区
 

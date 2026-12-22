@@ -119,7 +119,7 @@ pub fn attach(
     service: Arc<ScheduleService>,
     api: &Arc<ApiProxyService>,
     server: &Arc<dsh_host_webserver::WebServer>,
-    allow_remote: bool,
+    policy: crate::WebTrustPolicy,
 ) -> dsh_host_webserver::RouteDisposer {
     service.set_controller(api.schedule_session_controller());
     let runner = service.clone();
@@ -149,9 +149,10 @@ pub fn attach(
         path: "/__dsh-schedule".into(),
         handler: Arc::new(move |request| {
             let service = service.clone();
+            let policy = policy.clone();
             Box::pin(async move {
                 let allowed = request.method() == http::Method::POST
-                    && super::trusted_web_request(&request, allow_remote);
+                    && super::trusted_web_request(&request, &policy);
                 let name = request
                     .uri()
                     .path()

@@ -157,14 +157,14 @@ async fn handle(
     agents: Arc<AgentRegistry>,
     runtime: Option<Arc<ComputerUseRuntime>>,
     persistence: Option<Arc<dyn dsh_session_persistence::SessionPersistenceApi>>,
-    allow_remote_host: bool,
+    policy: crate::WebTrustPolicy,
 ) -> WebResponse {
     let allowed_host = request
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|authority| super::allowed_web_authority(authority, allow_remote_host));
-    if !allowed_host || !super::trusted_web_request(&request, allow_remote_host) {
+        .is_some_and(|authority| super::allowed_web_authority(authority, &policy));
+    if !allowed_host || !super::trusted_web_request(&request, &policy) {
         return error(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -324,12 +324,13 @@ pub fn register(
     agents: Arc<AgentRegistry>,
     runtime: Option<Arc<ComputerUseRuntime>>,
     persistence: Option<Arc<dyn dsh_session_persistence::SessionPersistenceApi>>,
-    allow_remote_host: bool,
+    policy: crate::WebTrustPolicy,
 ) -> RouteDisposer {
     let streams = Arc::new(super::computer_use_stream::Streams::default());
     let video_agents = agents.clone();
     let video_runtime = runtime.clone();
     let video_persistence = persistence.clone();
+    let video_policy = policy.clone();
     let video = web_server.register_upgrade(dsh_host_webserver::WebUpgradeRoute {
         path: format!("{ROUTE}/stream"),
         handler: Arc::new(move |request, socket| {
@@ -337,6 +338,7 @@ pub fn register(
             let runtime = video_runtime.clone();
             let persistence = video_persistence.clone();
             let streams = streams.clone();
+            let policy = video_policy.clone();
             Box::pin(async move {
                 super::computer_use_stream::upgrade(
                     request,
@@ -345,7 +347,7 @@ pub fn register(
                     runtime,
                     persistence,
                     streams,
-                    allow_remote_host,
+                    policy,
                 )
                 .await;
                 Ok(())
@@ -359,9 +361,10 @@ pub fn register(
             let agents = Arc::clone(&agents);
             let runtime = runtime.clone();
             let persistence = persistence.clone();
+            let policy = policy.clone();
             Box::pin(async move {
                 Ok::<_, WebHandlerError>(
-                    handle(request, agents, runtime, persistence, allow_remote_host).await,
+                    handle(request, agents, runtime, persistence, policy).await,
                 )
             })
         }),

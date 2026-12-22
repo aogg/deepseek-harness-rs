@@ -240,7 +240,7 @@ impl TaskModels {
             handler: Arc::new(move |request| {
                 let service = service.clone();
                 Box::pin(async move {
-                    let allowed = super::trusted_web_request(&request, false)
+                    let allowed = super::trusted_web_request(&request, &super::WebTrustPolicy::loopback_only())
                         && request.method() == http::Method::POST;
                     let path = request.uri().path().to_string();
                     let result = async {

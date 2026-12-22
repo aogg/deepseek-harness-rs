@@ -12,7 +12,7 @@ fn reminders_and_scheduled_tasks_have_distinct_durable_host_domains() {
     assert!(wiring.contains("service.shutdown().await"));
     assert!(wiring.contains("join.await"));
     assert!(wiring.contains("\"/__dsh-schedule\""));
-    assert!(wiring.contains("trusted_web_request(&request, allow_remote)"));
+    assert!(wiring.contains("trusted_web_request(&request, &policy)"));
     for operation in [
         "catalog",
         "create",

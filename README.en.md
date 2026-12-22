@@ -259,3 +259,5 @@ DSH_JS_DIR=/path/to/deepseek-harness-rs-js dsh web --port 58080
 dsh web --port 58080 --js-url https://example.com/dsh-js-bundle-v0.1.3-alpha.38.tar.gz --js-sha256 <sha256>
 ```
 
+The web surface accepts `--host 127.0.0.1|0.0.0.0` and `--trusted-host <host[:port]>` (repeatable, or multiple values after one flag). `--trusted-host` adds authorities accepted by the `/api` Host/Origin fence: `host:port` matches that exact port, a port-less `host` matches any port, and loopback is always accepted. Malformed bare-authority values (paths, userinfo, zero-padded ports, ...) fail at startup.
+

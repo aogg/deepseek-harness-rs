@@ -97,7 +97,7 @@ pub(super) async fn upgrade(
     runtime: Option<Arc<ComputerUseRuntime>>,
     persistence: Option<Arc<dyn dsh_session_persistence::SessionPersistenceApi>>,
     streams: Arc<Streams>,
-    allow_remote_host: bool,
+    policy: crate::WebTrustPolicy,
 ) {
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(2048))
@@ -108,7 +108,7 @@ pub(super) async fn upgrade(
         Some(config),
     )
     .await;
-    if !super::trusted_web_request(&request, allow_remote_host) {
+    if !super::trusted_web_request(&request, &policy) {
         reject(&mut socket, "forbidden", "视频请求来源不可信").await;
         return;
     }

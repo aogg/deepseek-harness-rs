@@ -100,16 +100,17 @@ fn status_of(error: &KnowledgeError) -> u16 {
 pub fn attach(
     store: Option<Arc<KnowledgeStore>>,
     server: &Arc<dsh_host_webserver::WebServer>,
-    allow_remote: bool,
+    policy: crate::WebTrustPolicy,
 ) -> dsh_host_webserver::RouteDisposer {
     server.register(dsh_host_webserver::WebRoute {
         kind: dsh_host_webserver::WebRouteKind::Prefix,
         path: "/__dsh-knowledge".into(),
         handler: Arc::new(move |request| {
             let store = store.clone();
+            let policy = policy.clone();
             Box::pin(async move {
                 let allowed = request.method() == http::Method::POST
-                    && super::trusted_web_request(&request, allow_remote);
+                    && super::trusted_web_request(&request, &policy);
                 let name = request
                     .uri()
                     .path()

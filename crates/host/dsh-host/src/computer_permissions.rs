@@ -410,7 +410,7 @@ impl ComputerPermissions {
     pub(super) fn register(
         self: &Arc<Self>,
         server: &Arc<dsh_host_webserver::WebServer>,
-        allow_remote: bool,
+        policy: crate::WebTrustPolicy,
     ) -> dsh_host_webserver::RouteDisposer {
         let service = self.clone();
         server.register(dsh_host_webserver::WebRoute {
@@ -418,8 +418,9 @@ impl ComputerPermissions {
             path: "/__dsh-computer-permissions".into(),
             handler: Arc::new(move |request| {
                 let service = service.clone();
+                let policy = policy.clone();
                 Box::pin(async move {
-                    let trusted = crate::trusted_web_request(&request, allow_remote);
+                    let trusted = crate::trusted_web_request(&request, &policy);
                     let post = request.method() == http::Method::POST
                         && request
                             .headers()

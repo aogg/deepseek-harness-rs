@@ -745,14 +745,14 @@ async fn handle(
     artifacts: Arc<Artifacts>,
     registry: Arc<WorkspaceRegistry>,
     sessions: Arc<SessionStore>,
-    remote: bool,
+    policy: crate::WebTrustPolicy,
 ) -> WebResponse {
     if !request
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|host| super::allowed_web_authority(host, remote))
-        || !super::trusted_web_request(&request, remote)
+        .is_some_and(|host| super::allowed_web_authority(host, &policy))
+        || !super::trusted_web_request(&request, &policy)
     {
         return response(StatusCode::FORBIDDEN, json!({"message":"请求来源不可信"}));
     }
@@ -858,7 +858,7 @@ pub(crate) fn register(
     artifacts: Arc<Artifacts>,
     registry: Arc<WorkspaceRegistry>,
     sessions: Arc<SessionStore>,
-    remote: bool,
+    policy: crate::WebTrustPolicy,
 ) {
     let route = web.register(WebRoute {
         kind: WebRouteKind::Prefix,
@@ -868,9 +868,10 @@ pub(crate) fn register(
             let artifacts = artifacts.clone();
             let registry = registry.clone();
             let sessions = sessions.clone();
+            let policy = policy.clone();
             Box::pin(async move {
                 Ok::<_, WebHandlerError>(
-                    handle(request, resources, artifacts, registry, sessions, remote).await,
+                    handle(request, resources, artifacts, registry, sessions, policy).await,
                 )
             })
         }),

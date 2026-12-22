@@ -615,7 +615,7 @@ pub(super) fn register(
                     .trim_start_matches("/__dsh-free/")
                     .to_string();
                 let method = request.method().clone();
-                let (status, body) = if !super::trusted_web_request(&request, false) {
+                let (status, body) = if !super::trusted_web_request(&request, &super::WebTrustPolicy::loopback_only()) {
                     (403, json!({"error":"forbidden"}))
                 } else if method == http::Method::GET && action == "models" {
                     let initial = {

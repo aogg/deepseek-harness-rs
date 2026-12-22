@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(super) fn register(
     server: &Arc<dsh_host_webserver::WebServer>,
     home: PathBuf,
-    remote: bool,
+    policy: crate::WebTrustPolicy,
 ) -> dsh_host_webserver::RouteDisposer {
     use axum::body::{Body, to_bytes};
     use http::{Method, Response, StatusCode, header};
@@ -13,13 +13,14 @@ pub(super) fn register(
         path: "/__dsh-windows-sandbox".into(),
         handler: Arc::new(move |request| {
             let home = home.clone();
+            let policy = policy.clone();
             Box::pin(async move {
                 let trusted = request
                     .headers()
                     .get(header::HOST)
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|host| super::allowed_web_authority(host, remote))
-                    && super::trusted_web_request(&request, remote);
+                    .is_some_and(|host| super::allowed_web_authority(host, &policy))
+                    && super::trusted_web_request(&request, &policy);
                 let (status, value) = if !trusted {
                     (StatusCode::FORBIDDEN, json!({"error":"forbidden"}))
                 } else {

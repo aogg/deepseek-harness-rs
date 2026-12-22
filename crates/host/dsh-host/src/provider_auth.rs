@@ -1561,7 +1561,7 @@ impl AccountAuth {
             handler: Arc::new(move |request| {
                 let auth = auth.clone();
                 Box::pin(async move {
-                    let forbidden = !super::trusted_web_request(&request, false);
+                    let forbidden = !super::trusted_web_request(&request, &super::WebTrustPolicy::loopback_only());
                     let method = request.method().clone();
                     let action = request
                         .uri()

@@ -1963,14 +1963,91 @@ fn is_loopback_authority(authority: &str) -> bool {
         })
 }
 
+fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty() || authority.trim() != authority {
+        return None;
+    }
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let host = &authority[..=end];
+        let suffix = &authority[end + 1..];
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':')?)
+        };
+        return Some((host, port));
+    }
+    if authority.contains('@') {
+        return None;
+    }
+    match authority.split_once(':') {
+        Some((_, port)) if port.contains(':') => None,
+        Some((host, port)) => Some((host, Some(port))),
+        None => Some((authority, None)),
+    }
+}
+
+fn canonical_host(raw: &str) -> Option<String> {
+    if let Some(inner) = raw.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        let address = inner.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(format!("[{address}]"));
+    }
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw.contains(':')
+        || raw.contains('%')
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+    {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.contains("..") {
+        return None;
+    }
+    if lower
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        // Only canonical dotted-quad IPv4 is accepted; WHATWG's legacy
+        // integer/octal/hex spellings would rewrite the host.
+        let address = lower.parse::<std::net::Ipv4Addr>().ok()?;
+        return Some(address.to_string());
+    }
+    let last = lower.rsplit('.').next().unwrap_or(&lower);
+    let numeric_last = !last.is_empty()
+        && (last.bytes().all(|byte| byte.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_hexdigit())));
+    if numeric_last {
+        return None;
+    }
+    Some(lower)
+}
+
+fn parse_host_port(authority: &str) -> Option<(String, Option<u16>)> {
+    let (host, port) = split_authority(authority)?;
+    let host = canonical_host(host)?;
+    let port = match port {
+        Some(port) => {
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            Some(port.parse::<u16>().ok()?)
+        }
+        None => None,
+    };
+    Some((host, port))
+}
+
 fn canonical_authority(authority: &str, default_port: Option<u16>) -> Option<String> {
-    let parsed = authority.parse::<http::uri::Authority>().ok()?;
-    let host = parsed.host().to_ascii_lowercase();
-    let port = parsed.port_u16().filter(|port| Some(*port) != default_port);
+    let (host, port) = parse_host_port(authority)?;
+    let port = port.filter(|port| Some(*port) != default_port);
     Some(match port {
-        Some(port) if host.contains(':') => format!("[{host}]:{port}"),
         Some(port) => format!("{host}:{port}"),
-        None if host.contains(':') => format!("[{host}]"),
         None => host,
     })
 }
@@ -1983,30 +2060,119 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
         return false;
     };
     let default_port = match uri.scheme_str() {
-        Some("http") => Some(80),
-        Some("https") => Some(443),
+        Some("http") => 80,
+        Some("https") => 443,
         _ => return false,
     };
     let Some(origin_authority) = uri.authority() else {
         return false;
     };
-    canonical_authority(origin_authority.as_str(), default_port)
-        == canonical_authority(host, Some(80))
+    canonical_authority(origin_authority.as_str(), Some(default_port))
+        == canonical_authority(host, Some(default_port))
 }
 
-fn allowed_web_authority(authority: &str, allow_remote_host: bool) -> bool {
-    is_loopback_authority(authority)
-        || (allow_remote_host
-            && authority.trim() == authority
-            && canonical_authority(authority, None).is_some())
+/// One validated `--trusted-host` entry: a bare `host` or `host:port`
+/// authority, accepted by the `/api` browser-trust fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedHostAuthority {
+    /// Canonical hostname; IPv6 literals keep their brackets (`[::1]`).
+    host: String,
+    /// Explicit port, or `None` for a port-less entry that matches any port.
+    port: Option<u16>,
 }
 
-fn trusted_web_headers(headers: &http::HeaderMap, allow_remote_host: bool) -> bool {
+impl TrustedHostAuthority {
+    /// Parse one `--trusted-host` value, rejecting anything a URL parser
+    /// would silently rewrite (paths, userinfo, zero-padded ports, ...).
+    pub fn parse(entry: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!("dsh: --trusted-host entry {entry:?} is not a bare host[:port] authority")
+        };
+        let (host_raw, port_raw) = split_authority(entry).ok_or_else(invalid)?;
+        let host = canonical_host(host_raw).ok_or_else(invalid)?;
+        let port = match port_raw {
+            Some(port) => {
+                if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                let value = port.parse::<u16>().map_err(|_| invalid())?;
+                if value.to_string() != port {
+                    return Err(invalid());
+                }
+                Some(value)
+            }
+            None => None,
+        };
+        let mut canonical = host.clone();
+        if let Some(port) = port {
+            canonical.push_str(&format!(":{port}"));
+        }
+        if canonical != entry.to_ascii_lowercase() {
+            return Err(invalid());
+        }
+        Ok(Self { host, port })
+    }
+
+    fn matches(&self, host: &str, port: Option<u16>) -> bool {
+        if self.host != host {
+            return false;
+        }
+        let Some(entry_port) = self.port else {
+            return true;
+        };
+        // The listener serves plain HTTP: an explicit or default port 80
+        // normalizes away on both sides, matching WHATWG URL semantics.
+        let entry_port = (entry_port != 80).then_some(entry_port);
+        let host_port = port.filter(|port| *port != 80);
+        entry_port == host_port
+    }
+}
+
+/// Source-policy for the Web Host/Origin fence. Loopback is always accepted;
+/// `--trusted-host` authorities are accepted in addition to the listener's
+/// existing bind policy.
+#[derive(Debug, Clone, Default)]
+pub struct WebTrustPolicy {
+    allow_remote_host: bool,
+    trusted_hosts: Arc<[TrustedHostAuthority]>,
+}
+
+impl WebTrustPolicy {
+    pub fn for_bind(bind_host: BindHost, trusted_hosts: Vec<TrustedHostAuthority>) -> Self {
+        Self {
+            allow_remote_host: bind_host == BindHost::AllInterfaces,
+            trusted_hosts: trusted_hosts.into(),
+        }
+    }
+
+    pub fn loopback_only() -> Self {
+        Self::default()
+    }
+
+    pub fn allows_authority(&self, authority: &str) -> bool {
+        if is_loopback_authority(authority) {
+            return true;
+        }
+        let Some((host, port)) = parse_host_port(authority) else {
+            return false;
+        };
+        self.allow_remote_host
+            || self
+                .trusted_hosts
+                .iter()
+                .any(|trusted| trusted.matches(&host, port))
+    }
+}
+
+fn allowed_web_authority(authority: &str, policy: &WebTrustPolicy) -> bool {
+    policy.allows_authority(authority)
+}
+
+fn trusted_web_headers(headers: &http::HeaderMap, policy: &WebTrustPolicy) -> bool {
     let host = headers
         .get(http::header::HOST)
         .and_then(|value| value.to_str().ok());
-    let trusted_host =
-        host.is_some_and(|authority| allowed_web_authority(authority, allow_remote_host));
+    let trusted_host = host.is_some_and(|authority| policy.allows_authority(authority));
     trusted_host
         && !headers
             .get("sec-fetch-site")
@@ -2018,18 +2184,18 @@ fn trusted_web_headers(headers: &http::HeaderMap, allow_remote_host: bool) -> bo
             .is_some_and(|origin| !host.is_some_and(|host| origin_matches_host(origin, host)))
 }
 
-fn trusted_web_request(request: &WebRequest, allow_remote_host: bool) -> bool {
-    trusted_web_headers(request.headers(), allow_remote_host)
+fn trusted_web_request(request: &WebRequest, policy: &WebTrustPolicy) -> bool {
+    trusted_web_headers(request.headers(), policy)
 }
 
 async fn pump_websocket_downlink(
     request: WebRequest,
     socket: WebUpgraded,
     api: Arc<ApiProxyService>,
-    allow_remote_host: bool,
+    policy: &WebTrustPolicy,
     host_stream: bool,
 ) -> Result<(), WebHandlerError> {
-    if !trusted_web_request(&request, allow_remote_host) {
+    if !trusted_web_request(&request, policy) {
         return Err(WebHandlerError::new("forbidden"));
     }
     let mut websocket = accept_websocket(socket).await;
@@ -2088,12 +2254,13 @@ async fn pump_websocket_downlink(
 async fn bridge_api_request(
     request: WebRequest,
     handler: Arc<FetchHandler>,
-    allow_remote_host: bool,
+    policy: &WebTrustPolicy,
 ) -> WebResponse {
     let (parts, incoming) = request.into_parts();
-    if !trusted_web_headers(&parts.headers, allow_remote_host)
+    let loopback_only = WebTrustPolicy::loopback_only();
+    if !trusted_web_headers(&parts.headers, policy)
         || (parts.uri.path().starts_with("/api/capabilities.")
-            && !trusted_web_headers(&parts.headers, false))
+            && !trusted_web_headers(&parts.headers, &loopback_only))
     {
         return http::Response::builder()
             .status(http::StatusCode::FORBIDDEN)
@@ -2379,6 +2546,7 @@ struct HostCompositionPlugin {
     bind_host: BindHost,
     port: u16,
     js_root: Option<std::path::PathBuf>,
+    trusted_hosts: Vec<TrustedHostAuthority>,
 }
 
 #[async_trait::async_trait]
@@ -2393,11 +2561,20 @@ impl Plugin for HostCompositionPlugin {
         let profile = self.profile.clone();
         let (bind_host, port) = (self.bind_host, self.port);
         let js_root = self.js_root.clone();
+        let trusted_hosts = self.trusted_hosts.clone();
         // The synchronous composition bridges loader/plugin futures with
         // block_on. Running it on a Tokio worker can strand newly spawned
         // plugin work in that worker's non-stealable LIFO slot.
         let result = tokio::task::spawn_blocking(move || {
-            compose_host_in_fiber(&ctx, root, profile.as_deref(), bind_host, port, js_root)
+            compose_host_in_fiber(
+                &ctx,
+                root,
+                profile.as_deref(),
+                bind_host,
+                port,
+                js_root,
+                trusted_hosts,
+            )
         })
         .await
         .map_err(|error| PluginError::new(arc(format!("host composition task: {error}"))))?;
@@ -2409,7 +2586,7 @@ impl Plugin for HostCompositionPlugin {
 /// Compose the M6 host spine synchronously (the async service bindings
 /// settle through their own fibers).
 pub fn compose_host(ctx: &Context) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, None, None, BindHost::Loopback, 0, None)
+    compose_host_with_root(ctx, None, None, BindHost::Loopback, 0, None, Vec::new())
 }
 
 /// Compose the long-running application Host against the stable DSH home.
@@ -2425,7 +2602,7 @@ pub fn compose_persistent_host_at(
     root: impl Into<std::path::PathBuf>,
     profile: Option<&str>,
 ) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, Some(root.into()), profile, BindHost::Loopback, 0, None)
+    compose_host_with_root(ctx, Some(root.into()), profile, BindHost::Loopback, 0, None, Vec::new())
 }
 
 /// Compose a persistent Host at an explicitly selected home and TCP port.
@@ -2448,11 +2625,20 @@ pub fn compose_persistent_host_at_bind(
     bind_host: BindHost,
     port: u16,
 ) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, Some(root.into()), profile, bind_host, port, None)
+    compose_host_with_root(
+        ctx,
+        Some(root.into()),
+        profile,
+        bind_host,
+        port,
+        None,
+        Vec::new(),
+    )
 }
 
-/// Compose a persistent Host with an explicit listen address and an explicit
-/// `JS_ROOT` (Web frontend `web/dist` + bundled `plugins`).
+/// Compose a persistent Host with an explicit listen address, an explicit
+/// `JS_ROOT` (Web frontend `web/dist` + bundled `plugins`), and the
+/// `--trusted-host` authorities accepted by the Web Host/Origin fence.
 pub fn compose_persistent_host_at_bind_with_js(
     ctx: &Context,
     root: impl Into<std::path::PathBuf>,
@@ -2460,6 +2646,7 @@ pub fn compose_persistent_host_at_bind_with_js(
     bind_host: BindHost,
     port: u16,
     js_root: impl Into<std::path::PathBuf>,
+    trusted_hosts: Vec<TrustedHostAuthority>,
 ) -> Result<HostSpine, String> {
     compose_host_with_root(
         ctx,
@@ -2468,6 +2655,7 @@ pub fn compose_persistent_host_at_bind_with_js(
         bind_host,
         port,
         Some(js_root.into()),
+        trusted_hosts,
     )
 }
 
@@ -2478,6 +2666,7 @@ fn compose_host_with_root(
     bind_host: BindHost,
     port: u16,
     js_root: Option<std::path::PathBuf>,
+    trusted_hosts: Vec<TrustedHostAuthority>,
 ) -> Result<HostSpine, String> {
     let output = Arc::new(parking_lot::Mutex::new(None));
     let fiber = ctx.plugin(
@@ -2488,6 +2677,7 @@ fn compose_host_with_root(
             bind_host,
             port,
             js_root,
+            trusted_hosts,
         }),
         arc(()),
     );
@@ -2529,6 +2719,7 @@ fn compose_host_in_fiber(
     bind_host: BindHost,
     bind_port: u16,
     js_root: Option<std::path::PathBuf>,
+    trusted_hosts: Vec<TrustedHostAuthority>,
 ) -> Result<HostSpine, String> {
     let js_root = match js_root {
         Some(root) => js_bundle::validate_root(&root)?,
@@ -5028,15 +5219,17 @@ fn compose_host_in_fiber(
     // #4 两级就绪收敛：/api 前缀路由以真实 API 网关就绪为准——在 SPA 回退
     // 座位注册之前先完成网关安装与 /api（含事件升级路由）注册，GET / 返回
     // 200 时 POST /api 不再落入 SPA 回退。响应字节与稳态路由表不变。
-    let allow_remote_host = bind_host == BindHost::AllInterfaces;
+    let trust = WebTrustPolicy::for_bind(bind_host, trusted_hosts);
     let runtime_for_api = runtime_paths.clone();
     let fetch_handler = Arc::new(to_fetch_handler(api_proxy.clone()));
+    let api_trust = trust.clone();
     let api_route = web_server.register(WebRoute {
         kind: WebRouteKind::Prefix,
         path: "/api".to_string(),
         handler: Arc::new(move |request| {
             let fetch_handler = Arc::clone(&fetch_handler);
             let runtime = runtime_for_api.clone();
+            let trust = api_trust.clone();
             Box::pin(async move {
                 let Some(_guard) = runtime.begin_api_request() else {
                     return Ok(http::Response::builder()
@@ -5045,27 +5238,31 @@ fn compose_host_in_fiber(
                         .body(WebBody::from("{\"error\":\"服务正在重启，请稍后重试\"}"))
                         .expect("restart response"));
                 };
-                Ok(bridge_api_request(request, fetch_handler, allow_remote_host).await)
+                Ok(bridge_api_request(request, fetch_handler, &trust).await)
             })
         }),
     });
     let mux_api = api_proxy.clone();
+    let mux_trust = trust.clone();
     let _ = web_server.register_upgrade(WebUpgradeRoute {
         path: "/api/events.mux".to_string(),
         handler: Arc::new(move |request, socket| {
             let api = mux_api.clone();
+            let trust = mux_trust.clone();
             Box::pin(async move {
-                pump_websocket_downlink(request, socket, api, allow_remote_host, false).await
+                pump_websocket_downlink(request, socket, api, &trust, false).await
             })
         }),
     });
     let host_api = api_proxy.clone();
+    let host_trust = trust.clone();
     let _ = web_server.register_upgrade(WebUpgradeRoute {
         path: "/api/events.host".to_string(),
         handler: Arc::new(move |request, socket| {
             let api = host_api.clone();
+            let trust = host_trust.clone();
             Box::pin(async move {
-                pump_websocket_downlink(request, socket, api, allow_remote_host, true).await
+                pump_websocket_downlink(request, socket, api, &trust, true).await
             })
         }),
     });
@@ -5076,7 +5273,7 @@ fn compose_host_in_fiber(
         artifacts,
         workspace_registry.clone(),
         sessions.clone(),
-        bind_host == BindHost::AllInterfaces,
+        trust.clone(),
     );
     // The SPA dist server claims the fallback seat.
     let dist_index = js_root
@@ -5251,10 +5448,10 @@ fn compose_host_in_fiber(
         &web_server,
         agents.clone(),
         subprocess.clone(),
-        bind_host == BindHost::AllInterfaces,
+        trust.clone(),
     );
     let discovery_settings_route =
-        discovery_settings::register(&web_server, &data_root, tools.clone(), allow_remote_host);
+        discovery_settings::register(&web_server, &data_root, tools.clone(), trust.clone());
     let plugin_manager_route = plugin_manager::register(
         ctx,
         &web_server,
@@ -5262,12 +5459,12 @@ fn compose_host_in_fiber(
         profile.unwrap_or("web").into(),
         subprocess.clone(),
         api_proxy.clone(),
-        allow_remote_host,
+        trust.clone(),
     );
     let remote_execution_route = remote_execution_http::register(&web_server, remote_execution);
-    let environment_route = execution_profiles.register(&web_server, allow_remote_host);
+    let environment_route = execution_profiles.register(&web_server, trust.clone());
     let windows_sandbox_route =
-        windows_sandbox_http::register(&web_server, data_root.clone(), allow_remote_host);
+        windows_sandbox_http::register(&web_server, data_root.clone(), trust.clone());
     let task_models_route = task_models.register_http(&web_server);
     let productivity_route = productivity::install(
         ctx,
@@ -5275,23 +5472,23 @@ fn compose_host_in_fiber(
         &settings,
         workspace_registry.clone(),
         &web_server,
-        allow_remote_host,
+        trust.clone(),
     )?;
-    open_in_app::register(&web_server, ctx, allow_remote_host);
-    let _knowledge_route = knowledge_base::attach(knowledge_store, &web_server, allow_remote_host);
+    open_in_app::register(&web_server, ctx, trust.clone());
+    let _knowledge_route = knowledge_base::attach(knowledge_store, &web_server, trust.clone());
     let _schedule_route = schedule_tasks::attach(
         ctx,
         schedule_service,
         &api_proxy,
         &web_server,
-        allow_remote_host,
+        trust.clone(),
     );
     feedback_delivery::register(
         &web_server,
         ctx,
         &data_root,
         settings.clone(),
-        allow_remote_host,
+        trust.clone(),
     );
     let web_preview_route = web_preview::register(
         &web_server,
@@ -5304,21 +5501,21 @@ fn compose_host_in_fiber(
         sandbox.clone(),
         code_index,
         turn_changes,
-        allow_remote_host,
+        trust.clone(),
     );
     let agent_team_route = agent_team_http::register(
         &web_server,
         agent_teams,
         api_proxy.clone(),
-        allow_remote_host,
+        trust.clone(),
     );
-    let computer_permissions_route = computer_permissions.register(&web_server, allow_remote_host);
+    let computer_permissions_route = computer_permissions.register(&web_server, trust.clone());
     let computer_use_route = computer_use_http::register(
         &web_server,
         agents.clone(),
         computer_use_runtime,
         Some(persistence.clone()),
-        allow_remote_host,
+        trust.clone(),
     );
     data_root_transferred.store(true, std::sync::atomic::Ordering::SeqCst);
     __boot_mark!("compose:end");
@@ -5696,7 +5893,7 @@ mod reasoning_tests {
 
 #[cfg(test)]
 mod remote_bind_policy_tests {
-    use super::trusted_web_headers;
+    use super::{BindHost, TrustedHostAuthority, WebTrustPolicy, trusted_web_headers};
 
     fn headers(host: &str, origin: Option<&str>, fetch_site: Option<&str>) -> http::HeaderMap {
         let mut headers = http::HeaderMap::new();
@@ -5713,6 +5910,16 @@ mod remote_bind_policy_tests {
         headers
     }
 
+    fn trusted_policy(entries: &[&str]) -> WebTrustPolicy {
+        WebTrustPolicy::for_bind(
+            BindHost::Loopback,
+            entries
+                .iter()
+                .map(|entry| TrustedHostAuthority::parse(entry).expect("valid trusted host"))
+                .collect(),
+        )
+    }
+
     #[test]
     fn remote_authority_requires_explicit_all_interface_policy() {
         let headers = headers(
@@ -5720,25 +5927,117 @@ mod remote_bind_policy_tests {
             Some("http://192.168.1.50:3080"),
             Some("same-origin"),
         );
-        assert!(!trusted_web_headers(&headers, false));
-        assert!(trusted_web_headers(&headers, true));
+        let loopback_only = WebTrustPolicy::loopback_only();
+        let all_interfaces = WebTrustPolicy::for_bind(BindHost::AllInterfaces, Vec::new());
+        assert!(!trusted_web_headers(&headers, &loopback_only));
+        assert!(trusted_web_headers(&headers, &all_interfaces));
     }
 
     #[test]
     fn all_interface_policy_still_rejects_cross_site_or_mismatched_origin() {
+        let policy = WebTrustPolicy::for_bind(BindHost::AllInterfaces, Vec::new());
         let cross_site = headers(
             "192.168.1.50:3080",
             Some("http://192.168.1.50:3080"),
             Some("cross-site"),
         );
-        assert!(!trusted_web_headers(&cross_site, true));
+        assert!(!trusted_web_headers(&cross_site, &policy));
 
         let mismatched = headers(
             "192.168.1.50:3080",
             Some("http://attacker.invalid"),
             Some("same-origin"),
         );
-        assert!(!trusted_web_headers(&mismatched, true));
+        assert!(!trusted_web_headers(&mismatched, &policy));
+    }
+
+    #[test]
+    fn trusted_host_is_accepted_beyond_loopback_only() {
+        let policy = trusted_policy(&["app.example"]);
+        let trusted = headers("app.example", Some("https://app.example"), Some("same-origin"));
+        assert!(trusted_web_headers(&trusted, &policy));
+        assert!(!trusted_web_headers(&trusted, &WebTrustPolicy::loopback_only()));
+
+        let untrusted = headers(
+            "attacker.example",
+            Some("https://attacker.example"),
+            Some("same-origin"),
+        );
+        assert!(!trusted_web_headers(&untrusted, &policy));
+    }
+
+    #[test]
+    fn trusted_host_port_entry_matches_only_that_port() {
+        let policy = trusted_policy(&["app.example:3080"]);
+        assert!(trusted_web_headers(
+            &headers("app.example:3080", Some("http://app.example:3080"), None),
+            &policy
+        ));
+        assert!(!trusted_web_headers(
+            &headers("app.example:3081", Some("http://app.example:3081"), None),
+            &policy
+        ));
+        assert!(!trusted_web_headers(
+            &headers("app.example", Some("http://app.example"), None),
+            &policy
+        ));
+    }
+
+    #[test]
+    fn portless_trusted_host_matches_any_port_and_default_port_entry_normalizes() {
+        let portless = trusted_policy(&["app.example"]);
+        assert!(trusted_web_headers(
+            &headers("app.example:4567", Some("http://app.example:4567"), None),
+            &portless
+        ));
+        assert!(trusted_web_headers(
+            &headers("app.example:443", Some("https://app.example"), None),
+            &portless
+        ));
+
+        let default_port = trusted_policy(&["app.example:80"]);
+        assert!(trusted_web_headers(
+            &headers("app.example", Some("http://app.example"), None),
+            &default_port
+        ));
+        assert!(!trusted_web_headers(
+            &headers("app.example:8080", Some("http://app.example:8080"), None),
+            &default_port
+        ));
+    }
+
+    #[test]
+    fn trusted_host_entries_are_validated_as_bare_authorities() {
+        for valid in ["app.example", "APP.Example:3080", "127.0.0.1:8080", "[::1]:3080"] {
+            assert!(TrustedHostAuthority::parse(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            " app.example",
+            "app.example/path",
+            "user@app.example",
+            "app.example:",
+            "app.example:080",
+            "http://app.example",
+            "0x7f.0.0.1",
+            "::1",
+            "[fe80::1%25eth0]",
+        ] {
+            assert!(TrustedHostAuthority::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn trusted_host_preserves_cross_site_and_origin_fences() {
+        let policy = trusted_policy(&["app.example"]);
+        assert!(!trusted_web_headers(
+            &headers("app.example", Some("https://app.example"), Some("cross-site")),
+            &policy
+        ));
+        assert!(!trusted_web_headers(
+            &headers("app.example", Some("https://attacker.example"), Some("same-origin")),
+            &policy
+        ));
     }
 }
 

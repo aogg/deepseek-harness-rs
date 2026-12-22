@@ -333,7 +333,7 @@ pub(super) fn register(
     ctx: &Context,
     data_root: &Path,
     settings: Arc<dsh_settings::SettingsProvider>,
-    allow_remote: bool,
+    policy: crate::WebTrustPolicy,
 ) {
     let root = data_root.join("feedback-submissions");
     let ctx = ctx.clone();
@@ -346,8 +346,9 @@ pub(super) fn register(
             let root = root.clone();
             let settings = settings.clone();
             let gate = gate.clone();
+            let policy = policy.clone();
             Box::pin(async move {
-                if !super::trusted_web_request(&request, allow_remote) {
+                if !super::trusted_web_request(&request, &policy) {
                     return Ok(response(
                         StatusCode::FORBIDDEN,
                         json!({"error":"请求来源不可信"}),

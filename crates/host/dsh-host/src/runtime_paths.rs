@@ -434,14 +434,14 @@ impl RuntimePaths {
         server: &Arc<WebServer>,
         agents: Arc<dsh_agent::AgentRegistry>,
         subprocess: Arc<dyn dsh_subprocess::SubprocessRuntime>,
-        allow_remote: bool,
+        policy: crate::WebTrustPolicy,
     ) -> RouteDisposer {
         let runtime = self.clone();
         server.register(WebRoute { kind: WebRouteKind::Exact, path: "/__dsh-runtime".into(), handler: Arc::new(move |request| {
-            let runtime = runtime.clone(); let agents = agents.clone(); let subprocess = subprocess.clone();
+            let runtime = runtime.clone(); let agents = agents.clone(); let subprocess = subprocess.clone(); let policy = policy.clone();
             Box::pin(async move {
                 let mut status = http::StatusCode::OK;
-                let payload = if !super::trusted_web_request(&request, allow_remote) {
+                let payload = if !super::trusted_web_request(&request, &policy) {
                     status = http::StatusCode::FORBIDDEN; json!({"error":"禁止跨站访问"})
                 } else if request.method() == http::Method::GET {
                     let refresh = request.uri().query().is_some_and(|query| query.split('&').any(|item| item == "refreshNode=1"));

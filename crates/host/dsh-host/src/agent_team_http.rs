@@ -9,7 +9,7 @@ pub fn register(
     server: &Arc<WebServer>,
     teams: Option<Arc<dsh_agent_team::AgentTeams>>,
     api: Arc<dsh_host_apiproxy::proxy::ApiProxyService>,
-    allow_remote_host: bool,
+    policy: crate::WebTrustPolicy,
 ) -> RouteDisposer {
     server.register(WebRoute {
         kind: WebRouteKind::Prefix,
@@ -17,13 +17,14 @@ pub fn register(
         handler: Arc::new(move |request| {
             let teams = teams.clone();
             let api = api.clone();
+            let policy = policy.clone();
             Box::pin(async move {
                 let allowed = request
                     .headers()
                     .get(header::HOST)
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|host| super::allowed_web_authority(host, allow_remote_host))
-                    && super::trusted_web_request(&request, allow_remote_host);
+                    .is_some_and(|host| super::allowed_web_authority(host, &policy))
+                    && super::trusted_web_request(&request, &policy);
                 let (status, value) = if !allowed {
                     (StatusCode::FORBIDDEN, json!({"error":"forbidden"}))
                 } else if request.method() != Method::POST {
