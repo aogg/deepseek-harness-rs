@@ -17,6 +17,8 @@ pub mod invariant;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -548,23 +550,31 @@ pub fn retain_referenced_session(
         !drop
     });
 
-    while size(&retained) > max_bytes {
-        let mut longest_index: Option<usize> = None;
-        let mut longest_bytes = 0;
-        for (index, item) in retained.iter().enumerate() {
-            let bytes = item.text.len();
-            if bytes > longest_bytes {
-                longest_bytes = bytes;
-                longest_index = Some(index);
-            }
-        }
-        let Some(longest_index) = longest_index else {
+    // Truncation rounds, linearized: one fresh size accounting after the
+    // drop pass, then incremental rendered-size deltas plus a max-heap over
+    // text lengths instead of a full rescan and re-serialization per round
+    // (the removed per-round scan kept the first index among equal-length
+    // maxima via strict `>`; the (len, Reverse(index)) heap key preserves
+    // that pick order, so truncation output stays byte-identical).
+    rendered_bytes = size(&retained);
+    let mut item_versions = vec![0u64; retained.len()];
+    let mut longest: BinaryHeap<(usize, Reverse<usize>, u64)> = retained
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.text.len(), Reverse(index), 0u64))
+        .collect();
+    while rendered_bytes > max_bytes {
+        let Some((longest_bytes, Reverse(longest_index), version)) = longest.pop() else {
             return None;
         };
+        if version != item_versions[longest_index] {
+            // Stale entry from an earlier, longer revision of this item.
+            continue;
+        }
         if longest_bytes == 0 {
             return None;
         }
-        let overflow = size(&retained) - max_bytes;
+        let overflow = rendered_bytes - max_bytes;
         let target = longest_bytes.saturating_sub(overflow).max(0);
         let original = retained[longest_index]
             .original_text
@@ -574,6 +584,16 @@ pub fn retain_referenced_session(
         if shortened.0 == retained[longest_index].text {
             return None;
         }
+        // The replaced text's cost is always a component of rendered_bytes,
+        // so add the new cost before subtracting the old one (no underflow).
+        rendered_bytes = rendered_bytes + rendered_text_cost(&shortened.0)
+            - rendered_text_cost(&retained[longest_index].text);
+        item_versions[longest_index] += 1;
+        longest.push((
+            shortened.0.len(),
+            Reverse(longest_index),
+            item_versions[longest_index],
+        ));
         retained[longest_index] = ProjectedItem {
             role: retained[longest_index].role.clone(),
             text: shortened.0,
@@ -596,6 +616,19 @@ pub fn retain_referenced_session(
             truncated: omitted_messages > 0 || omitted_bytes > 0,
         },
     ))
+}
+
+/// Rendered JSON byte cost of one conversation text under the same
+/// accounting as the `size` writer in [`retain_referenced_session`]:
+/// serde-escaped bytes plus five extra bytes per literal `<` (the
+/// model-facing `stringify_tag_safe_json` spells it as six-byte
+/// `\u003c`). Quotes are constant per item, so byte deltas through this
+/// helper keep the incremental rendered size exact.
+fn rendered_text_cost(text: &str) -> usize {
+    serde_json::to_string(text)
+        .expect("reference text is not JSON-serializable")
+        .len()
+        + text.matches('<').count() * 5
 }
 
 fn truncate_with_notice(text: &str, max_output_bytes: usize) -> (String, usize) {
