@@ -145,7 +145,7 @@ pub struct HistoryImportInvocation {
 
 /// The launcher's own help text.
 pub const HELP_TEXT: &str = "\
-dsh: boot a DeepSeek Harness profile — an ordered stack of plugin-bundle patch layers under your own overrides.
+dsh: boot a DeepSeek Harness profile — an ordered stack of plugin-bundle patch layers, with your own overrides applied last.
 
 Examples:
   dsh --profile web                          boot the web profile (same as: dsh web)
