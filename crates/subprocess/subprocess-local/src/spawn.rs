@@ -21,6 +21,7 @@
 //!   scope when available. The explicit process-group fallback on other
 //!   hosts cannot contain descendants which create another session.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -149,8 +150,11 @@ fn private_spill_dir() -> PathBuf {
 /// the cap; without one, only the in-memory tail is ever retained (the
 /// diagnostic-tail shape — a language server's stderr) (TS `OutputCollector`).
 pub struct OutputCollector {
-    chunks: Vec<Vec<u8>>,
-    bytes: usize,
+    /// Active tail window in ring order: the front is the oldest retained
+    /// byte and pushes and front-removals are O(1) at the ends, so each
+    /// chunk costs O(its own length) with no per-chunk allocation or head
+    /// rescan of the whole window (TS `chunks`).
+    window: VecDeque<u8>,
     dropped: bool,
     spill_fd: Option<std::fs::File>,
     spill_file: Option<PathBuf>,
@@ -174,8 +178,7 @@ impl OutputCollector {
     ) -> Self {
         let spill_disabled = max_spill_bytes.is_none();
         Self {
-            chunks: Vec::new(),
-            bytes: 0,
+            window: VecDeque::new(),
             dropped: false,
             spill_fd: None,
             spill_file: None,
@@ -192,31 +195,23 @@ impl OutputCollector {
     /// Ingest one stream chunk, counting it toward the whole-stream total.
     /// On first overflow of the in-memory cap a spill file is opened (when
     /// spilling is enabled) and every chunk (already-collected ones included)
-    /// is appended there from then on; the in-memory tail then drops whole
-    /// chunks from its head (or the head of a single over-cap chunk) until it
-    /// fits the cap again.
+    /// is appended there from then on; the in-memory ring window then sheds
+    /// exactly the oldest excess bytes until it fits the cap again.
     pub fn push(&mut self, chunk: &[u8]) {
         self.total += chunk.len() as u64;
-        let overflows = self.bytes + chunk.len() > self.max_bytes;
+        let overflows = self.window.len() + chunk.len() > self.max_bytes;
         if !self.spill_disabled && (overflows || self.spill_fd.is_some()) {
             self.spill_all(chunk);
         }
-        self.chunks.push(chunk.to_vec());
-        self.bytes += chunk.len();
-        while self.bytes > self.max_bytes {
-            let excess = self.bytes - self.max_bytes;
-            if self.chunks[0].len() <= excess {
-                // Drop the whole head chunk (length ≥ 1 is guaranteed while
-                // over cap).
-                self.bytes -= self.chunks.remove(0).len();
-            } else {
-                // Trim the head so the retained window is byte-exact at the
-                // cap — a diagnostic tail must hold the LAST maxBytes
-                // regardless of how the stream was chunked.
-                let head = &self.chunks[0];
-                let rest = head[excess..].to_vec();
-                self.chunks[0] = rest;
-                self.bytes -= excess;
+        self.window.extend(chunk.iter().copied());
+        if self.window.len() > self.max_bytes {
+            // Shed exactly the excess so the retained window is byte-exact at
+            // the cap — a diagnostic tail must hold the LAST maxBytes
+            // regardless of how the stream was chunked. pop_front is O(1), so
+            // this costs O(excess), never a rescan of the whole window.
+            let excess = self.window.len() - self.max_bytes;
+            for _ in 0..excess {
+                self.window.pop_front();
             }
             self.dropped = true;
         }
@@ -252,7 +247,8 @@ impl OutputCollector {
             }
             match options.open(&path) {
                 Ok(mut file) => {
-                    for prior in &self.chunks {
+                    let (front, back) = self.window.as_slices();
+                    for prior in [front, back] {
                         // Deviation: a mid-stream write failure disables
                         // spilling instead of throwing out of a stream event.
                         if file.write_all(prior).is_err() {
@@ -303,11 +299,11 @@ impl OutputCollector {
     /// bytes, and while the stream is open an incomplete trailing character
     /// stays unread (`next_offset` stops before it) for the next read.
     pub fn read_from(&self, from_byte: u64) -> SubprocessOutputRead {
-        let window_start = self.total - self.bytes as u64;
-        let mut buffer = Vec::with_capacity(self.bytes);
-        for chunk in &self.chunks {
-            buffer.extend_from_slice(chunk);
-        }
+        let window_start = self.total - self.window.len() as u64;
+        let mut buffer = Vec::with_capacity(self.window.len());
+        let (front, back) = self.window.as_slices();
+        buffer.extend_from_slice(front);
+        buffer.extend_from_slice(back);
         let lossy = from_byte < window_start;
         let start = if lossy {
             window_start
@@ -350,10 +346,10 @@ impl OutputCollector {
     /// Seal the spill file and return the final output (TS `finalize`).
     pub fn finalize(&mut self) -> CollectedOutput {
         self.seal();
-        let mut buffer = Vec::with_capacity(self.bytes);
-        for chunk in &self.chunks {
-            buffer.extend_from_slice(chunk);
-        }
+        let mut buffer = Vec::with_capacity(self.window.len());
+        let (front, back) = self.window.as_slices();
+        buffer.extend_from_slice(front);
+        buffer.extend_from_slice(back);
         let text = if self.dropped {
             skip_orphaned_continuation(&buffer)
         } else {
@@ -1331,5 +1327,178 @@ mod collector_utf8_tests {
         let read = output.read_from(0);
         assert_eq!(read.next_offset, 2);
         assert_eq!(read.text, "\u{FFFD}");
+    }
+}
+
+#[cfg(test)]
+mod collector_window_tests {
+    use super::*;
+
+    fn collector(max_bytes: usize) -> OutputCollector {
+        OutputCollector::new(max_bytes, None, "test", std::env::temp_dir())
+    }
+
+    fn spill_collector(
+        max_bytes: usize,
+        max_spill_bytes: u64,
+        spill_dir: &std::path::Path,
+    ) -> OutputCollector {
+        OutputCollector::new(
+            max_bytes,
+            Some(max_spill_bytes),
+            "test",
+            spill_dir.to_path_buf(),
+        )
+    }
+
+    fn temp_spill_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-collector-window-{}-{}",
+            tag,
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create spill dir");
+        dir
+    }
+
+    fn window_bytes(output: &OutputCollector) -> Vec<u8> {
+        output.window.iter().copied().collect()
+    }
+
+    #[test]
+    fn high_frequency_truncation_matches_the_naive_reference_byte_for_byte() {
+        // Valid UTF-8 end to end, so the externally visible text comparison
+        // stays a byte-level check rather than a lossy-encoding lottery.
+        let stream = "中文abc日志0123éok".repeat(300).into_bytes();
+        let max_bytes = 61usize;
+        let mut output = collector(max_bytes);
+        // Naive reference: a plain Vec that deletes one head byte at a time
+        // when over cap — the pre-ring representation's exact semantics.
+        let mut reference: Vec<u8> = Vec::new();
+        let mut seed = 0xC0FFEEu64;
+        let mut pushed = 0usize;
+        let mut chunks = 0usize;
+        while pushed < stream.len() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let end = (pushed + ((seed >> 33) as usize) % 7).min(stream.len());
+            let chunk = &stream[pushed..end];
+            output.push(chunk);
+            reference.extend_from_slice(chunk);
+            while reference.len() > max_bytes {
+                reference.remove(0);
+            }
+            pushed = end;
+            chunks += 1;
+            assert!(
+                output.window.len() <= max_bytes,
+                "the ring window must stay bounded at the cap"
+            );
+        }
+        assert!(
+            chunks > 1000,
+            "sub-7-byte chunks kept the head-delete path hot ({chunks} chunks)"
+        );
+        // Ring window == naive reference, byte for byte.
+        assert_eq!(window_bytes(&output), reference);
+        // Externally visible output matches the same bytes through the
+        // unchanged finalize post-processing.
+        let expected =
+            String::from_utf8_lossy(skip_orphaned_continuation(&reference)).into_owned();
+        let produced = output.finalize();
+        assert!(produced.truncated);
+        assert_eq!(produced.text, expected);
+        // After settlement a from-zero read reports the lossy window.
+        let read = output.read_from(0);
+        assert!(read.lossy);
+        assert_eq!(read.text, expected);
+        assert_eq!(read.next_offset, stream.len() as u64);
+    }
+
+    #[test]
+    fn spill_file_keeps_the_whole_stream_until_the_spill_cap_is_crossed() {
+        let dir = temp_spill_dir("spill-cap");
+        let mut output = spill_collector(5, 12, &dir);
+        output.push(b"abcdef"); // over mem cap: spill opens and takes prior + this
+        output.push(b"ghijkl"); // total == spill cap: still spilled, not discarded
+        let path = output
+            .read_from(0)
+            .spill_path
+            .expect("a live spill file is reported");
+        assert_eq!(
+            std::fs::read(&path).expect("read spill file"),
+            b"abcdefghijkl",
+            "spill content is the whole stream"
+        );
+        output.push(b"x"); // total 13 > spill cap: the file is discarded
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "over-spill-cap discards the file"
+        );
+        let after = output.read_from(0);
+        assert_eq!(after.spill_path, None);
+        let finalized = output.finalize();
+        assert_eq!(finalized.spill_path, None);
+        assert!(finalized.truncated);
+        assert_eq!(finalized.text, "ijklx");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_and_single_chunk_streams_are_unchanged() {
+        let mut empty = collector(64);
+        empty.push(b"");
+        assert_eq!(window_bytes(&empty), b"");
+        let finalized = empty.finalize();
+        assert_eq!(finalized.text, "");
+        assert!(!finalized.truncated);
+        assert_eq!(finalized.spill_path, None);
+
+        let mut exact = collector(8);
+        exact.push(b"12345678");
+        let finalized = exact.finalize();
+        assert_eq!(finalized.text, "12345678");
+        assert!(!finalized.truncated);
+
+        // A single over-cap chunk: the head is shed byte-exactly.
+        let mut over = collector(8);
+        over.push(b"123456789");
+        let finalized = over.finalize();
+        assert_eq!(finalized.text, "23456789");
+        assert!(finalized.truncated);
+    }
+
+    #[test]
+    fn window_content_is_chunking_independent_including_utf8_boundaries() {
+        let stream = "abcd中文好".as_bytes();
+        let cap = 9usize;
+        let expected_window = &stream[stream.len() - cap..];
+
+        let mut whole = collector(cap);
+        whole.push(stream);
+        let mut by_one = collector(cap);
+        for byte in stream {
+            by_one.push(&[*byte]);
+        }
+        let mut mixed = collector(cap);
+        mixed.push(&stream[..2]);
+        mixed.push(&stream[2..7]); // cuts the 中 character in half
+        mixed.push(&stream[7..]);
+
+        for (label, mut output) in [("whole", whole), ("by_one", by_one), ("mixed", mixed)] {
+            assert_eq!(window_bytes(&output), expected_window, "{label}");
+            let read = output.read_from(0);
+            assert!(read.lossy, "{label}");
+            assert_eq!(read.next_offset, stream.len() as u64, "{label}");
+            let finalized = output.finalize();
+            let expected = String::from_utf8_lossy(skip_orphaned_continuation(expected_window));
+            assert_eq!(finalized.text, expected, "{label}");
+            assert!(finalized.truncated, "{label}");
+            assert_eq!(
+                output.read_from(0).text, expected,
+                "{label}: sealed read matches finalize"
+            );
+        }
     }
 }
