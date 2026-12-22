@@ -123,6 +123,19 @@ See [`docs/protocol-matrix.md`](docs/protocol-matrix.md) for evidence and scope.
 
 Settings → Skills and MCP manages skill files and MCP servers, including enable/disable, editing, and connection tests. Memory settings support searching, toggling, and maintaining lessons from known errors. See the [capabilities guide](docs/learning-and-capabilities.zh.md).
 
+## Web frontend and the JS asset repository
+
+The Web frontend (`web/`: Vite frontend project and runtime plugins) and bundled Web plugins are maintained in the standalone [`deepseek-harness-rs-js`](https://github.com/aogg/deepseek-harness-rs-js) repository. The Rust Host only consumes it through the `JS_ROOT` directory convention and does not change `@deepseek-ai/*` package names or plugin ids, so official plugins migrate unchanged. See that repository's [README](https://github.com/aogg/deepseek-harness-rs-js/blob/main/README.md) for the layout, build and bundling (`npm run bundle` produces `dsh-js-bundle-v<version>.tar.gz`).
+
+Ways to specify the JS asset source (precedence: CLI flag > environment variable > `jsBundle` in `$DSH_HOME/settings.json` > default directory next to the executable):
+
+| Mode | CLI flag | Environment variable | `settings.json` | Notes |
+|---|---|---|---|---|
+| Local directory | `--js-dir <dir>` | `DSH_JS_DIR` | `jsBundle.dir` | Repository root or extracted bundle directory; no compression, no copy |
+| Network URL | `--js-url <url>` + `--js-sha256 <hex>` | `DSH_JS_URL` | `jsBundle.url` | `https://` only (`http://127.0.0.1` / `http://localhost` for local tests); downloaded, verified and cached under `$DSH_HOME/cache/js-bundles/<key>/`, no network access on cache hit |
+
+An archive is **only one form** of the network URL: the archive bundle (`dsh-js-bundle-v<version>.tar.gz` with one top-level directory) is implemented; a non-archive manifest-based remote directory (URL points to `manifest.json`, files fetched and verified one by one against `files{sha256}`) is planned. See [docs/js-source.md in `deepseek-harness-rs-js`](https://github.com/aogg/deepseek-harness-rs-js/blob/main/docs/js-source.md) for detection, verification and caching rules of both forms.
+
 ## Web plugins
 
 Pure Web plugins do not require Node, npm, or pnpm. The Rust Host validates, discovers, registers, and serves prebuilt client JavaScript.

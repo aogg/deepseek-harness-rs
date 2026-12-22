@@ -139,6 +139,19 @@ Profile插件位于：
 
 “设置 → 技能与 MCP”管理技能文件和 MCP 服务器，支持启停、编辑和连接测试。“记忆与上下文”支持检索、启停和维护已知错误经验。详见[技能、工具与经验记忆](docs/learning-and-capabilities.zh.md)。
 
+## Web 前端与 JS 资产仓库
+
+Web 前端（`web/`：Vite 前端工程与 runtime 插件）和内置 Web 插件维护在独立仓库 [`deepseek-harness-rs-js`](https://github.com/aogg/deepseek-harness-rs-js)。Rust 宿主只按 `JS_ROOT` 目录约定消费，不改 `@deepseek-ai/*` 包名与插件 id，保证官方插件零改迁移；目录布局、构建与打包（`npm run bundle` 产出 `dsh-js-bundle-v<version>.tar.gz`）见该仓库 [README](https://github.com/aogg/deepseek-harness-rs-js/blob/main/README.md)。
+
+JS 资产来源指定方式（优先级：CLI 参数 > 环境变量 > `$DSH_HOME/settings.json` 的 `jsBundle` > 默认可执行文件邻接目录）：
+
+| 方式 | CLI 参数 | 环境变量 | `settings.json` | 说明 |
+|---|---|---|---|---|
+| 本地目录 | `--js-dir <dir>` | `DSH_JS_DIR` | `jsBundle.dir` | 指向本仓库根目录或 bundle 解压后的目录，不压缩不复制 |
+| 网络地址 | `--js-url <url>` + `--js-sha256 <hex>` | `DSH_JS_URL` | `jsBundle.url` | 只允许 `https://`（`http://127.0.0.1` / `http://localhost` 仅用于本地测试）；下载校验后缓存到 `$DSH_HOME/cache/js-bundles/<key>/`，命中后不再联网 |
+
+网络地址**压缩包只是其中一种形态**：归档包（`dsh-js-bundle-v<version>.tar.gz`，顶层带一层目录）已实现；非压缩包的清单式远端目录（URL 指向 `manifest.json`，按 `files{sha256}` 逐文件拉取校验）规划中。两种形态的识别、校验与缓存规则见 [`deepseek-harness-rs-js` 的 docs/js-source.md](https://github.com/aogg/deepseek-harness-rs-js/blob/main/docs/js-source.md)。
+
 ## Web插件
 
 纯Web插件无需Node、npm或pnpm。Rust Host负责校验、发现、登记和静态服务预构建的`client.js`。
