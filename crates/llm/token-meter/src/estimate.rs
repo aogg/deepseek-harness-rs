@@ -281,8 +281,9 @@ fn estimate_block_cached(cache: &mut EstimateCache, block: &ContentBlock) -> u64
             cache,
             block_hash(BlockKind::Extension, |hash| {
                 hash.absorb_str(&block.type_);
-                // `preserve_order` keeps `Map` iteration order identical to
-                // serialization order, so this structural walk is stable.
+                // Map iteration order equals serialization order under any
+                // serde_json feature set (BTreeMap sorts; `preserve_order`
+                // preserves), so this structural walk is stable.
                 for (field, value) in &block.fields {
                     hash.absorb_str(field);
                     hash_json_value(hash, value);
@@ -308,8 +309,9 @@ fn image_attachment_hash(attachment: &dsh_llm::ImageAttachmentRef) -> ContentHas
 }
 
 /// Structurally hash a JSON payload without serializing it. Numbers are
-/// hashed by their exact representation bits, so `-0.0` and `0.0` land on
-/// distinct keys just as their distinct serializations require.
+/// hashed by their canonical serialized fragment, so `-0.0`, `0.0`, integer
+/// `42`, and float `42.0` land on distinct keys exactly as their distinct
+/// serializations require.
 fn hash_json_value(hash: &mut ContentHasher, value: &serde_json::Value) {
     match value {
         serde_json::Value::Null => hash.absorb_u64(0),
@@ -319,16 +321,11 @@ fn hash_json_value(hash: &mut ContentHasher, value: &serde_json::Value) {
         }
         serde_json::Value::Number(number) => {
             hash.absorb_u64(2);
-            if let Some(inner) = number.as_u64() {
-                hash.absorb_u64(0);
-                hash.absorb_u64(inner);
-            } else if let Some(inner) = number.as_i64() {
-                hash.absorb_u64(1);
-                hash.absorb_u64(inner as u64);
-            } else {
-                hash.absorb_u64(2);
-                hash.absorb_u64(number.as_f64().map(f64::to_bits).unwrap_or(0));
-            }
+            // Hash the canonical fragment that serialization would emit, so
+            // integer `42`, float `42.0`, `-0.0`, and `0.0` land on distinct
+            // keys exactly as their distinct serializations price them — no
+            // reliance on `as_u64`/`as_i64`/`as_f64` conversion semantics.
+            hash.absorb_str(&number.to_string());
         }
         serde_json::Value::String(inner) => {
             hash.absorb_u64(3);
@@ -648,6 +645,29 @@ mod tests {
                 "context #{index} global repeat mismatch"
             );
         }
+    }
+
+    #[test]
+    fn number_fragments_never_share_a_cache_entry() {
+        let mut cache = EstimateCache::new(64);
+        for number in [
+            serde_json::json!(42),
+            serde_json::json!(42.0),
+            serde_json::json!(-0.0),
+            serde_json::json!(0.0),
+            serde_json::json!(1e300),
+        ] {
+            let blocks = vec![extension_block(
+                "x-number",
+                ordered_map(&[("n", number.clone())]),
+            )];
+            // One shared cache across fragments: an aliasing key would serve
+            // the first fragment's price to every later one.
+            let cached = estimate_content_cached(&mut cache, &blocks);
+            assert_eq!(cached, naive_estimate_content(&blocks));
+        }
+        // Distinct fragments must have occupied distinct entries.
+        assert_eq!(cache.entries.len(), 5);
     }
 
     #[test]
