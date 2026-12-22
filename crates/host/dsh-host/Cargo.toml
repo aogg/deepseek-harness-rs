@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 dsh-agent-team = { path = "../../subagent/agent-team" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"
 quick-xml = "=0.41.0"
 roxmltree = "0.21"
 memchr = "=2.8.3"

@@ -43,7 +43,7 @@ def prepare(stage: pathlib.Path, scratch: pathlib.Path) -> tuple[pathlib.Path, d
         path = stage / name
         if path.stat().st_size < 1024 * 1024 or path.read_bytes()[:2] != b"MZ":
             raise ValueError(f"missing or invalid real release executable: {name}")
-    for name in ("web/dist/index.html", "config/agent-presets/standard/agent.cordis.yml"):
+    for name in ("config/agent-presets/standard/agent.cordis.yml",):
         if not (stage / name).is_file():
             raise ValueError(f"incomplete release payload: {name}")
     raw = (ROOT / "packaging/windows/deepseek-harness-rs.iss").read_bytes()

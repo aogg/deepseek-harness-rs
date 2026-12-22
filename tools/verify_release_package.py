@@ -159,7 +159,6 @@ def main() -> None:
             names = set(package.namelist())
             prefix = f"{suffix}/"
             manifest_bytes = package.read(prefix + "PACKAGE.json")
-            theme_bytes = package.read(prefix + "web/dist/plugins/ui-theme.js")
             if prefix + "settings.defaults.json" in names:
                 file_bytes[prefix + "settings.defaults.json"] = package.read(
                     prefix + "settings.defaults.json"
@@ -177,13 +176,11 @@ def main() -> None:
                 return handle.read()
 
             manifest_bytes = read_member(prefix + "PACKAGE.json")
-            theme_bytes = read_member(prefix + "web/dist/plugins/ui-theme.js")
             if prefix + "settings.defaults.json" in names:
                 file_bytes[prefix + "settings.defaults.json"] = read_member(
                     prefix + "settings.defaults.json"
                 )
     manifest = json.loads(manifest_bytes)
-    theme = theme_bytes.decode("utf-8")
 
     executable_suffix = ".exe" if args.platform == "windows" else ""
     launcher = prefix + f"dsh-launcher{executable_suffix}"
@@ -196,9 +193,6 @@ def main() -> None:
         prefix + "deepseek-black.png",
         prefix + "PACKAGE.json",
         prefix + "PLUGIN_SECURITY.md",
-        prefix + "web/dist/index.html",
-        prefix + "web/dist/plugins/ui-theme.js",
-        prefix + "plugins/dsh-context-jump/lib/client.js",
         prefix + f"runtime/node/node{executable_suffix}",
         prefix + "runtime/node/LICENSE",
         prefix + "runtime/node/IDENTITY.json",
@@ -285,16 +279,6 @@ def main() -> None:
         )
     if settings_entry in names or prefix + "free-model-verification.json" in names:
         raise SystemExit("core archive unexpectedly carries model-specific package defaults")
-    theme_boundaries = (
-        'NO_SKIN && !["light", "dark"].includes(section.preference)',
-        "if (NO_SKIN) {",
-        "cancelActiveSkinAssets();",
-        'name: "settings.general.item"',
-        "}, AppearanceRow)",
-    )
-    if any(marker not in theme for marker in theme_boundaries):
-        raise SystemExit("theme bundle is missing the runtime no-skin boundary")
-
     forbidden_names = sorted(
         name
         for name in names
@@ -329,31 +313,6 @@ def main() -> None:
             ).strip()
             if version_output.rsplit(" ", 1)[-1] != version:
                 raise SystemExit(f"packaged host version mismatch: {version_output}")
-
-    plugin_manifest_name = prefix + "web/dist/plugins/manifest.json"
-    if archive.suffix == ".zip":
-        with zipfile.ZipFile(archive) as package:
-            plugin_manifest = json.loads(package.read(plugin_manifest_name))
-            for entry in plugin_manifest["entries"]:
-                bundle_name = prefix + "web/dist" + entry["url"]
-                actual = hashlib.sha256(package.read(bundle_name)).hexdigest()[:16]
-                if entry["rev"] != actual:
-                    raise SystemExit(f"archive manifest revision is stale: {entry['url']}")
-    else:
-        with tarfile.open(archive, "r:gz") as package:
-            members = {member.name: member for member in package.getmembers() if member.isfile()}
-            manifest_handle = package.extractfile(members[plugin_manifest_name])
-            if manifest_handle is None:
-                raise SystemExit("archive plugin manifest is unreadable")
-            plugin_manifest = json.loads(manifest_handle.read())
-            for entry in plugin_manifest["entries"]:
-                bundle_name = prefix + "web/dist" + entry["url"]
-                handle = package.extractfile(members[bundle_name])
-                if handle is None:
-                    raise SystemExit(f"archive bundle is unreadable: {entry['url']}")
-                actual = hashlib.sha256(handle.read()).hexdigest()[:16]
-                if entry["rev"] != actual:
-                    raise SystemExit(f"archive manifest revision is stale: {entry['url']}")
 
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     print(

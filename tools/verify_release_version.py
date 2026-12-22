@@ -19,8 +19,14 @@ def workspace_version() -> str:
     return match.group(1)
 
 
+def web_root() -> pathlib.Path:
+    import os
+    configured = os.environ.get("DSH_JS_DIR")
+    return pathlib.Path(configured) if configured else ROOT
+
+
 def web_version() -> str:
-    return json.loads((ROOT / "web" / "package.json").read_text(encoding="utf-8"))["version"]
+    return json.loads((web_root() / "web" / "package.json").read_text(encoding="utf-8"))["version"]
 
 
 def verify(version: str, binary: pathlib.Path | None = None) -> None:
@@ -29,10 +35,14 @@ def verify(version: str, binary: pathlib.Path | None = None) -> None:
     expected = workspace_version()
     if version != expected:
         raise ValueError(f"release version {version} does not match workspace {expected}")
-    if web_version() != expected:
-        raise ValueError(f"web version {web_version()} does not match workspace {expected}")
-    manifest = json.loads((ROOT / "web/dist/plugins/manifest.json").read_text(encoding="utf-8"))
-    verify_manifest_version(manifest, expected)
+    web_package = web_root() / "web" / "package.json"
+    manifest_path = web_root() / "web/dist/plugins/manifest.json"
+    if web_package.is_file():
+        if web_version() != expected:
+            raise ValueError(f"web version {web_version()} does not match workspace {expected}")
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        verify_manifest_version(manifest, expected)
     installer = (ROOT / "packaging/windows/deepseek-harness-rs.iss").read_text(encoding="utf-8")
     declared = re.search(r'^#define MyAppVersion "([^"]+)"', installer, re.MULTILINE)
     if declared is None or declared.group(1) != expected:

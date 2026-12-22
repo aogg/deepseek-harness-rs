@@ -69,7 +69,7 @@ def stage(client: Path, core: Path, destination: Path, platform: str, arch: str,
     }.items()):
         raise ValueError("desktop and core package identities differ")
     require(core, [package["host"], binary_name(platform, "dsh-remote-helper"),
-                   "web/dist/index.html", "runtime/node/" + binary_name(platform, "node")])
+                   "runtime/node/" + binary_name(platform, "node")])
     inventory(client)
     core_inventory = inventory(core)
     if platform == "windows":

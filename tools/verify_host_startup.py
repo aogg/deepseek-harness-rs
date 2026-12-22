@@ -18,10 +18,13 @@ def main() -> None:
     parser.add_argument('--trace-startup', action='store_true')
     args = parser.parse_args()
     binary = args.binary.resolve()
-    for relative in ['config/agent-presets/standard/agent.cordis.yml',
-                     'plugins/dsh-better-sidebar/lib/client.js', 'web/dist/plugins/manifest.json']:
+    for relative in ['config/agent-presets/standard/agent.cordis.yml']:
         if not (binary.parent / relative).is_file():
             raise SystemExit('Startup verification requires the complete adjacent payload: ' + relative)
+    js_root = Path(os.environ.get('DSH_JS_DIR') or binary.parent)
+    for relative in ['web/dist/plugins/manifest.json', 'web/dist/index.html']:
+        if not (js_root / relative).is_file():
+            raise SystemExit('Startup verification requires the JS root payload: ' + str(js_root / relative))
     work = args.workdir.resolve()
     work.mkdir(parents=True, exist_ok=True)
     stdout_path, stderr_path = work / 'stdout.log', work / 'startup.log'

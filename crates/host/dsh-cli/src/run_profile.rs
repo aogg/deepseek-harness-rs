@@ -211,13 +211,21 @@ pub async fn run_profile_with_interrupt(
     match surface {
         ProfileSurface::Web => {
             let web = parse_web_launch(&request.args)?;
+            let js_root = dsh_host::js_bundle::resolve(
+                &web.js,
+                &request.home,
+                &|name| std::env::var(name).ok(),
+            )
+            .await
+            .map_err(|error| format!("dsh: JS 资源解析失败: {error}"))?;
             let ctx = Context::root();
-            let host = dsh_host::compose_persistent_host_at_bind(
+            let host = dsh_host::compose_persistent_host_at_bind_with_js(
                 &ctx,
                 request.home.clone(),
                 Some(&request.profile),
                 web.host,
                 web.port,
+                js_root,
             )?;
             let companions = dsh_host::mount_companions(&host);
             let (host, ()) = own_host_result(host, companions).await?;
@@ -232,19 +240,24 @@ pub async fn run_profile_with_interrupt(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct WebLaunchOptions {
     host: dsh_host::BindHost,
     port: u16,
+    js: dsh_host::js_bundle::JsSourceRequest,
 }
 
 fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
     let mut launch = WebLaunchOptions {
         host: dsh_host::BindHost::Loopback,
         port: 3080,
+        js: dsh_host::js_bundle::JsSourceRequest::default(),
     };
     let mut saw_host = false;
     let mut saw_port = false;
+    let mut saw_js_dir = false;
+    let mut saw_js_url = false;
+    let mut saw_js_sha256 = false;
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -276,9 +289,36 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
                 })?;
                 saw_port = true;
             }
+            "--js-dir" => {
+                if saw_js_dir {
+                    return Err("dsh: --js-dir may be specified only once".to_string());
+                }
+                if saw_js_url {
+                    return Err("dsh: --js-dir and --js-url are mutually exclusive".to_string());
+                }
+                launch.js.dir = Some(value.clone());
+                saw_js_dir = true;
+            }
+            "--js-url" => {
+                if saw_js_url {
+                    return Err("dsh: --js-url may be specified only once".to_string());
+                }
+                if saw_js_dir {
+                    return Err("dsh: --js-dir and --js-url are mutually exclusive".to_string());
+                }
+                launch.js.url = Some(value.clone());
+                saw_js_url = true;
+            }
+            "--js-sha256" => {
+                if saw_js_sha256 {
+                    return Err("dsh: --js-sha256 may be specified only once".to_string());
+                }
+                launch.js.sha256 = Some(value.clone());
+                saw_js_sha256 = true;
+            }
             _ => {
                 return Err(format!(
-                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0> and --port <port>, got {args:?}"
+                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0>, --port <port>, --js-dir <dir>, --js-url <url> and --js-sha256 <hex>, got {args:?}"
                 ));
             }
         }

@@ -43,6 +43,7 @@ mod host_private_fs;
 mod hosted_search;
 mod image_generation;
 mod knowledge_base;
+pub mod js_bundle;
 mod learning_bridge;
 mod memory_import;
 mod model_capabilities;
@@ -2377,6 +2378,7 @@ struct HostCompositionPlugin {
     profile: Option<String>,
     bind_host: BindHost,
     port: u16,
+    js_root: Option<std::path::PathBuf>,
 }
 
 #[async_trait::async_trait]
@@ -2390,11 +2392,12 @@ impl Plugin for HostCompositionPlugin {
         let root = self.data_root.clone();
         let profile = self.profile.clone();
         let (bind_host, port) = (self.bind_host, self.port);
+        let js_root = self.js_root.clone();
         // The synchronous composition bridges loader/plugin futures with
         // block_on. Running it on a Tokio worker can strand newly spawned
         // plugin work in that worker's non-stealable LIFO slot.
         let result = tokio::task::spawn_blocking(move || {
-            compose_host_in_fiber(&ctx, root, profile.as_deref(), bind_host, port)
+            compose_host_in_fiber(&ctx, root, profile.as_deref(), bind_host, port, js_root)
         })
         .await
         .map_err(|error| PluginError::new(arc(format!("host composition task: {error}"))))?;
@@ -2406,7 +2409,7 @@ impl Plugin for HostCompositionPlugin {
 /// Compose the M6 host spine synchronously (the async service bindings
 /// settle through their own fibers).
 pub fn compose_host(ctx: &Context) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, None, None, BindHost::Loopback, 0)
+    compose_host_with_root(ctx, None, None, BindHost::Loopback, 0, None)
 }
 
 /// Compose the long-running application Host against the stable DSH home.
@@ -2422,7 +2425,7 @@ pub fn compose_persistent_host_at(
     root: impl Into<std::path::PathBuf>,
     profile: Option<&str>,
 ) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, Some(root.into()), profile, BindHost::Loopback, 0)
+    compose_host_with_root(ctx, Some(root.into()), profile, BindHost::Loopback, 0, None)
 }
 
 /// Compose a persistent Host at an explicitly selected home and TCP port.
@@ -2445,7 +2448,27 @@ pub fn compose_persistent_host_at_bind(
     bind_host: BindHost,
     port: u16,
 ) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, Some(root.into()), profile, bind_host, port)
+    compose_host_with_root(ctx, Some(root.into()), profile, bind_host, port, None)
+}
+
+/// Compose a persistent Host with an explicit listen address and an explicit
+/// `JS_ROOT` (Web frontend `web/dist` + bundled `plugins`).
+pub fn compose_persistent_host_at_bind_with_js(
+    ctx: &Context,
+    root: impl Into<std::path::PathBuf>,
+    profile: Option<&str>,
+    bind_host: BindHost,
+    port: u16,
+    js_root: impl Into<std::path::PathBuf>,
+) -> Result<HostSpine, String> {
+    compose_host_with_root(
+        ctx,
+        Some(root.into()),
+        profile,
+        bind_host,
+        port,
+        Some(js_root.into()),
+    )
 }
 
 fn compose_host_with_root(
@@ -2454,6 +2477,7 @@ fn compose_host_with_root(
     profile: Option<&str>,
     bind_host: BindHost,
     port: u16,
+    js_root: Option<std::path::PathBuf>,
 ) -> Result<HostSpine, String> {
     let output = Arc::new(parking_lot::Mutex::new(None));
     let fiber = ctx.plugin(
@@ -2463,6 +2487,7 @@ fn compose_host_with_root(
             profile: profile.map(str::to_string),
             bind_host,
             port,
+            js_root,
         }),
         arc(()),
     );
@@ -2503,7 +2528,15 @@ fn compose_host_in_fiber(
     profile: Option<&str>,
     bind_host: BindHost,
     bind_port: u16,
+    js_root: Option<std::path::PathBuf>,
 ) -> Result<HostSpine, String> {
+    let js_root = match js_root {
+        Some(root) => js_bundle::validate_root(&root)?,
+        None => match js_bundle::default_js_root() {
+            Some(root) => js_bundle::validate_root(&root)?,
+            None => return Err(js_bundle::missing_js_error()),
+        },
+    };
     // TEMP boot-mark instrumentation (removed before commit).
     let __boot_t0 = std::time::Instant::now();
     macro_rules! __boot_mark {
@@ -4704,7 +4737,7 @@ fn compose_host_in_fiber(
     );
     if let Some(profile) = profile {
         let profile_dir = data_root.join("profiles").join(profile);
-        if let Err(error) = client_plugins::materialize_bundled(&profile_dir) {
+        if let Err(error) = client_plugins::materialize_bundled(&profile_dir, &js_root.join("plugins")) {
             eprintln!("dsh: optional plugin profile retained without refresh: {error}");
         }
         for plugin in client_plugins::discover(&profile_dir)? {
@@ -5046,15 +5079,16 @@ fn compose_host_in_fiber(
         bind_host == BindHost::AllInterfaces,
     );
     // The SPA dist server claims the fallback seat.
-    let dist_index = packaged_resource("web/dist/index.html")
+    let dist_index = js_root
+        .join("web/dist/index.html")
         .to_string_lossy()
         .into_owned();
     let _ = apply_frontend_static(ctx, FrontendConfig { dist_index })
         .map_err(|error| format!("frontend-static: {error}"))?;
     __boot_mark!("spa-fallback:registered");
-    let manifest_path = packaged_resource("web/dist/plugins/manifest.json");
+    let manifest_path = js_root.join("web/dist/plugins/manifest.json");
     let manifest_text = std::fs::read_to_string(&manifest_path)
-        .unwrap_or_else(|_| include_str!("../../../../web/dist/plugins/manifest.json").to_string());
+        .map_err(|error| format!("读取 JS 插件清单失败 {}: {error}", manifest_path.display()))?;
     let mut boot_payload: serde_json::Value =
         serde_json::from_str(&manifest_text).expect("web plugin manifest");
     let object = boot_payload

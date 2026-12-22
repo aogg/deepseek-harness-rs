@@ -56,7 +56,7 @@ Linux、macOS 及 SHA-256 校验文件请到 [alpha.38-r14 发布页](https://gi
 
 正式发行要求四个平台的完整回归、真实 Host 启动、组包和摘要校验全部成功后发布。资产版本与来源以发布页、包内构建清单和 `SHA256SUMS.txt` 为准。
 
-完整包包含 Rust Host、`web/dist`、`config/agent-presets`、随附 Web 插件、Node 与 ripgrep 运行时及安全说明；Flutter 桌面包还包含客户端、Flutter 运行库和资源，并在 `host` 子目录中附带完整 Host。保留整个安装或解压目录，避免缺失资源与随附运行时。
+完整包包含 Rust Host、`config/agent-presets`、Node 与 ripgrep 运行时及安全说明；Web 前端与内置插件来自独立的 `deepseek-harness-rs-js` 仓库（通过 `--js-dir` / `--js-url` / `DSH_JS_DIR` / `DSH_JS_URL` / `settings.json` 指定）；Flutter 桌面包还包含客户端、Flutter 运行库和资源，并在 `host` 子目录中附带完整 Host。保留整个安装或解压目录，避免缺失资源与随附运行时。
 
 源码构建或自定义安装需确保文件搜索工具能找到 [ripgrep（rg）](https://github.com/BurntSushi/ripgrep#installation)。Linux 的系统沙箱依赖见下方说明。
 
@@ -96,6 +96,27 @@ Linux 的受限 Shell 与原生终端使用系统 `bubblewrap` 沙箱；DEB 包�
 ```bash
 ./deepseek-harness-rs web --port 58080
 ```
+
+
+## JS 资源（独立仓库 deepseek-harness-rs-js）
+
+Web 前端（`web/`）与内置插件（`plugins/`）已拆分到独立仓库 [deepseek-harness-rs-js](https://github.com/aogg/deepseek-harness-rs-js)，本仓库不再包含 `web/` 与 `release/plugins/`。Rust Host 通过 `JS_ROOT` 目录约定读取 `web/dist/index.html`、`web/dist/plugins/manifest.json` 与 `plugins/<pkg>/`，插件包名与插件 id 不变，官方插件可零改迁移。
+
+JS 来源按以下优先级解析：
+
+1. 命令行：`dsh web --js-dir <本地目录>` 或 `dsh web --js-url <https://.../dsh-js-bundle-v<version>.tar.gz> [--js-sha256 <hex>]`（两者互斥）
+2. 环境变量：`DSH_JS_DIR` / `DSH_JS_URL`（可选 `DSH_JS_SHA256`）
+3. `$DSH_HOME/settings.json`：`"jsBundle": { "dir": "..." }` 或 `{ "url": "...", "sha256": "..." }`
+4. 默认：可执行文件邻接目录（旧安装布局：`web/dist` 与 `plugins` 与二进制同目录）
+
+本地目录直接就地使用，无需压缩包；网络地址仅允许 `https://`（`http://127.0.0.1` / `localhost` 便于本地测试），bundle 为顶层带一层目录（`dsh-js-bundle-v<version>/`）的 tar.gz，下载后校验 sha256 并解压缓存到 `$DSH_HOME/cache/js-bundles/`。
+
+```bash
+dsh web --port 58080 --js-dir /path/to/deepseek-harness-rs-js
+DSH_JS_DIR=/path/to/deepseek-harness-rs-js dsh web --port 58080
+dsh web --port 58080 --js-url https://example.com/dsh-js-bundle-v0.1.3-alpha.38.tar.gz --js-sha256 <sha256>
+```
+
 
 ## 数据、Profile与工作区
 

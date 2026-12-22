@@ -106,23 +106,14 @@ fn bundled_tree_matches(source: &Path, destination: &Path) -> bool {
     source_names == destination_names
 }
 
-pub fn materialize_bundled(profile: &Path) -> Result<(), String> {
+pub fn materialize_bundled(profile: &Path, bundled_root: &Path) -> Result<(), String> {
     remove_retired_bundled(profile)?;
     let profile = Profile::open(profile)?;
     let mut documents = profile.documents()?;
-    let Some(root) = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|parent| parent.join("plugins")))
-        .filter(|path| path.is_dir())
-        .or_else(|| {
-            let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../release/plugins");
-            // Unit test executables live under target/*/deps, including
-            // optimized tests, and consume the checked-in bundled fixtures.
-            (cfg!(any(debug_assertions, test)) && checkout.is_dir()).then_some(checkout)
-        })
-    else {
+    if !bundled_root.is_dir() {
         return profile.checkpoint();
-    };
+    }
+    let root = bundled_root;
     for entry in std::fs::read_dir(root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {

@@ -28,7 +28,7 @@ class FlutterReleaseTests(unittest.TestCase):
         if platform == "macos":
             (client / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "DeepSeek Harness"}))
         host = package.binary_name(platform, "deepseek-harness-rs")
-        for name in [host, package.binary_name(platform, "dsh-remote-helper"), "web/dist/index.html", "runtime/node/" + package.binary_name(platform, "node")]:
+        for name in [host, package.binary_name(platform, "dsh-remote-helper"), "runtime/node/" + package.binary_name(platform, "node")]:
             path = core / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(("core:" + name).encode())

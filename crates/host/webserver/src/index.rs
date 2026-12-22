@@ -527,6 +527,9 @@ impl WebServer {
                 address.0, address.1
             )
         })?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("webServer: failed to configure listener nonblocking: {error}"))?;
         let handle = tokio::runtime::Handle::try_current().map_err(|error| {
             format!("webServer: no Tokio runtime is available to serve the listener: {error}")
         })?;

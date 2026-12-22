@@ -28,7 +28,7 @@ pub(super) fn client_hint(cwd: Option<&str>, source: Option<&Path>, port: u16) -
         return format!("{base}\n{DOCUMENT_GUIDANCE}");
     }
     format!(
-        "{base} The existing Web GUI is http://127.0.0.1:{port}. This Rust checkout maintains runtime modules in web/src/runtime-plugins; npm run build:runtime-plugins --prefix web updates web/dist/plugins and its manifest. Verify the assets served at the existing GUI URL after refreshing: an installed Host may serve its packaged assets instead of this checkout. Rust Host changes require rebuilding and restarting the selected Host. A separate preview server does not update the existing GUI."
+        "{base} The existing Web GUI is http://127.0.0.1:{port}. Web assets and bundled plugins come from the configured JS root (--js-dir/--js-url, DSH_JS_DIR/DSH_JS_URL, $DSH_HOME/settings.json jsBundle, or the executable-adjacent directory). The standalone deepseek-harness-rs-js repository keeps runtime modules in web/src/runtime-plugins; npm run build:runtime-plugins --prefix web updates web/dist/plugins and its manifest, and rust Host consumes those files from the resolved JS root. Verify the assets served at the existing GUI URL after refreshing: an installed Host may serve its packaged JS root instead of this checkout. Rust Host changes require rebuilding and restarting the selected Host. A separate preview server does not update the existing GUI."
     )
 }
 

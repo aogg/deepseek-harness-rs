@@ -250,8 +250,8 @@ def assert_no_installation_links(home: pathlib.Path, phase: str) -> None:
 def rust_package_manifest(binary: pathlib.Path) -> dict[str, object]:
     """PACKAGE.json is a Rust distribution inventory, never a Node anchor."""
     manifest_path = binary.parent / "PACKAGE.json"
-    if not manifest_path.is_file() or not (binary.parent / "web/dist").is_dir() or not (binary.parent / "config").is_dir():
-        raise AssertionError("--migrate-home requires a real Rust package with PACKAGE.json, web/dist and config")
+    if not manifest_path.is_file() or not (binary.parent / "config").is_dir():
+        raise AssertionError("--migrate-home requires a real Rust package with PACKAGE.json and config")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     if not isinstance(manifest, dict) or manifest.get("host") != binary.name or manifest.get("variant") not in ("core", "skin", "free"):
         raise AssertionError("Rust distribution manifest does not describe this packaged executable")

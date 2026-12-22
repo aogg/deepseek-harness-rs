@@ -243,3 +243,19 @@ See `PLUGIN_SECURITY.md` for the Web plugin trust boundary.
 ## License
 
 MIT. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+
+## JS assets (standalone deepseek-harness-rs-js repository)
+
+The Web frontend (`web/`) and bundled plugins (`plugins/`) live in the standalone [deepseek-harness-rs-js](https://github.com/aogg/deepseek-harness-rs-js) repository; this repository no longer contains `web/` or `release/plugins/`. The Rust Host consumes a `JS_ROOT` directory containing `web/dist/index.html`, `web/dist/plugins/manifest.json` and `plugins/<pkg>/`; plugin package names and ids are unchanged so upstream plugins migrate without edits.
+
+Resolution order: CLI `--js-dir <dir>` / `--js-url <https://.../dsh-js-bundle-v<version>.tar.gz> [--js-sha256 <hex>]` (mutually exclusive) → environment `DSH_JS_DIR` / `DSH_JS_URL` (+ `DSH_JS_SHA256`) → `$DSH_HOME/settings.json` `jsBundle: { dir | url, sha256 }` → executable-adjacent directory (legacy install layout).
+
+Local directories are used in place (no archive required). Network URLs require `https://` (`http://127.0.0.1` / `localhost` allowed for local tests); bundles are format-B tar.gz archives with one top-level directory (`dsh-js-bundle-v<version>/`), verified by sha256 and unpacked into `$DSH_HOME/cache/js-bundles/`.
+
+```bash
+dsh web --port 58080 --js-dir /path/to/deepseek-harness-rs-js
+DSH_JS_DIR=/path/to/deepseek-harness-rs-js dsh web --port 58080
+dsh web --port 58080 --js-url https://example.com/dsh-js-bundle-v0.1.3-alpha.38.tar.gz --js-sha256 <sha256>
+```
+

@@ -51,64 +51,43 @@ def verify_remote_helper(binary: pathlib.Path) -> None:
         raise ValueError(f"remote helper protocol mismatch: expected {declared.group(1)}, got {output!r}")
 
 
-def verify_docx_runtime(root: pathlib.Path) -> None:
-    runtime = root / "web/dist/plugins/docx-preview-runtime.js"
-    canonical = root / "release/plugins/dsh-sidebar-workbench-suite/lib/docx.js"
-    if not runtime.is_file() or not canonical.is_file() or runtime.read_bytes() != canonical.read_bytes():
-        raise ValueError("core and sidebar DOCX renderers differ or are missing; rebuild the pinned sidebar assets before packaging")
-
-
-def verify_staged_web(source: pathlib.Path, staged: pathlib.Path) -> None:
-    instruction = "Run python tools/stage_release_web.py before packaging."
-    if not staged.is_dir():
-        raise ValueError(f"missing staged web distribution: {staged}. {instruction}")
-
-    def inventory(directory: pathlib.Path, label: str) -> dict[str, tuple[str, str]]:
-        if not directory.is_dir():
-            raise ValueError(f"missing {label} web distribution: {directory}. {instruction}")
-        entries = {}
-        for path in [directory, *directory.rglob("*")]:
-            relative = path.relative_to(directory).as_posix()
-            if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
-                raise ValueError(f"linked {label} web entry is not supported: {relative}. {instruction}")
-            if path.is_dir():
-                entries[relative] = ("directory", "")
-            elif path.is_file() and stat.S_ISREG(path.stat().st_mode):
-                digest = hashlib.sha256()
-                with path.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                entries[relative] = ("file", digest.hexdigest())
-            else:
-                raise ValueError(f"invalid {label} web entry: {relative}. {instruction}")
-        return entries
-
-    expected, actual = inventory(source, "source"), inventory(staged, "staged")
-    missing, extra = sorted(expected.keys() - actual.keys()), sorted(actual.keys() - expected.keys())
-    changed = sorted(name for name in expected.keys() & actual.keys() if expected[name] != actual[name])
-    if missing or extra or changed:
-        raise ValueError(
-            f"stale staged web distribution: missing={missing}, extra={extra}, changed={changed}. {instruction}"
-        )
-    try:
-        manifest = json.loads((source / "plugins" / "manifest.json").read_text(encoding="utf-8"))
-        entries = manifest["entries"]
-        if not isinstance(entries, list) or not entries:
-            raise ValueError("manifest entries must be a nonempty list")
-        for entry in entries:
-            url = entry["url"]
-            if not isinstance(url, str) or "\\" in url or ":" in url:
-                raise ValueError("invalid manifest bundle URL")
-            relative = pathlib.PurePosixPath(url.lstrip("/"))
-            if ".." in relative.parts:
-                raise ValueError("manifest bundle URL leaves the web distribution")
-            bundle = expected.get(relative.as_posix())
-            if bundle is None or bundle[0] != "file" or entry.get("rev") != bundle[1][:16]:
-                raise ValueError(f"missing bundle or stale manifest revision: {url}")
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise ValueError(
-            f"invalid web manifest: {error}. Rebuild web/dist and run python tools/stage_release_web.py before packaging."
-        ) from error
+def extract_js_bundle(bundle: pathlib.Path, stage: pathlib.Path) -> None:
+    """Extract a format-B JS bundle (one top-level directory) into the package root."""
+    if not bundle.is_file():
+        raise ValueError(f"missing JS bundle: {bundle}")
+    with tarfile.open(bundle, "r:gz") as archive:
+        members = archive.getmembers()
+        parsed = []
+        for member in members:
+            if member.issym() or member.islnk():
+                raise ValueError(f"JS bundle contains a link: {member.name}")
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"JS bundle contains an unsupported entry: {member.name}")
+            parts = pathlib.PurePosixPath(member.name).parts
+            if not parts or member.name.startswith("/") or any(part in {"", ".", ".."} for part in parts):
+                raise ValueError(f"JS bundle contains an unsafe path: {member.name}")
+            parsed.append((member, parts))
+        roots = {parts[0] for _, parts in parsed}
+        strip = None
+        if len(roots) == 1:
+            only = next(iter(roots))
+            if any(len(parts) == 2 and parts[0] == only and parts[1] == "manifest.json" for _, parts in parsed):
+                strip = only
+        for member, parts in parsed:
+            relative_parts = parts[1:] if strip and parts[0] == strip else parts
+            if not relative_parts:
+                continue
+            target = stage.joinpath(*relative_parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            handle = archive.extractfile(member)
+            if handle is None:
+                raise ValueError(f"unreadable JS bundle member: {member.name}")
+            target.write_bytes(handle.read())
+    if not (stage / "web/dist/index.html").is_file():
+        raise ValueError("JS bundle did not provide web/dist/index.html")
 
 
 def main() -> None:
@@ -120,6 +99,7 @@ def main() -> None:
     parser.add_argument("--target-dir", type=pathlib.Path, default=ROOT / "target")
     parser.add_argument("--native-dir", type=pathlib.Path)
     parser.add_argument("--output-dir", type=pathlib.Path, default=ROOT / "dist")
+    parser.add_argument("--js-bundle", type=pathlib.Path, help="optional dsh-js bundle tar.gz (format B, one top-level directory) extracted into the package root")
     args = parser.parse_args()
     arch = validated_release_component("arch", args.arch)
     version = validated_release_component("version", args.version)
@@ -127,9 +107,6 @@ def main() -> None:
     target = args.target_dir.resolve()
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    staged_web = target / "release" / "web" / "dist"
-    verify_staged_web(ROOT / "web" / "dist", staged_web)
-    verify_docx_runtime(ROOT)
     core_source = target / "release" / binary_name(args.platform, "dsh")
     verify_release_version(version, core_source)
     remote_source = target / "release" / binary_name(args.platform, "dsh-remote-helper")
@@ -181,9 +158,9 @@ def main() -> None:
                 executable.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
             )
 
-    copy_tree(ROOT / "release" / "plugins", stage / "plugins")
-    copy_tree(staged_web, stage / "web" / "dist")
     copy_tree(ROOT / "config" / "agent-presets", stage / "config" / "agent-presets")
+    if args.js_bundle is not None:
+        extract_js_bundle(args.js_bundle.resolve(), stage)
     (stage / "docs").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "docs" / "storage-compatibility.md", stage / "docs" / "storage-compatibility.md")
     shutil.copy2(ROOT / "docs" / "protocol-matrix.md", stage / "docs" / "protocol-matrix.md")

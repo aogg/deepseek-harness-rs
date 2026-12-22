@@ -87,7 +87,8 @@ jobs:
         if: ${{ !cancelled() && steps.host_build.outcome == 'success' && steps.native_build.outcome == 'success' && steps.native_tests.outcome == 'success' && steps.native_acl_tests.outcome == 'success' }}
         shell: bash
         run: |
-          python tools/run_release_regression.py --log "$RUNNER_TEMP/pwsh-regression-logs/web-stage.log" -- python tools/stage_release_web.py --target target/debug/web/dist
+          git clone --depth 1 https://github.com/aogg/deepseek-harness-rs-js.git target/debug/js-root
+          echo "DSH_JS_DIR=$(pwd)/target/debug/js-root" >> "$GITHUB_ENV"
           python - <<'PY' 2>&1 | tee "$RUNNER_TEMP/pwsh-regression-logs/runtime-stage.log"
           import json, os, shutil, subprocess, sys
           from pathlib import Path
@@ -102,7 +103,7 @@ jobs:
           for name in (*HELPERS, IDENTITY_FILE):
               shutil.copy2(source / name, native / name)
           identity = verify_directory(root, native)
-          for source_name, target_name in (('config/agent-presets', 'config/agent-presets'), ('release/plugins', 'plugins')):
+          for source_name, target_name in (('config/agent-presets', 'config/agent-presets'),):
               destination = target / target_name
               if destination.exists():
                   shutil.rmtree(destination)
