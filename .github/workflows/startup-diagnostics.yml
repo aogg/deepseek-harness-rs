@@ -18,10 +18,8 @@ jobs:
           cache-on-failure: true
       - name: Build release Host
         run: cargo build --locked --release --timings -p dsh-host-cli --bin dsh
-      - name: Checkout standalone JS assets
-        run: |
-          git clone --depth 1 https://github.com/aogg/deepseek-harness-rs-js.git "$RUNNER_TEMP/dsh-js"
-          echo "DSH_JS_DIR=$RUNNER_TEMP/dsh-js" >> "$GITHUB_ENV"
+      - name: Stage Web assets
+        run: python tools/stage_release_web.py
       - name: Startup without tracing
         id: plain
         continue-on-error: true
