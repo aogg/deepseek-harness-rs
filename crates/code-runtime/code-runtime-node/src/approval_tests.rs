@@ -65,14 +65,27 @@ struct Fixture {
     asked: Arc<tokio::sync::Notify>,
     effects: Arc<AtomicUsize>,
 }
-async fn fixture() -> Fixture {
+async fn fixture() -> Option<Fixture> {
     fixture_with(1000, 3000).await
 }
-async fn fixture_with(delay_ms: u64, approval_ms: u64) -> Fixture {
+async fn fixture_with(delay_ms: u64, approval_ms: u64) -> Option<Fixture> {
     let ctx = Context::root();
     dsh_subprocess_local::LocalSubprocessRuntime::install(&ctx);
     dsh_system_prompt::SystemPrompt::install(&ctx, Default::default()).unwrap();
-    let runtime = NodeCodeRuntime::install(&ctx, Config::default()).unwrap();
+    let Some(script) = test_runtime_script() else {
+        eprintln!(
+            "skipped: DSH_JS_DIR does not point at a JS asset root with runtime-js/runner.cjs"
+        );
+        return None;
+    };
+    let runtime = NodeCodeRuntime::install(
+        &ctx,
+        Config {
+            runtime_script: Some(script),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let tools = ToolRuntime::install(
         &ctx,
         dsh_tools::Config {
@@ -176,15 +189,14 @@ async fn fixture_with(delay_ms: u64, approval_ms: u64) -> Fixture {
             },
         )
         .unwrap();
-    Fixture {
+    Some(Fixture {
         runtime,
         tools,
         owner,
         asked,
         effects,
-    }
+    })
 }
-
 async fn execute(
     f: &Fixture,
     code: &str,
@@ -204,7 +216,9 @@ async fn execute_with_timeout(
 
 #[tokio::test]
 async fn node_ptc_slow_human_approval_is_excluded_from_parent_program_budget() {
-    let f = fixture().await;
+    let Some(f) = fixture().await else {
+        return;
+    };
     let enclosing = ApprovalClock::start();
     let wall = std::time::Instant::now();
     let result = enclosing
@@ -231,7 +245,9 @@ async fn node_ptc_slow_human_approval_is_excluded_from_parent_program_budget() {
 
 #[tokio::test]
 async fn node_ptc_stop_while_awaiting_human_never_runs_the_operation() {
-    let f = fixture().await;
+    let Some(f) = fixture().await else {
+        return;
+    };
     let cancelled = Arc::new(AtomicBool::new(false));
     let flag = cancelled.clone();
     let stop = async {
@@ -253,7 +269,9 @@ async fn node_ptc_stop_while_awaiting_human_never_runs_the_operation() {
 
 #[tokio::test]
 async fn node_ptc_compute_budget_still_expires_after_a_slow_approval() {
-    let f = fixture().await;
+    let Some(f) = fixture().await else {
+        return;
+    };
     let start = std::time::Instant::now();
     let result = execute(
         &f,
@@ -270,7 +288,9 @@ async fn node_ptc_compute_budget_still_expires_after_a_slow_approval() {
 
 #[tokio::test]
 async fn node_ptc_busy_loop_cannot_hide_behind_an_unawaited_approval() {
-    let f = fixture().await;
+    let Some(f) = fixture().await else {
+        return;
+    };
     let result = execute(
         &f,
         "tools.file_manage({}); while(true) {}",
@@ -287,7 +307,9 @@ async fn node_ptc_busy_loop_cannot_hide_behind_an_unawaited_approval() {
 async fn node_ptc_approval_keeps_its_own_expiry_and_can_be_caught_by_the_program() {
     // Leave room for Node startup on shared runners while keeping the approval
     // expiry longer than the parent budget, so an unpaused parent still fails.
-    let f = fixture_with(2500, 1400).await;
+    let Some(f) = fixture_with(2500, 1400).await else {
+        return;
+    };
     let start = std::time::Instant::now();
     let result = execute_with_timeout(
         &f,

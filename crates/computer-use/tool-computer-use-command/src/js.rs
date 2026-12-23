@@ -16,8 +16,10 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-const SOURCE: &str = include_str!("../assets/computer-js.cjs");
-const PARSER: &str = include_str!("../assets/acorn.cjs");
+/// File names of the kernel sources inside the JS asset repository's
+/// `runtime-js/` directory.
+pub const KERNEL_SOURCE: &str = "computer-js.cjs";
+pub const PARSER_SOURCE: &str = "acorn.cjs";
 
 fn node_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -82,6 +84,10 @@ struct Slot {
 }
 struct ComputerJs {
     node: String,
+    /// `<JS_ROOT>/runtime-js` from the external JS asset repository. `None`
+    /// means no JS runtime: tool calls fail closed with
+    /// `JS_RUNTIME_UNAVAILABLE`.
+    source_dir: Option<PathBuf>,
     root: PathBuf,
     processes: Arc<dyn SubprocessRuntime>,
     tools: Weak<ToolRuntime>,
@@ -113,17 +119,29 @@ impl ComputerJs {
         Ok(value)
     }
     async fn spawn(&self) -> Result<Kernel, ToolBodyError> {
-        let digest = format!(
-            "{:x}",
-            Sha256::digest(format!("{SOURCE}{PARSER}").as_bytes())
-        );
+        let Some(source_dir) = self.source_dir.as_ref() else {
+            return Err(failure("JS_RUNTIME_UNAVAILABLE", 0, false));
+        };
+        let mut sources = Vec::new();
+        for name in [KERNEL_SOURCE, PARSER_SOURCE] {
+            let bytes = tokio::fs::read(source_dir.join(name))
+                .await
+                .map_err(|_| failure("JS_RUNTIME_UNAVAILABLE", 0, false))?;
+            sources.push((name, bytes));
+        }
+        let mut digest = Sha256::new();
+        for (_, source) in &sources {
+            digest.update(source);
+        }
+        let digest = format!("{:x}", digest.finalize());
         let root = self.root.join(digest);
-        for (name, source) in [("computer-js.cjs", SOURCE), ("acorn.cjs", PARSER)] {
+        for (name, source) in &sources {
+            let source: &[u8] = source;
             let path = root.join(name);
-            if tokio::fs::read(&path).await.ok().as_deref() != Some(source.as_bytes()) {
+            if tokio::fs::read(&path).await.ok().as_deref() != Some(source) {
                 dsh_atomic_write::write_file_atomic(
                     &path,
-                    source.as_bytes(),
+                    source,
                     dsh_atomic_write::WriteFileAtomicOptions {
                         mode: 0o600,
                         dir_mode: Some(0o700),
@@ -472,7 +490,12 @@ impl ComputerJs {
     }
 }
 
-pub fn install_js(ctx: &Context, node: String, root: PathBuf) -> Result<(), String> {
+pub fn install_js(
+    ctx: &Context,
+    node: String,
+    source_dir: Option<PathBuf>,
+    root: PathBuf,
+) -> Result<(), String> {
     let tools = ctx
         .get_typed::<Arc<ToolRuntime>>("tools", false)
         .ok_or("tools unavailable")?
@@ -485,6 +508,7 @@ pub fn install_js(ctx: &Context, node: String, root: PathBuf) -> Result<(), Stri
         .clone();
     let service = Arc::new(ComputerJs {
         node,
+        source_dir,
         root,
         processes,
         tools: Arc::downgrade(&tools),

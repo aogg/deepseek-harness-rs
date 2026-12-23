@@ -201,6 +201,12 @@ def main() -> None:
         prefix + "runtime/search/LICENSE-MIT",
         prefix + "runtime/search/UNLICENSE",
         prefix + "runtime/search/IDENTITY.json",
+        prefix + "web/dist/index.html",
+        prefix + "web/dist/plugins/manifest.json",
+        prefix + "runtime-js/runner.cjs",
+        prefix + "runtime-js/computer-js.cjs",
+        prefix + "runtime-js/acorn.cjs",
+        prefix + "runtime-js/browser-video.js",
     }
     if args.platform == "windows":
         required.add(prefix + "dsh-desktop-controller.exe")
@@ -211,6 +217,20 @@ def main() -> None:
             required.add(prefix + "native-sandbox/" + helper)
     if any(name.startswith(prefix + "plugins/dsh-skin-center/") for name in names):
         raise SystemExit("archive includes the retired skin-center distribution")
+    allowed_js_prefixes = (
+        prefix + "web/",
+        prefix + "plugins/",
+        prefix + "runtime-js/",
+        prefix + "installer/",
+        prefix + "runtime/native-install-upgrade.cjs",
+    )
+    stray_js = sorted(
+        name
+        for name in names
+        if name.endswith((".js", ".cjs", ".mjs")) and not name.startswith(allowed_js_prefixes)
+    )
+    if stray_js:
+        raise SystemExit(f"archive contains JS outside the staged JS asset root: {stray_js[:10]}")
 
     missing = sorted(required - names)
     if missing:

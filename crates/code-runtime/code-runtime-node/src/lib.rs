@@ -20,8 +20,20 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::task::JoinSet;
 
-const RUNNER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/runner.cjs");
-const RUNNER_SOURCE: &str = include_str!("../assets/runner.cjs");
+/// Runtime scripts live in the standalone `deepseek-harness-rs-js` repository
+/// (`<JS_ROOT>/runtime-js/runner.cjs`); this crate only knows the path that
+/// the Host injects through [`Config::runtime_script`].
+pub const RUNTIME_SCRIPT_RELATIVE_PATH: &str = "runtime-js/runner.cjs";
+/// Test-only helper: real-Node tests need the runtime script from the JS
+/// asset repository. When `DSH_JS_DIR` is not configured (or incomplete) the
+/// caller skips explicitly instead of silently passing.
+#[cfg(test)]
+pub(crate) fn test_runtime_script() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("DSH_JS_DIR")?;
+    let script = std::path::PathBuf::from(dir).join(RUNTIME_SCRIPT_RELATIVE_PATH);
+    script.is_file().then_some(script)
+}
+
 #[cfg(test)]
 mod approval_tests;
 #[cfg(test)]
@@ -100,14 +112,25 @@ fn settle_result(
     caller_cancelled: bool,
 ) -> Result<CodeRunResult, String> {
     if caller_cancelled {
-        return Ok(failure(CodeRunFailureKind::Abort,
-            if deadline_expired.is_some() { "aborted" } else { "aborted before program dispatch" }));
+        return Ok(failure(
+            CodeRunFailureKind::Abort,
+            if deadline_expired.is_some() {
+                "aborted"
+            } else {
+                "aborted before program dispatch"
+            },
+        ));
     }
     if deadline_expired == Some(true) {
-        return Ok(failure(CodeRunFailureKind::Timeout, "elapsed PTC deadline reached"));
+        return Ok(failure(
+            CodeRunFailureKind::Timeout,
+            "elapsed PTC deadline reached",
+        ));
     }
     match result {
-        Err(error) if deadline_expired.is_none() => Ok(failure(CodeRunFailureKind::Startup, &error)),
+        Err(error) if deadline_expired.is_none() => {
+            Ok(failure(CodeRunFailureKind::Startup, &error))
+        }
         result => result,
     }
 }
@@ -120,21 +143,56 @@ mod rejection_tests {
     #[test]
     fn deadline_abort_is_timeout_but_explicit_stop_keeps_precedence() {
         let aborted = || Ok(failure(CodeRunFailureKind::Abort, "combined child signal"));
-        assert_eq!(settle_result(aborted(), Some(true), false).unwrap().error.unwrap().kind,
-            CodeRunFailureKind::Timeout);
-        assert_eq!(settle_result(aborted(), Some(true), true).unwrap().error.unwrap().kind,
-            CodeRunFailureKind::Abort);
-        assert_eq!(settle_result(Err("pipe closed".into()), None, true).unwrap().error.unwrap().kind,
-            CodeRunFailureKind::Abort);
-        assert_eq!(settle_result(Err("pipe closed".into()), None, false).unwrap().error.unwrap().kind,
-            CodeRunFailureKind::Startup);
+        assert_eq!(
+            settle_result(aborted(), Some(true), false)
+                .unwrap()
+                .error
+                .unwrap()
+                .kind,
+            CodeRunFailureKind::Timeout
+        );
+        assert_eq!(
+            settle_result(aborted(), Some(true), true)
+                .unwrap()
+                .error
+                .unwrap()
+                .kind,
+            CodeRunFailureKind::Abort
+        );
+        assert_eq!(
+            settle_result(Err("pipe closed".into()), None, true)
+                .unwrap()
+                .error
+                .unwrap()
+                .kind,
+            CodeRunFailureKind::Abort
+        );
+        assert_eq!(
+            settle_result(Err("pipe closed".into()), None, false)
+                .unwrap()
+                .error
+                .unwrap()
+                .kind,
+            CodeRunFailureKind::Startup
+        );
     }
 
     #[tokio::test]
     async fn elapsed_deadline_reaps_compute_and_binding_waits() {
         let ctx = Context::root();
         let _subprocess = dsh_subprocess_local::LocalSubprocessRuntime::install(&ctx);
-        let runtime = NodeCodeRuntime::install(&ctx, Config::default()).unwrap();
+        let Some(script) = test_runtime_script() else {
+            eprintln!("skipped: DSH_JS_DIR does not point at a JS asset root with runtime-js/runner.cjs");
+            return;
+        };
+        let runtime = NodeCodeRuntime::install(
+            &ctx,
+            Config {
+                runtime_script: Some(script),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         for program in ["while(true) {}", "await host.wait({});"] {
             let result = runtime
                 .run(CodeRunRequest {
@@ -167,7 +225,18 @@ mod rejection_tests {
     async fn binding_rejection_is_catchable_and_next_call_still_works() {
         let ctx = Context::root();
         let _subprocess = dsh_subprocess_local::LocalSubprocessRuntime::install(&ctx);
-        let runtime = NodeCodeRuntime::install(&ctx, Config::default()).unwrap();
+        let Some(script) = test_runtime_script() else {
+            eprintln!("skipped: DSH_JS_DIR does not point at a JS asset root with runtime-js/runner.cjs");
+            return;
+        };
+        let runtime = NodeCodeRuntime::install(
+            &ctx,
+            Config {
+                runtime_script: Some(script),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let function: CodeBindingFunction = Arc::new(|args| {
             Box::pin(async move {
                 if args["prompt"].as_str().is_none_or(|s| s.trim().is_empty()) {
@@ -197,6 +266,10 @@ mod rejection_tests {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub node_command: String,
+    /// Absolute path to `runtime-js/runner.cjs` from the JS asset root.
+    /// `None` means no JS runtime is available: `run` fails closed with
+    /// `JS_RUNTIME_UNAVAILABLE`.
+    pub runtime_script: Option<std::path::PathBuf>,
     pub runner_directory: Option<std::path::PathBuf>,
     pub compute_ms: u64,
     pub max_wall_ms: u64,
@@ -210,6 +283,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             node_command: "node".to_string(),
+            runtime_script: None,
             runner_directory: None,
             compute_ms: 60_000,
             max_wall_ms: 600_000,
@@ -410,7 +484,9 @@ impl CodeRuntime for NodeCodeRuntime {
             let child_owner = Arc::new(parking_lot::Mutex::new(
                 None::<Arc<dyn dsh_subprocess::SubprocessHandle>>,
             ));
-            let startup_monitor = Arc::new(parking_lot::Mutex::new(StartupPhase::Preparation(tokio::time::Instant::now())));
+            let startup_monitor = Arc::new(parking_lot::Mutex::new(StartupPhase::Preparation(
+                tokio::time::Instant::now(),
+            )));
             let run = run_one(
                 subprocess,
                 sandbox,
@@ -463,10 +539,15 @@ impl CodeRuntime for NodeCodeRuntime {
             // A subprocess can report its termination before the cancellation
             // poller wakes. Preserve the caller's Stop instead of relabeling
             // that same termination as startup failure or elapsed timeout.
-            let deadline_expired = started.lock().as_ref()
+            let deadline_expired = started
+                .lock()
+                .as_ref()
                 .map(|clock| clock.elapsed() >= std::time::Duration::from_millis(budget));
-            settle_result(result, deadline_expired,
-                cancellation.as_ref().is_some_and(|signal| signal()) || !lifecycle.accepting())
+            settle_result(
+                result,
+                deadline_expired,
+                cancellation.as_ref().is_some_and(|signal| signal()) || !lifecycle.accepting(),
+            )
         })
     }
 }
@@ -492,26 +573,29 @@ async fn run_one(
         .map_err(|error| format!("code-runtime-node: current directory: {error}"))?
         .to_string_lossy()
         .into_owned();
+    let script = config.runtime_script.clone().ok_or_else(|| {
+        "JS_RUNTIME_UNAVAILABLE: code_runtime 需要 JS 运行时脚本（请用 --js-dir/DSH_JS_DIR 指向 deepseek-harness-rs-js 根目录，或启动 JS 适配层）".to_string()
+    })?;
     let runner_root = config
         .runner_directory
-        .as_deref()
-        .unwrap_or_else(|| {
-            std::path::Path::new(RUNNER)
-                .parent()
-                .expect("runner parent")
-        })
+        .clone()
+        .or_else(|| script.parent().map(|parent| parent.to_path_buf()))
+        .ok_or_else(|| "code-runtime-node: runner script has no parent directory".to_string())?
         .to_string_lossy()
         .into_owned();
-    // Resolve once, then launch exact argv. Node's permission boundary denies
-    // writes, child processes and native addons even if model code recovers a
-    // builtin loader. Production additionally requires the host OS sandbox.
+    // Resolve once, then launch exact argv. The runner is started from its
+    // file path (no inline `--eval` source), and Node's permission boundary
+    // grants read access only to the `runtime-js` directory. Node's permission
+    // model still denies writes, child processes and native addons even if
+    // model code recovers a builtin loader. Production additionally requires
+    // the host OS sandbox.
     let mut argv = vec![
         executable,
         "--permission".to_string(),
         "--allow-worker".to_string(),
         "--no-addons".to_string(),
-        "--eval".to_string(),
-        RUNNER_SOURCE.to_string(),
+        format!("--allow-fs-read={runner_root}"),
+        script.to_string_lossy().into_owned(),
     ];
     let mut startup = None;
     if config.require_os_sandbox {
@@ -519,12 +603,15 @@ async fn run_one(
             "code-runtime-node: SANDBOX_UNAVAILABLE: OS sandbox service is required".to_string()
         })?;
         let prepared = provider
-            .prepare_cancellable(&SandboxExecutionPolicy {
-                mode: SandboxMode::ReadOnly,
-                workspace_root: runner_root.clone(),
-                read_only_roots: Vec::new(),
-                session_id: None,
-            }, request.signal.clone())
+            .prepare_cancellable(
+                &SandboxExecutionPolicy {
+                    mode: SandboxMode::ReadOnly,
+                    workspace_root: runner_root.clone(),
+                    read_only_roots: Vec::new(),
+                    session_id: None,
+                },
+                request.signal.clone(),
+            )
             .await;
         if request.signal.as_ref().is_some_and(|signal| signal()) {
             return Ok(failure(

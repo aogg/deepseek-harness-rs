@@ -93,6 +93,8 @@ async fn edge_controls_isolated_pages_and_returns_real_screenshots() {
         action_timeout: Duration::from_secs(10),
         viewport_width: 1280,
         viewport_height: 720,
+        runtime_assets_dir: std::env::var_os("DSH_JS_DIR")
+            .map(|root| PathBuf::from(root).join("runtime-js")),
     })
     .expect("construct native browser adapter");
     let rejected = adapter

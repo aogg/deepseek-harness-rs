@@ -10,8 +10,6 @@
       - insert:
           - id: pty
             name: '@deepseek-ai/dsh-terminal'
-          - id: pty-snapshot-backend
-            name: './pty-snapshot-backend.mjs'
           - id: tool-terminal
             name: '@deepseek-ai/dsh-tool-terminal'
             config:

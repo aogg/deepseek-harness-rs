@@ -54,6 +54,10 @@ pub struct NativeBrowserConfig {
     pub action_timeout: Duration,
     pub viewport_width: u32,
     pub viewport_height: u32,
+    /// `<JS_ROOT>/runtime-js` from the external JS asset repository. The
+    /// `browser-video.js` frame script is read from here on demand; `None`
+    /// means no JS runtime and video actions fail with `JS_RUNTIME_UNAVAILABLE`.
+    pub runtime_assets_dir: Option<PathBuf>,
 }
 
 impl Default for NativeBrowserConfig {
@@ -69,6 +73,7 @@ impl Default for NativeBrowserConfig {
             action_timeout: Duration::from_secs(60),
             viewport_width: 1280,
             viewport_height: 720,
+            runtime_assets_dir: None,
         }
     }
 }
@@ -264,6 +269,11 @@ impl NativeBrowserAdapter {
             page_websocket,
             browser_websocket,
             action_timeout: self.config.action_timeout,
+            video_script_path: self
+                .config
+                .runtime_assets_dir
+                .as_ref()
+                .map(|dir| dir.join("browser-video.js")),
         })
     }
 
@@ -649,6 +659,8 @@ struct BrowserSession {
     page_websocket: String,
     browser_websocket: String,
     action_timeout: Duration,
+    /// `<runtime-js>/browser-video.js` — read on demand for video actions.
+    video_script_path: Option<PathBuf>,
 }
 
 impl BrowserSession {
@@ -664,6 +676,22 @@ impl BrowserSession {
             )
         })?)
     }
+    /// Read the video frame script from `<runtime-js>/browser-video.js`.
+    fn video_script(&self) -> Result<String, AdapterError> {
+        let path = self.video_script_path.as_ref().ok_or_else(|| {
+            AdapterError::new(
+                "JS_RUNTIME_UNAVAILABLE",
+                "视频帧脚本不可用：未配置 JS 运行时（请用 --js-dir/DSH_JS_DIR 指向 deepseek-harness-rs-js 根目录）",
+            )
+        })?;
+        std::fs::read_to_string(path).map_err(|error| {
+            AdapterError::new(
+                "JS_RUNTIME_UNAVAILABLE",
+                format!("视频帧脚本不可用 {}: {error}", path.display()),
+            )
+        })
+    }
+
     fn ensure_alive(&mut self) -> Result<(), AdapterError> {
         match self.child.try_wait() {
             Ok(None) => Ok(()),
@@ -806,7 +834,7 @@ impl BrowserSession {
                 }
                 let expression = format!(
                     "({})({}, {})",
-                    include_str!("browser_video.js"),
+                    self.video_script()?,
                     json!(selector),
                     if action == "video_frame" && time.is_null() {
                         format!(
@@ -1866,6 +1894,7 @@ mod tests {
             page_websocket: url.clone(),
             browser_websocket: url,
             action_timeout: Duration::from_secs(2),
+            video_script_path: None,
         };
         let signal: AbortPredicate = Arc::new(move || cancelled.load(Ordering::SeqCst));
         let _ = session.click(20.0, 30.0, "left", false, 10, &signal).await;
@@ -1989,6 +2018,7 @@ mod tests {
             page_websocket: "ws://127.0.0.1:1/unreachable".to_string(),
             browser_websocket: "ws://127.0.0.1:1/unreachable".to_string(),
             action_timeout: Duration::from_secs(1),
+            video_script_path: None,
         }));
         adapter.sessions.lock().await.insert(
             ("owner-a".to_string(), DEFAULT_SESSION.to_string()),

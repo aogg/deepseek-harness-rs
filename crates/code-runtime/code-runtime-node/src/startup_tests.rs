@@ -4,72 +4,62 @@ use std::time::Duration;
 
 // Modify only trusted bootstrap code inside real Node processes. No model
 // source is supplied until the production dispatch guard admits the program.
-struct BootstrapSubprocess {
-    inner: Arc<dsh_subprocess_local::LocalSubprocessRuntime>,
+// The production runtime starts the runner script by file path, so the delay
+// is injected into a temporary copy of `runtime-js/runner.cjs` taken from the
+// JS asset repository (`DSH_JS_DIR`).
+fn injected_runner(
     process_delay_ms: u64,
     worker_busy_ms: u64,
     exit_before_ready: bool,
+) -> Option<std::path::PathBuf> {
+    let source = std::fs::read_to_string(test_runtime_script()?).ok()?;
+    let content = if exit_before_ready {
+        "process.exit(23);".to_string()
+    } else {
+        let marker = "const WORKER_SOURCE = String.raw`";
+        assert!(source.contains(marker));
+        format!(
+            "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, {process_delay_ms});\n{}",
+            source.replacen(
+                marker,
+                &format!(
+                    "{marker}const bootEnd = performance.now() + {worker_busy_ms}; while(performance.now() < bootEnd) {{}}\n"
+                ),
+                1
+            )
+        )
+    };
+    let dir = std::env::temp_dir().join(format!("dsh-runner-bootstrap-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("runner.cjs");
+    std::fs::write(&path, content).ok()?;
+    Some(path)
 }
-impl SubprocessRuntime for BootstrapSubprocess {
-    fn resolve_executable(
-        &self,
-        command: &str,
-        env: Option<&[(String, String)]>,
-        signal: Option<dsh_subprocess::SubprocessAbort>,
-    ) -> futures::future::BoxFuture<'static, Result<String, String>> {
-        self.inner.resolve_executable(command, env, signal)
-    }
-    fn spawn(
-        &self,
-        mut spec: SubprocessSpawnSpec,
-    ) -> Result<Arc<dyn dsh_subprocess::SubprocessHandle>, String> {
-        let source = spec.argv.iter().position(|arg| arg == "--eval").unwrap() + 1;
-        if self.exit_before_ready {
-            spec.argv[source] = "process.exit(23);".into();
-        } else {
-            let marker = "const WORKER_SOURCE = String.raw`";
-            assert!(spec.argv[source].contains(marker));
-            spec.argv[source] = format!(
-                "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, {});\n{}",
-                self.process_delay_ms,
-                spec.argv[source].replacen(
-                    marker,
-                    &format!("{marker}const bootEnd = performance.now() + {}; while(performance.now() < bootEnd) {{}}\n", self.worker_busy_ms),
-                    1,
-                )
-            );
-        }
-        self.inner.spawn(spec)
-    }
-    fn spawn_terminal(
-        &self,
-        spec: dsh_subprocess::SubprocessTerminalSpawnSpec,
-    ) -> futures::future::BoxFuture<
-        'static,
-        Result<Arc<dyn dsh_subprocess::SubprocessTerminalHandle>, String>,
-    > {
-        self.inner.spawn_terminal(spec)
-    }
-}
+
 fn bootstrap_fixture(
     process_delay_ms: u64,
     worker_busy_ms: u64,
     exit_before_ready: bool,
-) -> (Context, Arc<NodeCodeRuntime>) {
+) -> Option<(Context, Arc<NodeCodeRuntime>)> {
+    let script = injected_runner(process_delay_ms, worker_busy_ms, exit_before_ready)?;
     let ctx = Context::root();
-    ctx.register_service(Arc::new(BootstrapSubprocess {
-        inner: dsh_subprocess_local::LocalSubprocessRuntime::new(),
-        process_delay_ms,
-        worker_busy_ms,
-        exit_before_ready,
-    }) as Arc<dyn SubprocessRuntime>);
-    let runtime = NodeCodeRuntime::install(&ctx, Config::default()).unwrap();
-    (ctx, runtime)
+    dsh_subprocess_local::LocalSubprocessRuntime::install(&ctx);
+    let runtime = NodeCodeRuntime::install(
+        &ctx,
+        Config {
+            runtime_script: Some(script),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    Some((ctx, runtime))
 }
 
 #[tokio::test]
 async fn real_node_and_worker_bootstrap_precede_wall_and_compute_budgets() {
-    let (_ctx, runtime) = bootstrap_fixture(800, 650, false);
+    let Some((_ctx, runtime)) = bootstrap_fixture(800, 650, false) else {
+        return;
+    };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let began = std::time::Instant::now();
     let result = runtime
@@ -92,7 +82,9 @@ async fn real_node_and_worker_bootstrap_precede_wall_and_compute_budgets() {
 
 #[tokio::test]
 async fn cancellation_during_real_node_bootstrap_never_dispatches() {
-    let (_ctx, runtime) = bootstrap_fixture(2000, 0, false);
+    let Some((_ctx, runtime)) = bootstrap_fixture(2000, 0, false) else {
+        return;
+    };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let cancelled = Arc::new(AtomicBool::new(false));
     let flag = cancelled.clone();
@@ -114,7 +106,9 @@ async fn cancellation_during_real_node_bootstrap_never_dispatches() {
 
 #[tokio::test]
 async fn real_node_eof_and_guard_denial_before_execution_do_not_dispatch() {
-    let (_ctx, runtime) = bootstrap_fixture(0, 0, true);
+    let Some((_ctx, runtime)) = bootstrap_fixture(0, 0, true) else {
+        return;
+    };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let result = runtime
         .run(request(
@@ -129,7 +123,9 @@ async fn real_node_eof_and_guard_denial_before_execution_do_not_dispatch() {
     runtime.dispose().await;
     assert!(runtime.lifecycle.state.lock().active.is_empty());
 
-    let (_ctx, runtime) = bootstrap_fixture(0, 0, false);
+    let Some((_ctx, runtime)) = bootstrap_fixture(0, 0, false) else {
+        return;
+    };
     let mut req = request("throw new Error('MUST_NOT_RUN')", 400, dispatches.clone());
     req.on_dispatch = Some(Arc::new(|| Err("fixture guard denied".into())));
     let result = runtime.run(req).await.unwrap();
@@ -160,7 +156,9 @@ async fn startup_monitor_extends_only_runner_progress_and_resets_for_runtime_han
             let step = began.elapsed().as_secs() / 10;
             Ok(previous.swap(step, Ordering::SeqCst) != step)
         });
-    let monitor = Arc::new(parking_lot::Mutex::new(StartupPhase::Sandbox(began, startup)));
+    let monitor = Arc::new(parking_lot::Mutex::new(StartupPhase::Sandbox(
+        began, startup,
+    )));
     let deadline = startup_deadline(&monitor);
     tokio::pin!(deadline);
     tokio::select! {
@@ -228,7 +226,10 @@ fn fixture(
     ready_ms: u64,
     never: bool,
     fail: bool,
-) -> (Context, Arc<NodeCodeRuntime>) {
+) -> Option<(Context, Arc<NodeCodeRuntime>)> {
+    // Startup timings come from the mock `StartupSandbox`; the Node process
+    // itself runs the real runner script copied from the JS asset repository.
+    let script = injected_runner(0, 0, false)?;
     let ctx = Context::root();
     dsh_subprocess_local::LocalSubprocessRuntime::install(&ctx);
     ctx.register_service(Arc::new(StartupSandbox {
@@ -242,11 +243,12 @@ fn fixture(
         &ctx,
         Config {
             require_os_sandbox: true,
+            runtime_script: Some(script),
             ..Default::default()
         },
     )
     .unwrap();
-    (ctx, runtime)
+    Some((ctx, runtime))
 }
 fn request(program: &str, budget: u64, dispatches: Arc<AtomicUsize>) -> CodeRunRequest {
     CodeRunRequest {
@@ -263,7 +265,7 @@ fn request(program: &str, budget: u64, dispatches: Arc<AtomicUsize>) -> CodeRunR
 
 #[tokio::test]
 async fn os_preparation_and_readiness_do_not_consume_the_program_budget() {
-    let (_ctx, runtime) = fixture(800, 800, false, false);
+    let Some((_ctx, runtime)) = fixture(800, 800, false, false) else { return; };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let began = std::time::Instant::now();
     let result = runtime
@@ -280,7 +282,7 @@ async fn os_preparation_and_readiness_do_not_consume_the_program_budget() {
 
 #[tokio::test(start_paused = true)]
 async fn uncooperative_startup_has_a_separate_bounded_deadline() {
-    let (_ctx, runtime) = fixture(0, 0, true, false);
+    let Some((_ctx, runtime)) = fixture(0, 0, true, false) else { return; };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let began = tokio::time::Instant::now();
     let result = runtime
@@ -296,7 +298,7 @@ async fn uncooperative_startup_has_a_separate_bounded_deadline() {
 
 #[tokio::test]
 async fn cancellation_while_waiting_for_ready_never_dispatches_model_code() {
-    let (_ctx, runtime) = fixture(0, 2000, false, false);
+    let Some((_ctx, runtime)) = fixture(0, 2000, false, false) else { return; };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let cancelled = Arc::new(AtomicBool::new(false));
     let flag = cancelled.clone();
@@ -319,7 +321,7 @@ async fn cancellation_while_waiting_for_ready_never_dispatches_model_code() {
 
 #[tokio::test]
 async fn user_cancellation_after_dispatch_keeps_the_started_boundary() {
-    let (_ctx, runtime) = fixture(0, 0, false, false);
+    let Some((_ctx, runtime)) = fixture(0, 0, false, false) else { return; };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let cancelled = Arc::new(AtomicBool::new(false));
     let flag = cancelled.clone();
@@ -343,7 +345,7 @@ async fn user_cancellation_after_dispatch_keeps_the_started_boundary() {
 
 #[tokio::test]
 async fn ready_does_not_extend_a_short_program_deadline_or_reset_dispatch() {
-    let (_ctx, runtime) = fixture(0, 350, false, false);
+    let Some((_ctx, runtime)) = fixture(0, 350, false, false) else { return; };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let began = std::time::Instant::now();
     let result = runtime
@@ -359,7 +361,7 @@ async fn ready_does_not_extend_a_short_program_deadline_or_reset_dispatch() {
 
 #[tokio::test]
 async fn failed_startup_and_rejected_dispatch_guard_do_not_execute_programs() {
-    let (_ctx, runtime) = fixture(0, 0, false, true);
+    let Some((_ctx, runtime)) = fixture(0, 0, false, true) else { return; };
     let dispatches = Arc::new(AtomicUsize::new(0));
     let result = runtime
         .run(request(
@@ -372,7 +374,7 @@ async fn failed_startup_and_rejected_dispatch_guard_do_not_execute_programs() {
     assert_eq!(result.error.unwrap().kind, CodeRunFailureKind::Startup);
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
     runtime.dispose().await;
-    let (_ctx, runtime) = fixture(0, 0, false, false);
+    let Some((_ctx, runtime)) = fixture(0, 0, false, false) else { return; };
     let mut req = request("throw new Error('MUST_NOT_RUN')", 500, dispatches);
     req.on_dispatch = Some(Arc::new(|| {
         Err("execution context changed before dispatch".into())

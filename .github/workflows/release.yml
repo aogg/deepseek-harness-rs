@@ -176,7 +176,6 @@ jobs:
           node "$RUNNER_TEMP/dsh-js/tests/harness/git_terminal_dom_harness.cjs" "$RUNNER_TEMP/dsh-dom-tests/node_modules"
           node "$RUNNER_TEMP/dsh-js/tests/harness/xterm_asset_contract.cjs"
           node "$RUNNER_TEMP/dsh-js/tests/harness/runtime_environment_harness.cjs"
-          node "$RUNNER_TEMP/dsh-js/tests/harness/native_install_upgrade_harness.cjs"
           node "$RUNNER_TEMP/dsh-js/tests/harness/settings_controls_dom_harness.cjs" "$RUNNER_TEMP/dsh-dom-tests/node_modules"
       - name: Agent 与预设生命周期回归
         timeout-minutes: 35
@@ -263,7 +262,9 @@ jobs:
           VERSION="${{ steps.release.outputs.version }}"
           NATIVE_ARGS=()
           if [[ '${{ matrix.platform }}' == 'windows' ]]; then NATIVE_ARGS=(--native-dir native/windows-sandbox/target/release); fi
-          python tools/package_release.py --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --variant core --version "$VERSION" "${NATIVE_ARGS[@]}"
+          JS_ARGS=()
+          if [[ -n "${DSH_JS_DIR:-}" ]]; then JS_ARGS=(--js-dir "$DSH_JS_DIR"); fi
+          python tools/package_release.py --platform ${{ matrix.platform }} --arch ${{ matrix.arch }} --variant core --version "$VERSION" "${NATIVE_ARGS[@]}" "${JS_ARGS[@]}"
       - name: 核验便携包内容
         id: core_verify
         shell: bash

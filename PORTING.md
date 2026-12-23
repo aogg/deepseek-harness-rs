@@ -27,7 +27,7 @@ alpha.13 的会话树删除、通用附件、Agent Teams、代理策略与 Respo
 
 ## 1. 规模与范围
 
-自动统计文件：`docs/porting/loc.json`（脚本 `docs/porting/count-loc.mjs`）。
+历史统计见 `docs/porting/loc.json`（原统计脚本已随 JS 资产迁出/归档到 deepseek-harness-rs-js `archive/count-loc.mjs`）。
 
 | 指标 | 数值 |
 | --- | ---: |

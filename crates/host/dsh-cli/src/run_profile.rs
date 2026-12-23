@@ -211,11 +211,9 @@ pub async fn run_profile_with_interrupt(
     match surface {
         ProfileSurface::Web => {
             let web = parse_web_launch(&request.args)?;
-            let js_root = dsh_host::js_bundle::resolve(
-                &web.js,
-                &request.home,
-                &|name| std::env::var(name).ok(),
-            )
+            let js_root = dsh_host::js_bundle::resolve(&web.js, &request.home, &|name| {
+                std::env::var(name).ok()
+            })
             .await
             .map_err(|error| format!("dsh: JS 资源解析失败: {error}"))?;
             let ctx = Context::root();
@@ -393,7 +391,10 @@ async fn run_headless(
         .and_then(|p| p.canonicalize())
         .map_err(|e| format!("dsh: headless cwd: {e}"))?;
     let ctx = Context::root();
-    let host = dsh_host::compose_persistent_host_at(&ctx, home, Some("headless"))?;
+    let js_root = dsh_host::resolve_configured_js_root(&home)
+        .await
+        .map_err(|error| format!("dsh: JS 资源解析失败: {error}"))?;
+    let host = dsh_host::compose_persistent_host_with_js(&ctx, home, Some("headless"), js_root)?;
     let companions = dsh_host::mount_companions(&host);
     let (host, ()) = own_host_result(host, companions).await?;
     let session_id = options.session_id.map(dsh_session::session_id);

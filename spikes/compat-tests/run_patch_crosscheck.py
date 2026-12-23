@@ -25,11 +25,24 @@ stdlib only.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FIXTURES = HERE / "fixtures"
+def _fixtures_dir():
+    override = os.environ.get("DSH_COMPAT_FIXTURES_DIR")
+    if override:
+        return Path(override)
+    js_dir = os.environ.get("DSH_JS_DIR")
+    if js_dir:
+        candidate = Path(js_dir) / "tests" / "compat-fixtures"
+        if candidate.is_dir():
+            return candidate
+    raise SystemExit("缺少兼容性测试 fixtures：请设置 DSH_COMPAT_FIXTURES_DIR，或把 DSH_JS_DIR 指向 deepseek-harness-rs-js（tests/compat-fixtures）")
+
+
+FIXTURES = _fixtures_dir()
 DATA = HERE.parent.parent / ".dsh" / "tmp" / "compat-data"
 RUST_BIN = HERE / "target" / "debug" / "patch_compose"
 INCLUDE_LIB = Path(

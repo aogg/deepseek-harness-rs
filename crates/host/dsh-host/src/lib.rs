@@ -42,8 +42,8 @@ mod free_probe;
 mod host_private_fs;
 mod hosted_search;
 mod image_generation;
-mod knowledge_base;
 pub mod js_bundle;
+mod knowledge_base;
 mod learning_bridge;
 mod memory_import;
 mod model_capabilities;
@@ -1989,7 +1989,10 @@ fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn canonical_host(raw: &str) -> Option<String> {
-    if let Some(inner) = raw.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+    if let Some(inner) = raw
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
         let address = inner.parse::<std::net::Ipv6Addr>().ok()?;
         return Some(format!("[{address}]"));
     }
@@ -2019,9 +2022,9 @@ fn canonical_host(raw: &str) -> Option<String> {
     let last = lower.rsplit('.').next().unwrap_or(&lower);
     let numeric_last = !last.is_empty()
         && (last.bytes().all(|byte| byte.is_ascii_digit())
-            || last
-                .strip_prefix("0x")
-                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_hexdigit())));
+            || last.strip_prefix("0x").is_some_and(|rest| {
+                !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }));
     if numeric_last {
         return None;
     }
@@ -2085,9 +2088,8 @@ impl TrustedHostAuthority {
     /// Parse one `--trusted-host` value, rejecting anything a URL parser
     /// would silently rewrite (paths, userinfo, zero-padded ports, ...).
     pub fn parse(entry: &str) -> Result<Self, String> {
-        let invalid = || {
-            format!("dsh: --trusted-host entry {entry:?} is not a bare host[:port] authority")
-        };
+        let invalid =
+            || format!("dsh: --trusted-host entry {entry:?} is not a bare host[:port] authority");
         let (host_raw, port_raw) = split_authority(entry).ok_or_else(invalid)?;
         let host = canonical_host(host_raw).ok_or_else(invalid)?;
         let port = match port_raw {
@@ -2595,6 +2597,43 @@ pub fn compose_persistent_host(ctx: &Context, profile: Option<&str>) -> Result<H
     compose_persistent_host_at(ctx, root, profile)
 }
 
+/// Compose a persistent Host with an explicit DSH home and an optional
+/// resolved `JS_ROOT`. `None` means this surface runs as a pure Rust backend
+/// without any JS assets.
+pub fn compose_persistent_host_with_js(
+    ctx: &Context,
+    root: impl Into<std::path::PathBuf>,
+    profile: Option<&str>,
+    js_root: Option<std::path::PathBuf>,
+) -> Result<HostSpine, String> {
+    compose_host_with_root(
+        ctx,
+        Some(root.into()),
+        profile,
+        BindHost::Loopback,
+        0,
+        js_root,
+        Vec::new(),
+    )
+}
+
+/// Resolve the DSH home the same way [`compose_persistent_host`] does.
+pub fn resolve_dsh_home() -> std::path::PathBuf {
+    dsh_home_paths::resolve_dsh_home(None, &|name| std::env::var(name).ok())
+}
+
+/// Resolve an optional `JS_ROOT` from environment / settings / executable
+/// adjacency for non-Web surfaces. Returns `Ok(None)` when nothing is
+/// configured.
+pub async fn resolve_configured_js_root(
+    home: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, String> {
+    js_bundle::resolve_optional(&js_bundle::JsSourceRequest::default(), home, &|name| {
+        std::env::var(name).ok()
+    })
+    .await
+}
+
 /// Compose a persistent Host at an explicitly selected DSH home.
 /// Embedded launchers use this instead of mutating the process environment.
 pub fn compose_persistent_host_at(
@@ -2602,7 +2641,15 @@ pub fn compose_persistent_host_at(
     root: impl Into<std::path::PathBuf>,
     profile: Option<&str>,
 ) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, Some(root.into()), profile, BindHost::Loopback, 0, None, Vec::new())
+    compose_host_with_root(
+        ctx,
+        Some(root.into()),
+        profile,
+        BindHost::Loopback,
+        0,
+        None,
+        Vec::new(),
+    )
 }
 
 /// Compose a persistent Host at an explicitly selected home and TCP port.
@@ -2721,11 +2768,14 @@ fn compose_host_in_fiber(
     js_root: Option<std::path::PathBuf>,
     trusted_hosts: Vec<TrustedHostAuthority>,
 ) -> Result<HostSpine, String> {
+    // A missing JS asset root no longer blocks Host composition: backend
+    // surfaces (HTTP API, sessions, LLM, Rust tools, headless/ACP/SDK) stay
+    // available while JS-dependent surfaces report their own explicit errors.
     let js_root = match js_root {
-        Some(root) => js_bundle::validate_root(&root)?,
+        Some(root) => Some(js_bundle::validate_root(&root)?),
         None => match js_bundle::default_js_root() {
-            Some(root) => js_bundle::validate_root(&root)?,
-            None => return Err(js_bundle::missing_js_error()),
+            Some(root) => Some(js_bundle::validate_root(&root)?),
+            None => None,
         },
     };
     // TEMP boot-mark instrumentation (removed before commit).
@@ -2733,7 +2783,11 @@ fn compose_host_in_fiber(
     macro_rules! __boot_mark {
         ($name:expr) => {{
             if std::env::var_os("DSH_BOOT_MARK").is_some() {
-                eprintln!("[boot-mark] +{}ms {}", __boot_t0.elapsed().as_millis(), $name);
+                eprintln!(
+                    "[boot-mark] +{}ms {}",
+                    __boot_t0.elapsed().as_millis(),
+                    $name
+                );
             }
         }};
     }
@@ -2907,12 +2961,13 @@ fn compose_host_in_fiber(
             workspace_root: None,
         },
     );
+    let runtime_js_dir = js_root.as_ref().map(|root| root.join("runtime-js"));
     let _code_runtime = dsh_code_runtime_node::NodeCodeRuntime::install(
         ctx,
         dsh_code_runtime_node::Config {
             require_os_sandbox: true,
             node_command: runtime_paths.node_command(),
-            runner_directory: Some(runtime_paths.paths["environmentDirectory"].clone()),
+            runtime_script: runtime_js_dir.as_ref().map(|dir| dir.join("runner.cjs")),
             ..Default::default()
         },
     )
@@ -4370,6 +4425,7 @@ fn compose_host_in_fiber(
                                     timeout_ms.min(15000),
                                 ),
                                 action_timeout: std::time::Duration::from_millis(timeout_ms),
+                                runtime_assets_dir: runtime_js_dir.clone(),
                                 ..Default::default()
                             },
                         )
@@ -4459,6 +4515,7 @@ fn compose_host_in_fiber(
         dsh_tool_computer_use_command::install_js(
             ctx,
             node,
+            runtime_js_dir.clone(),
             runtime_paths.paths["environmentDirectory"].join("computer-use-js"),
         )
         .map_err(|error| format!("computer-use-js: {error}"))?;
@@ -4928,8 +4985,15 @@ fn compose_host_in_fiber(
     );
     if let Some(profile) = profile {
         let profile_dir = data_root.join("profiles").join(profile);
-        if let Err(error) = client_plugins::materialize_bundled(&profile_dir, &js_root.join("plugins")) {
-            eprintln!("dsh: optional plugin profile retained without refresh: {error}");
+        match js_root.as_ref() {
+            Some(js_root) => {
+                if let Err(error) =
+                    client_plugins::materialize_bundled(&profile_dir, &js_root.join("plugins"))
+                {
+                    eprintln!("dsh: optional plugin profile retained without refresh: {error}");
+                }
+            }
+            None => eprintln!("dsh: 未配置 JS 资源（--js-dir/DSH_JS_DIR），跳过内置客户端插件物化"),
         }
         for plugin in client_plugins::discover(&profile_dir)? {
             if !matches!(
@@ -5249,9 +5313,9 @@ fn compose_host_in_fiber(
         handler: Arc::new(move |request, socket| {
             let api = mux_api.clone();
             let trust = mux_trust.clone();
-            Box::pin(async move {
-                pump_websocket_downlink(request, socket, api, &trust, false).await
-            })
+            Box::pin(
+                async move { pump_websocket_downlink(request, socket, api, &trust, false).await },
+            )
         }),
     });
     let host_api = api_proxy.clone();
@@ -5261,9 +5325,9 @@ fn compose_host_in_fiber(
         handler: Arc::new(move |request, socket| {
             let api = host_api.clone();
             let trust = host_trust.clone();
-            Box::pin(async move {
-                pump_websocket_downlink(request, socket, api, &trust, true).await
-            })
+            Box::pin(
+                async move { pump_websocket_downlink(request, socket, api, &trust, true).await },
+            )
         }),
     });
     artifacts::register(
@@ -5276,21 +5340,8 @@ fn compose_host_in_fiber(
         trust.clone(),
     );
     // The SPA dist server claims the fallback seat.
-    let dist_index = js_root
-        .join("web/dist/index.html")
-        .to_string_lossy()
-        .into_owned();
-    let _ = apply_frontend_static(ctx, FrontendConfig { dist_index })
-        .map_err(|error| format!("frontend-static: {error}"))?;
-    __boot_mark!("spa-fallback:registered");
-    let manifest_path = js_root.join("web/dist/plugins/manifest.json");
-    let manifest_text = std::fs::read_to_string(&manifest_path)
-        .map_err(|error| format!("读取 JS 插件清单失败 {}: {error}", manifest_path.display()))?;
-    let mut boot_payload: serde_json::Value =
-        serde_json::from_str(&manifest_text).expect("web plugin manifest");
-    let object = boot_payload
-        .as_object_mut()
-        .expect("web plugin manifest must be an object");
+    let mut boot_payload = serde_json::Value::Null;
+    let frontend_loaded = js_root.is_some();
     let variant = std::fs::read(packaged_resource("PACKAGE.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -5303,19 +5354,39 @@ fn compose_host_in_fiber(
             }
             .into()
         });
-    object.insert("variant".into(), serde_json::json!(variant));
-    // Skins are retired: the theme plugin offers light and dark only.
-    object.insert("noSkin".to_string(), serde_json::Value::Bool(true));
-    object.insert("apiBase".to_string(), serde_json::json!("/api"));
-    object.insert(
-        "provider".to_string(),
-        serde_json::json!("deepseek-official"),
-    );
-    object.insert("model".to_string(), serde_json::json!("deepseek-flash"));
-    let _external_client_plugin_routes = if let Some(profile) = profile {
-        let profile_dir = data_root.join("profiles").join(profile);
-        client_plugins::compose(&web_server, &mut boot_payload, &profile_dir)?
+    let _external_client_plugin_routes = if let Some(js_root) = js_root.as_ref() {
+        let dist_index = js_root
+            .join("web/dist/index.html")
+            .to_string_lossy()
+            .into_owned();
+        let _ = apply_frontend_static(ctx, FrontendConfig { dist_index })
+            .map_err(|error| format!("frontend-static: {error}"))?;
+        __boot_mark!("spa-fallback:registered");
+        let manifest_path = js_root.join("web/dist/plugins/manifest.json");
+        let manifest_text = std::fs::read_to_string(&manifest_path).map_err(|error| {
+            format!("读取 JS 插件清单失败 {}: {error}", manifest_path.display())
+        })?;
+        boot_payload = serde_json::from_str(&manifest_text).expect("web plugin manifest");
+        let object = boot_payload
+            .as_object_mut()
+            .expect("web plugin manifest must be an object");
+        object.insert("variant".into(), serde_json::json!(variant));
+        // Skins are retired: the theme plugin offers light and dark only.
+        object.insert("noSkin".to_string(), serde_json::Value::Bool(true));
+        object.insert("apiBase".to_string(), serde_json::json!("/api"));
+        object.insert(
+            "provider".to_string(),
+            serde_json::json!("deepseek-official"),
+        );
+        object.insert("model".to_string(), serde_json::json!("deepseek-flash"));
+        if let Some(profile) = profile {
+            let profile_dir = data_root.join("profiles").join(profile);
+            client_plugins::compose(&web_server, &mut boot_payload, &profile_dir)?
+        } else {
+            Vec::new()
+        }
     } else {
+        eprintln!("dsh: 未配置 JS 资源（--js-dir/DSH_JS_DIR），Web 界面不可用；后端 API 正常提供");
         Vec::new()
     };
     let provider_auth_route = account_auth.register(&web_server);
@@ -5332,19 +5403,21 @@ fn compose_host_in_fiber(
     )?;
     let code_index = dsh_code_graph::BackgroundIndex::new();
     code_intelligence::install(ctx, tools.clone(), code_index.clone())?;
-    let boot_profile = profile.map(|profile| data_root.join("profiles").join(profile));
-    let _ = web_server.tap_index(Arc::new(move |html| {
-        let mut payload = boot_payload.clone();
-        if let Some(profile) = boot_profile.as_ref() {
-            let disabled = client_plugins::disabled_plugins(profile);
-            client_plugins::apply_enabled_graph(&mut payload, &disabled);
-        }
-        let boot_script = format!(
-            "<script>window.__DSH_BOOT__={};</script>",
-            serde_json::to_string(&payload).expect("web boot payload")
-        );
-        html.replacen("</head>", &format!("{boot_script}</head>"), 1)
-    }));
+    if frontend_loaded {
+        let boot_profile = profile.map(|profile| data_root.join("profiles").join(profile));
+        let _ = web_server.tap_index(Arc::new(move |html| {
+            let mut payload = boot_payload.clone();
+            if let Some(profile) = boot_profile.as_ref() {
+                let disabled = client_plugins::disabled_plugins(profile);
+                client_plugins::apply_enabled_graph(&mut payload, &disabled);
+            }
+            let boot_script = format!(
+                "<script>window.__DSH_BOOT__={};</script>",
+                serde_json::to_string(&payload).expect("web boot payload")
+            );
+            html.replacen("</head>", &format!("{boot_script}</head>"), 1)
+        }));
+    }
     // Local desktop users keep the OS chooser; remote and headless users use
     // the browser chooser so a dialog is never stranded on another display.
     let picker_facts = dsh_host_directory_picker_auto::DirectoryPickerHostFacts {
@@ -5503,12 +5576,8 @@ fn compose_host_in_fiber(
         turn_changes,
         trust.clone(),
     );
-    let agent_team_route = agent_team_http::register(
-        &web_server,
-        agent_teams,
-        api_proxy.clone(),
-        trust.clone(),
-    );
+    let agent_team_route =
+        agent_team_http::register(&web_server, agent_teams, api_proxy.clone(), trust.clone());
     let computer_permissions_route = computer_permissions.register(&web_server, trust.clone());
     let computer_use_route = computer_use_http::register(
         &web_server,
@@ -5766,7 +5835,10 @@ pub fn mount_companions(spine: &HostSpine) -> Result<(), String> {
     let mount = futures::executor::block_on(fiber.settle())
         .map_err(|error| format!("host companions: {}", error.message()));
     if std::env::var_os("DSH_BOOT_MARK").is_some() {
-        eprintln!("[boot-mark] +companions settle {}ms", began.elapsed().as_millis());
+        eprintln!(
+            "[boot-mark] +companions settle {}ms",
+            began.elapsed().as_millis()
+        );
     }
     mount
 }
@@ -5954,9 +6026,16 @@ mod remote_bind_policy_tests {
     #[test]
     fn trusted_host_is_accepted_beyond_loopback_only() {
         let policy = trusted_policy(&["app.example"]);
-        let trusted = headers("app.example", Some("https://app.example"), Some("same-origin"));
+        let trusted = headers(
+            "app.example",
+            Some("https://app.example"),
+            Some("same-origin"),
+        );
         assert!(trusted_web_headers(&trusted, &policy));
-        assert!(!trusted_web_headers(&trusted, &WebTrustPolicy::loopback_only()));
+        assert!(!trusted_web_headers(
+            &trusted,
+            &WebTrustPolicy::loopback_only()
+        ));
 
         let untrusted = headers(
             "attacker.example",
@@ -6008,7 +6087,12 @@ mod remote_bind_policy_tests {
 
     #[test]
     fn trusted_host_entries_are_validated_as_bare_authorities() {
-        for valid in ["app.example", "APP.Example:3080", "127.0.0.1:8080", "[::1]:3080"] {
+        for valid in [
+            "app.example",
+            "APP.Example:3080",
+            "127.0.0.1:8080",
+            "[::1]:3080",
+        ] {
             assert!(TrustedHostAuthority::parse(valid).is_ok(), "{valid}");
         }
         for invalid in [
@@ -6031,11 +6115,19 @@ mod remote_bind_policy_tests {
     fn trusted_host_preserves_cross_site_and_origin_fences() {
         let policy = trusted_policy(&["app.example"]);
         assert!(!trusted_web_headers(
-            &headers("app.example", Some("https://app.example"), Some("cross-site")),
+            &headers(
+                "app.example",
+                Some("https://app.example"),
+                Some("cross-site")
+            ),
             &policy
         ));
         assert!(!trusted_web_headers(
-            &headers("app.example", Some("https://attacker.example"), Some("same-origin")),
+            &headers(
+                "app.example",
+                Some("https://attacker.example"),
+                Some("same-origin")
+            ),
             &policy
         ));
     }

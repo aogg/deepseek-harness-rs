@@ -9,6 +9,10 @@
 //!   web/dist/plugins/manifest.json
 //!   web/dist/plugins/*.js
 //!   plugins/<pkg>/package.json
+//!   runtime-js/runner.cjs
+//!   runtime-js/computer-js.cjs
+//!   runtime-js/acorn.cjs
+//!   runtime-js/browser-video.js
 //! ```
 //!
 //! Resolution order (first configured layer wins):
@@ -47,7 +51,9 @@ enum JsLocation {
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
-    value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn layer_location(
@@ -175,9 +181,14 @@ fn verify_bundle_manifest(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("读取 bundle manifest 失败 {}: {error}", path.display()))?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("解析 bundle manifest 失败 {}: {error}", path.display()))?;
-    if let Some(schema) = value.get("schemaVersion").and_then(serde_json::Value::as_u64) {
+    if let Some(schema) = value
+        .get("schemaVersion")
+        .and_then(serde_json::Value::as_u64)
+    {
         if schema != 1 {
-            return Err(format!("不支持的 JS bundle manifest schemaVersion: {schema}"));
+            return Err(format!(
+                "不支持的 JS bundle manifest schemaVersion: {schema}"
+            ));
         }
     }
     let Some(files) = value.get("files").and_then(serde_json::Value::as_object) else {
@@ -228,9 +239,26 @@ pub fn validate_root(root: &Path) -> Result<PathBuf, String> {
             canonical.display()
         ));
     }
+    for relative in RUNTIME_JS_REQUIRED {
+        let script = canonical.join(relative);
+        if !script.is_file() {
+            return Err(format!(
+                "JS 根目录 {} 缺少 {relative}（runtime-js 应由 deepseek-harness-rs-js 提供；旧版 JS 目录请更新到含 runtime-js/ 的版本）",
+                canonical.display()
+            ));
+        }
+    }
     verify_bundle_manifest(&canonical)?;
     Ok(canonical)
 }
+
+/// Runtime kernel scripts owned by the JS asset repository (`runtime-js/`).
+pub const RUNTIME_JS_REQUIRED: [&str; 4] = [
+    "runtime-js/runner.cjs",
+    "runtime-js/computer-js.cjs",
+    "runtime-js/acorn.cjs",
+    "runtime-js/browser-video.js",
+];
 
 fn missing_js_message() -> String {
     "未配置 JS 资源（Web 前端与内置插件）。请指定以下任一方式:\n  \
@@ -260,14 +288,52 @@ pub fn default_js_root() -> Option<PathBuf> {
     }
     #[cfg(debug_assertions)]
     {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/js-root");
-        if fixture.join("web/dist/index.html").is_file()
-            && fixture.join("web/dist/plugins/manifest.json").is_file()
-        {
-            return Some(fixture);
+        if let Some(root) = debug_fixture_js_root() {
+            return Some(root);
         }
     }
     None
+}
+
+/// Debug/test-only JS root. This repository tracks no JavaScript, while the
+/// bundled fixture only carries the minimal HTML/manifest shell. The missing
+/// `runtime-js/` scripts are materialized as placeholders in a temp directory
+/// so Host composition tests can validate a root; real runtime scripts are
+/// always supplied by the JS asset repository (`DSH_JS_DIR` / `--js-dir`).
+#[cfg(debug_assertions)]
+fn debug_fixture_js_root() -> Option<PathBuf> {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/js-root");
+    if !(fixture.join("web/dist/index.html").is_file()
+        && fixture.join("web/dist/plugins/manifest.json").is_file())
+    {
+        return None;
+    }
+    let temp = std::env::temp_dir().join(format!(
+        "dsh-host-js-root-fixture-{:x}",
+        Sha256::digest(fixture.to_string_lossy().as_bytes())[..8]
+            .iter()
+            .fold(0u64, |acc, byte| (acc << 8) | u64::from(*byte))
+    ));
+    let target = temp.join("web/dist/plugins");
+    std::fs::create_dir_all(&target).ok()?;
+    std::fs::create_dir_all(temp.join("runtime-js")).ok()?;
+    for relative in ["web/dist/index.html", "web/dist/plugins/manifest.json"] {
+        let destination = temp.join(relative);
+        if !destination.is_file() {
+            std::fs::copy(fixture.join(relative), &destination).ok()?;
+        }
+    }
+    for relative in RUNTIME_JS_REQUIRED {
+        let destination = temp.join(relative);
+        if !destination.is_file() {
+            std::fs::write(
+                &destination,
+                "// placeholder for debug/test Host composition; real script lives in deepseek-harness-rs-js runtime-js/\n",
+            )
+            .ok()?;
+        }
+    }
+    Some(temp)
 }
 
 fn allowed_url(url: &reqwest::Url) -> Result<(), String> {
@@ -358,18 +424,23 @@ fn unpack_bundle(bytes: &[u8], dest: &Path) -> Result<(), String> {
             _ => single_root = false,
         }
     }
-    let strip = single_root.then(|| wrapper.clone()).flatten().filter(|name| {
-        let text = name.to_string_lossy();
-        text.starts_with("dsh-js-bundle")
-            || collected
-                .iter()
-                .any(|(path, _)| path == &Path::new(name).join("manifest.json"))
-    });
+    let strip = single_root
+        .then(|| wrapper.clone())
+        .flatten()
+        .filter(|name| {
+            let text = name.to_string_lossy();
+            text.starts_with("dsh-js-bundle")
+                || collected
+                    .iter()
+                    .any(|(path, _)| path == &Path::new(name).join("manifest.json"))
+        });
 
     let mut seen_files = 0usize;
     for (path, data) in collected {
         let relative: PathBuf = match (&strip, path.components().next()) {
-            (Some(strip_name), Some(Component::Normal(first))) if first == strip_name.as_os_str() => {
+            (Some(strip_name), Some(Component::Normal(first)))
+                if first == strip_name.as_os_str() =>
+            {
                 path.components()
                     .skip(1)
                     .filter_map(|component| match component {
@@ -386,8 +457,9 @@ fn unpack_bundle(bytes: &[u8], dest: &Path) -> Result<(), String> {
         let target = dest.join(&relative);
         match data {
             None => {
-                std::fs::create_dir_all(&target)
-                    .map_err(|error| format!("创建 bundle 目录 {} 失败: {error}", target.display()))?;
+                std::fs::create_dir_all(&target).map_err(|error| {
+                    format!("创建 bundle 目录 {} 失败: {error}", target.display())
+                })?;
             }
             Some(bytes) => {
                 if let Some(parent) = target.parent() {
@@ -395,8 +467,9 @@ fn unpack_bundle(bytes: &[u8], dest: &Path) -> Result<(), String> {
                         format!("创建 bundle 目录 {} 失败: {error}", parent.display())
                     })?;
                 }
-                std::fs::write(&target, bytes)
-                    .map_err(|error| format!("写入 bundle 文件 {} 失败: {error}", target.display()))?;
+                std::fs::write(&target, bytes).map_err(|error| {
+                    format!("写入 bundle 文件 {} 失败: {error}", target.display())
+                })?;
                 seen_files += 1;
             }
         }
@@ -408,7 +481,8 @@ fn unpack_bundle(bytes: &[u8], dest: &Path) -> Result<(), String> {
 }
 
 async fn fetch_bundle(url: &str, sha256: Option<&str>, home: &Path) -> Result<PathBuf, String> {
-    let parsed = reqwest::Url::parse(url).map_err(|error| format!("JS bundle 地址无效: {error}"))?;
+    let parsed =
+        reqwest::Url::parse(url).map_err(|error| format!("JS bundle 地址无效: {error}"))?;
     allowed_url(&parsed)?;
     let expected_sha = match sha256 {
         Some(value) => {
@@ -421,8 +495,12 @@ async fn fetch_bundle(url: &str, sha256: Option<&str>, home: &Path) -> Result<Pa
         None => None,
     };
     let cache_root = home.join("cache").join("js-bundles");
-    std::fs::create_dir_all(&cache_root)
-        .map_err(|error| format!("创建 JS bundle 缓存目录 {} 失败: {error}", cache_root.display()))?;
+    std::fs::create_dir_all(&cache_root).map_err(|error| {
+        format!(
+            "创建 JS bundle 缓存目录 {} 失败: {error}",
+            cache_root.display()
+        )
+    })?;
     let key = match &expected_sha {
         Some(sha) => sha.clone(),
         None => sha256_hex(url.as_bytes()),
@@ -444,7 +522,10 @@ async fn fetch_bundle(url: &str, sha256: Option<&str>, home: &Path) -> Result<Pa
         .await
         .map_err(|error| format!("下载 JS bundle 失败 {url}: {error}"))?;
     if !response.status().is_success() {
-        return Err(format!("下载 JS bundle 失败 {url}: HTTP {}", response.status()));
+        return Err(format!(
+            "下载 JS bundle 失败 {url}: HTTP {}",
+            response.status()
+        ));
     }
     if let Some(length) = response.content_length() {
         if length > MAX_BUNDLE_BYTES {
@@ -468,8 +549,7 @@ async fn fetch_bundle(url: &str, sha256: Option<&str>, home: &Path) -> Result<Pa
     }
 
     let temp = cache_root.join(format!(".unpack-{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&temp)
-        .map_err(|error| format!("创建临时解压目录失败: {error}"))?;
+    std::fs::create_dir_all(&temp).map_err(|error| format!("创建临时解压目录失败: {error}"))?;
     let unpack_result = unpack_bundle(&bytes, &temp).and_then(|_| validate_root(&temp));
     match unpack_result {
         Ok(_) => {}
@@ -506,14 +586,27 @@ pub async fn resolve(
     home: &Path,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<PathBuf, String> {
+    resolve_optional(cli, home, env)
+        .await?
+        .ok_or_else(missing_js_message)
+}
+
+/// Like [`resolve`], but returns `Ok(None)` when no JS source is configured
+/// at all. Non-Web surfaces (headless/ACP/SDK/dsh-host) use this to keep
+/// running as a pure Rust backend without any JS assets.
+pub async fn resolve_optional(
+    cli: &JsSourceRequest,
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<PathBuf>, String> {
     match select_location(cli, home, env)? {
-        Some(JsLocation::Dir(dir)) => validate_root(&dir),
+        Some(JsLocation::Dir(dir)) => validate_root(&dir).map(Some),
         Some(JsLocation::Url { url, sha256 }) => {
-            fetch_bundle(&url, sha256.as_deref(), home).await
+            fetch_bundle(&url, sha256.as_deref(), home).await.map(Some)
         }
         None => match default_js_root() {
-            Some(root) => validate_root(&root),
-            None => Err(missing_js_message()),
+            Some(root) => validate_root(&root).map(Some),
+            None => Ok(None),
         },
     }
 }
@@ -536,6 +629,10 @@ mod tests {
             r#"{"rev":"test","entries":[]}"#,
         )
         .unwrap();
+        std::fs::create_dir_all(root.join("runtime-js")).unwrap();
+        for relative in RUNTIME_JS_REQUIRED {
+            std::fs::write(root.join(relative), "// fixture runtime script").unwrap();
+        }
         root
     }
 
@@ -583,7 +680,10 @@ mod tests {
         let selected = select_location(&JsSourceRequest::default(), &home, &no_env)
             .unwrap()
             .unwrap();
-        assert_eq!(selected, JsLocation::Dir(PathBuf::from("/tmp/from-settings")));
+        assert_eq!(
+            selected,
+            JsLocation::Dir(PathBuf::from("/tmp/from-settings"))
+        );
         let env_selected = select_location(&JsSourceRequest::default(), &home, &|key| {
             (key == "DSH_JS_URL").then(|| "https://example.com/b.tar.gz".to_string())
         })
@@ -614,7 +714,8 @@ mod tests {
     fn format_b_wrapper_is_stripped_and_extra_root_kept() {
         let root = fixture_root();
         let index_sha = sha256_hex(b"<html>ok</html>");
-        let manifest = format!(r#"{{"schemaVersion":1,"files":{{"web/dist/index.html":"{index_sha}"}}}}"#);
+        let manifest =
+            format!(r#"{{"schemaVersion":1,"files":{{"web/dist/index.html":"{index_sha}"}}}}"#);
         let mut tar_bytes = Vec::new();
         {
             let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -633,6 +734,12 @@ mod tests {
                 b"{\"rev\":\"test\",\"entries\":[]}",
             );
             append("dsh-js-bundle-v9/plugins/.keep", b"");
+            for relative in RUNTIME_JS_REQUIRED {
+                append(
+                    &format!("dsh-js-bundle-v9/{relative}"),
+                    b"// bundle runtime script",
+                );
+            }
             tar_bytes.extend(builder.into_inner().unwrap().finish().unwrap());
         }
         let dest = root.join("unpacked");

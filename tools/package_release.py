@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import hashlib
 import json
 import pathlib
@@ -90,6 +91,27 @@ def extract_js_bundle(bundle: pathlib.Path, stage: pathlib.Path) -> None:
         raise ValueError("JS bundle did not provide web/dist/index.html")
 
 
+def stage_js_dir(js_dir: pathlib.Path, stage: pathlib.Path) -> None:
+    """Stage a local deepseek-harness-rs-js checkout verbatim into the package root."""
+    if not (js_dir / "web" / "dist" / "index.html").is_file():
+        raise ValueError(f"JS directory is missing web/dist/index.html: {js_dir}")
+    for relative in ("web/dist", "plugins", "runtime-js", "installer"):
+        source = js_dir / relative
+        if not source.is_dir():
+            raise ValueError(f"JS directory is missing {relative}: {js_dir}")
+        destination = stage / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(source, destination, dirs_exist_ok=True, symlinks=False)
+    for required in (
+        "runtime-js/runner.cjs",
+        "runtime-js/computer-js.cjs",
+        "runtime-js/acorn.cjs",
+        "runtime-js/browser-video.js",
+    ):
+        if not (stage / required).is_file():
+            raise ValueError(f"JS directory did not provide {required}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--platform", choices=["windows", "linux", "macos"], required=True)
@@ -100,7 +122,12 @@ def main() -> None:
     parser.add_argument("--native-dir", type=pathlib.Path)
     parser.add_argument("--output-dir", type=pathlib.Path, default=ROOT / "dist")
     parser.add_argument("--js-bundle", type=pathlib.Path, help="optional dsh-js bundle tar.gz (format B, one top-level directory) extracted into the package root")
+    parser.add_argument("--js-dir", type=pathlib.Path, help="local deepseek-harness-rs-js checkout staged in place (mutually exclusive with --js-bundle); falls back to $DSH_JS_DIR when neither flag is given")
     args = parser.parse_args()
+    if args.js_bundle is not None and args.js_dir is not None:
+        raise SystemExit("--js-bundle and --js-dir are mutually exclusive")
+    if args.js_dir is None and args.js_bundle is None and os.environ.get("DSH_JS_DIR"):
+        args.js_dir = pathlib.Path(os.environ["DSH_JS_DIR"])
     arch = validated_release_component("arch", args.arch)
     version = validated_release_component("version", args.version)
 
@@ -126,6 +153,7 @@ def main() -> None:
     shutil.copy2(core_source, stage / core_output)
     shutil.copy2(launcher_source, stage / launcher_output)
     shutil.copy2(remote_source, stage / remote_source.name)
+    native_hashes = None
     if args.platform == "windows":
         native_source = args.native_dir.resolve() if args.native_dir else target / "native-windows-sandbox" / "release"
         verify_native_directory(ROOT, native_source)
@@ -140,8 +168,6 @@ def main() -> None:
         shutil.copy2(ROOT / "native" / "windows-sandbox" / "UPSTREAM.json", native_stage / "UPSTREAM.json")
         shutil.copy2(native_source / IDENTITY_FILE, native_stage / IDENTITY_FILE)
         native_hashes={name:hashlib.sha256((native_stage/name).read_bytes()).hexdigest() for name in ("dsh-windows-native.exe","dsh-command-runner.exe","dsh-windows-sandbox-setup.exe")}
-        migration=(ROOT/'tools/native_install_upgrade.cjs').read_text(encoding='utf-8').replace('__DSH_NATIVE_EXPECTED_HASHES__',json.dumps(native_hashes))
-        (stage/'runtime/native-install-upgrade.cjs').write_text(migration,encoding='utf-8')
         for controller in ("dsh-desktop-controller", "dsh-uu-controller"):
             controller_source = target / "release" / f"{controller}.exe"
             if not controller_source.is_file():
@@ -161,6 +187,17 @@ def main() -> None:
     copy_tree(ROOT / "config" / "agent-presets", stage / "config" / "agent-presets")
     if args.js_bundle is not None:
         extract_js_bundle(args.js_bundle.resolve(), stage)
+    elif args.js_dir is not None:
+        stage_js_dir(args.js_dir.resolve(), stage)
+    if args.platform == "windows":
+        migration_source = None
+        for candidate in (stage / "installer" / "native-install-upgrade.cjs",):
+            if candidate.is_file():
+                migration_source = candidate
+        if migration_source is None:
+            raise SystemExit("missing installer/native-install-upgrade.cjs: pass --js-bundle or --js-dir (or set DSH_JS_DIR) pointing at deepseek-harness-rs-js")
+        migration = migration_source.read_text(encoding="utf-8").replace("__DSH_NATIVE_EXPECTED_HASHES__", json.dumps(native_hashes))
+        (stage / "runtime/native-install-upgrade.cjs").write_text(migration, encoding="utf-8")
     (stage / "docs").mkdir(exist_ok=True)
     shutil.copy2(ROOT / "docs" / "storage-compatibility.md", stage / "docs" / "storage-compatibility.md")
     shutil.copy2(ROOT / "docs" / "protocol-matrix.md", stage / "docs" / "protocol-matrix.md")

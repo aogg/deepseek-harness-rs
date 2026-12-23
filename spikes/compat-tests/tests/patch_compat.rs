@@ -10,24 +10,33 @@
 //!
 //! 角色纪律：断言失败信息必须包含被断言表达式的变量。
 
-use std::path::Path;
-
 use dsh_app_boot::plugin_profile;
 use dsh_app_boot::{compose_entries, load_patch_file, load_profile, ProfileLayer};
 use serde_json::{json, Value};
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
+/// Official fixture inputs live in the JS asset repository
+/// (`tests/compat-fixtures`). Resolve at runtime; fail loudly when absent.
+fn fixtures_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("DSH_COMPAT_FIXTURES_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(js) = std::env::var_os("DSH_JS_DIR") {
+        let candidate = std::path::PathBuf::from(js).join("tests/compat-fixtures");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    panic!("缺少兼容性测试 fixtures：请设置 DSH_COMPAT_FIXTURES_DIR，或把 DSH_JS_DIR 指向 deepseek-harness-rs-js（fixtures 位于 tests/compat-fixtures）");
+}
 
 fn patch_fixture(name: &str) -> Vec<dsh_app_boot::PatchOptions> {
-    let path = Path::new(FIXTURES)
-        .join("official-repo/patches")
-        .join(name);
+    let path = fixtures_dir().join("official-repo/patches").join(name);
     load_patch_file(&path)
         .unwrap_or_else(|error| panic!("load_patch_file({}) failed: {error}", path.display()))
 }
 
 fn npm_patch_fixture(name: &str) -> Vec<dsh_app_boot::PatchOptions> {
-    let path = Path::new(FIXTURES).join("official-npm/patches").join(name);
+    let path = fixtures_dir().join("official-npm/patches").join(name);
     load_patch_file(&path)
         .unwrap_or_else(|error| panic!("load_patch_file({}) failed: {error}", path.display()))
 }
@@ -359,12 +368,12 @@ fn profile_load_resolves_official_bundle_layer_and_user_patch() {
     let bundle_dir = home.join("bundles").join("base");
     std::fs::create_dir_all(&bundle_dir).unwrap();
     std::fs::copy(
-        Path::new(FIXTURES).join("official-repo/package-json/alpha4-base-bundle.json"),
+        fixtures_dir().join("official-repo/package-json/alpha4-base-bundle.json"),
         bundle_dir.join("package.json"),
     )
     .expect("copy official base bundle manifest");
     std::fs::copy(
-        Path::new(FIXTURES).join("official-repo/patches/alpha4-base.cordis.patch.yml"),
+        fixtures_dir().join("official-repo/patches/alpha4-base.cordis.patch.yml"),
         bundle_dir.join("cordis.patch.yml"),
     )
     .expect("copy official base patch");

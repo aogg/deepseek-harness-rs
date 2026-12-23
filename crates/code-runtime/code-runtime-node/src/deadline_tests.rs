@@ -162,7 +162,14 @@ async fn run_deadline_eof(cancellation: Cancellation, expected: CodeRunFailureKi
     let events = Arc::new(Events::default());
     let ctx = Context::root();
     ctx.register_service(Arc::new(Subprocess(events.clone())) as Arc<dyn SubprocessRuntime>);
-    let runtime = NodeCodeRuntime::install(&ctx, Config::default()).unwrap();
+    let runtime = NodeCodeRuntime::install(
+        &ctx,
+        Config {
+            runtime_script: Some(std::path::PathBuf::from("fixture-js/runtime-js/runner.cjs")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let stopped = Arc::new(AtomicBool::new(false));
     match cancellation {
         Cancellation::None => {}

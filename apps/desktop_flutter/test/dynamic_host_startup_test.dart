@@ -26,6 +26,21 @@ String nodeExecutable() {
   throw StateError('The fixed CI Node runtime must be on PATH.');
 }
 
+/// The fake-dsh fixture lives in the standalone JS asset repository.
+String dynamicHostFixturePath() {
+  final root = Platform.environment['DSH_JS_DIR'];
+  if (root == null || root.isEmpty) {
+    throw StateError(
+      'DSH_JS_DIR must point at deepseek-harness-rs-js (provides tests/flutter/dynamic_host_fixture.cjs).',
+    );
+  }
+  final fixture = File(p.join(root, 'tests', 'flutter', 'dynamic_host_fixture.cjs'));
+  if (!fixture.existsSync()) {
+    throw StateError('Missing fixture ${fixture.path} under DSH_JS_DIR.');
+  }
+  return fixture.absolute.path;
+}
+
 String dartExecutable() {
   final name = Platform.isWindows ? 'dart.exe' : 'dart';
   var directory = File(Platform.resolvedExecutable).parent.path;
@@ -75,10 +90,10 @@ class HostFixture {
       final readyPath = arguments[arguments.indexOf('--ready-file') + 1];
       expect(await File(readyPath).exists(), isFalse);
       readinessPaths.add(readyPath);
-      final fixture = File('test/fixtures/dynamic_host_fixture.cjs').absolute;
+      final fixture = dynamicHostFixturePath();
       final process = await Process.start(
         executable,
-        [fixture.path, mode, directory.path, '$fakePid', ...arguments],
+        [fixture, mode, directory.path, '$fakePid', ...arguments],
         workingDirectory: directory.path,
         runInShell: false,
       );
@@ -348,7 +363,7 @@ void main() {
         [
           File('test/fixtures/host_parent_exit.dart').absolute.path,
           nodeExecutable(),
-          File('test/fixtures/dynamic_host_fixture.cjs').absolute.path,
+          dynamicHostFixturePath(),
           directory.path, ready.path, p.join(directory.path, 'child.log'),
         ],
         runInShell: false,

@@ -9,8 +9,6 @@
 //!
 //! 角色纪律：断言失败信息必须包含被断言表达式的变量。
 
-use std::path::Path;
-
 use dsh_app_boot::plugin_compatibility::{
     evaluate_plugin_compatibility, is_exact_plugin_version, plugin_compatibility_warning,
     runtime_version_of, PluginCompatibility,
@@ -21,17 +19,30 @@ use dsh_app_boot::profile_compatibility::{
 };
 use serde_json::{json, Value};
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures");
+/// Official fixture inputs live in the JS asset repository
+/// (`tests/compat-fixtures`). Resolve at runtime; fail loudly when absent.
+fn fixtures_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("DSH_COMPAT_FIXTURES_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    if let Some(js) = std::env::var_os("DSH_JS_DIR") {
+        let candidate = std::path::PathBuf::from(js).join("tests/compat-fixtures");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    panic!("缺少兼容性测试 fixtures：请设置 DSH_COMPAT_FIXTURES_DIR，或把 DSH_JS_DIR 指向 deepseek-harness-rs-js（fixtures 位于 tests/compat-fixtures）");
+}
 
 fn official_repo_manifest(name: &str) -> Value {
-    let path = Path::new(FIXTURES).join("official-repo/package-json").join(name);
+    let path = fixtures_dir().join("official-repo/package-json").join(name);
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read official fixture {}: {error}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
 }
 
 fn official_npm_manifest(name: &str) -> Value {
-    let path = Path::new(FIXTURES).join("official-npm/package-json").join(name);
+    let path = fixtures_dir().join("official-npm/package-json").join(name);
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read official fixture {}: {error}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
