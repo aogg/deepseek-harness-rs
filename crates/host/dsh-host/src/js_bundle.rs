@@ -273,9 +273,21 @@ pub fn missing_js_error() -> String {
     missing_js_message()
 }
 
-/// Default `JS_ROOT`: executable-adjacent legacy layout, then (debug builds)
-/// the test fixture shipped with `dsh-host`.
+/// Default `JS_ROOT`: the `DSH_JS_DIR` environment variable (the same source
+/// [`resolve_optional`] honors), then the executable-adjacent legacy layout,
+/// then (debug builds) the test fixture shipped with `dsh-host`.
+///
+/// Directory locations are validated by the caller; a configured but broken
+/// `DSH_JS_DIR` surfaces its own error there instead of silently falling back.
 pub fn default_js_root() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DSH_JS_DIR") {
+        let dir = PathBuf::from(dir);
+        if dir.join("web/dist/index.html").is_file()
+            && dir.join("web/dist/plugins/manifest.json").is_file()
+        {
+            return Some(dir);
+        }
+    }
     if let Some(parent) = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
