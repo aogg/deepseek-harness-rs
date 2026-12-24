@@ -82,7 +82,7 @@ pub use types::{
     LlmConfigurableProvider, LlmDiscoveredModel, LlmFailure, LlmModelContext,
     LlmModelDiscoveryRequest, LlmModelInfo, LlmModelReasoningInfo, LlmProviderInfo,
     LlmReasoningEffortInfo, LlmResolvedModelInfo, ModelModality, StreamChunk, SystemPromptUpdate,
-    TokenUsage, ToolCallBlock, ToolSchema,
+    TokenUsage, ToolCallBlock, ToolSchema, ToolUpdate,
 };
 
 #[cfg(test)]

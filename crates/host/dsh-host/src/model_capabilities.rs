@@ -32,7 +32,30 @@ pub(crate) fn normalize_capacity_numbers(value: &mut Value) {
                 }
             }
             for (key, value) in fields {
-                if ["contextWindow", "maxTokens", "defaultContextWindow"].contains(&key.as_str()) {
+                if [
+                    "contextWindow",
+                    "maxTokens",
+                    "defaultContextWindow",
+                    "imagePixelBudget",
+                    "imageTargetBytes",
+                    "streamIdleTimeoutMs",
+                    "streamProgressTimeoutMs",
+                    "filesApiTimeoutMs",
+                    "maxRequestFilesBytes",
+                    "maxInlineRequestImageBytes",
+                    "maxImagesPerRequest",
+                    "imageOffloadByteQuantum",
+                    "inlineImageOffloadByteQuantum",
+                    "imageOffloadCountQuantum",
+                    "fileUploadConcurrency",
+                    "fileUploadMaxRetries",
+                    "fileUploadRetryDelayMs",
+                    "fileExpiresAfterSeconds",
+                    "fileRefreshMarginSeconds",
+                    "fileQuotaCleanupBatch",
+                ]
+                .contains(&key.as_str())
+                {
                     if let Some(number) = value.as_f64().filter(|n| {
                         n.is_finite()
                             && *n >= 0.0

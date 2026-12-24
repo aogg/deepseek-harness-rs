@@ -223,17 +223,14 @@ impl ImageGeneration {
             .as_str()
             .ok_or("模型连接未提供服务地址")?;
         let base_url = reqwest::Url::parse(base).map_err(|_| "模型服务地址无效")?;
-        let local = matches!(
-            base_url.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]")
-        );
-        if (base_url.scheme() != "https" && !(base_url.scheme() == "http" && local))
+        if !matches!(base_url.scheme(), "http" | "https")
+            || base_url.host_str().is_none()
             || !base_url.username().is_empty()
             || base_url.password().is_some()
             || base_url.query().is_some()
             || base_url.fragment().is_some()
         {
-            return Err("生图连接要求HTTPS服务地址，本机测试可用HTTP".into());
+            return Err("生图连接要求HTTP或HTTPS服务地址".into());
         }
         let codex = profile["authProvider"] == "openai-codex";
         if !codex

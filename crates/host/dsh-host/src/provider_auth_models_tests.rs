@@ -904,6 +904,22 @@ fn vendor_catalog_endpoints_are_protocol_aware() {
         .as_str(),
         "https://api.anthropic.com/v1/models"
     );
+    assert_eq!(
+        models::catalog_url(
+            &json!({"baseURL":"https://api.deepseek.com/anthropic","api":"openai-completions"})
+        )
+        .unwrap()
+        .as_str(),
+        "https://api.deepseek.com/models"
+    );
+    assert_eq!(
+        models::catalog_url(
+            &json!({"baseURL":"http://192.168.1.9:8000/v1","api":"openai-completions"})
+        )
+        .unwrap()
+        .as_str(),
+        "http://192.168.1.9:8000/v1/models"
+    );
     assert!(models::catalog_url(&json!({"baseURL":"https://example.com","api":"openai-responses","authProvider":"openai-codex"})).is_err());
 }
 

@@ -170,10 +170,14 @@ fn image_projection_respects_capability_without_mutating_original_user_content()
     options
         .messages
         .push(tool_result("generated", vec![image(1, 80)]));
-    for capability in [None, Some(true)] {
+    for capability in [Some(true)] {
         let projected = project_text_only_images(options.clone(), &image_connection(capability));
         assert_eq!(projected.messages, options.messages);
         assert_eq!(request_image_attachments(&projected).len(), 2);
+    }
+    for capability in [None, Some(false)] {
+        let projected = project_text_only_images(options.clone(), &image_connection(capability));
+        assert_eq!(request_image_attachments(&projected).len(), 0);
     }
     let projected = project_text_only_images(options.clone(), &image_connection(Some(false)));
     assert!(matches!(
@@ -192,12 +196,15 @@ fn image_projection_respects_capability_without_mutating_original_user_content()
         projected.messages[1].content[0],
         dsh_llm::ContentBlock::Text { .. }
     ));
-    let mut unrelated = image_connection(Some(false));
+    let mut unrelated = image_connection(Some(true));
     unrelated.models[0].id = "different-model".into();
-    assert_eq!(
-        project_text_only_images(options.clone(), &unrelated).messages,
-        options.messages
-    );
+    // An uncatalogued model id is treated as text-only.
+    let projected = project_text_only_images(options.clone(), &unrelated);
+    assert!(matches!(
+        projected.messages[0].content[0],
+        dsh_llm::ContentBlock::Text { .. }
+    ));
+    assert_eq!(request_image_attachments(&projected).len(), 0);
 }
 
 #[test]

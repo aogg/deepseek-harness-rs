@@ -487,12 +487,25 @@ pub enum SystemPromptUpdate {
     InHistory,
 }
 
+/// How a route accepts tool catalog updates during a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolUpdate {
+    /// Reads addition and removal notices in conversation order.
+    InHistory,
+    /// Activates deferred tools from a later addition block; earlier history
+    /// keeps its declared tool list.
+    AdditionOnly,
+}
+
 /// One adapter-discovered model; catalog membership is advisory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmModelInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_update: Option<SystemPromptUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_update: Option<ToolUpdate>,
     pub provider: String,
     pub id: String,
     pub name: String,
@@ -545,6 +558,8 @@ pub struct LlmModelReasoningInfo {
 pub struct LlmResolvedModelInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_update: Option<SystemPromptUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_update: Option<ToolUpdate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_modes: Vec<ExecutionMode>,
 

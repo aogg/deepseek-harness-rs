@@ -180,7 +180,7 @@ async fn native_computer_screenshot_preserves_original_pixels_and_codec() {
             content: vec![image],
         }),
     ];
-    let (urls, metadata) = resolve_image_urls(&options, Some(&store)).await.unwrap();
+    let (urls, metadata) = resolve_image_urls(&options, &connection(), Some(&store)).await.unwrap();
     assert_eq!((metadata[&id].width, metadata[&id].height), (1920, 1080));
     assert!(urls[&id].starts_with("data:image/png;base64,"));
     assert!(reads.load(Ordering::SeqCst) > 0);
@@ -188,7 +188,7 @@ async fn native_computer_screenshot_preserves_original_pixels_and_codec() {
 #[tokio::test]
 async fn durable_offload_is_decided_before_any_inline_image_bytes_are_read() {
     let (options, store, reads, drops) = setup(true);
-    let failure = resolve_image_urls(&options, Some(&store))
+    let failure = resolve_image_urls(&options, &connection(), Some(&store))
         .await
         .unwrap_err();
     assert_eq!(failure.code, "IMAGE_OFFLOAD_REQUIRED");
@@ -199,7 +199,7 @@ async fn durable_offload_is_decided_before_any_inline_image_bytes_are_read() {
 async fn inline_only_reads_retained_images_and_preserves_partial_base64_chunks() {
     use base64::Engine;
     let (options, store, reads, drops) = setup(false);
-    let (urls, metadata) = resolve_image_urls(&options, Some(&store)).await.unwrap();
+    let (urls, metadata) = resolve_image_urls(&options, &connection(), Some(&store)).await.unwrap();
     assert_eq!(metadata.len(), 20);
     assert!(!urls.is_empty() && urls.len() < 20);
     assert!(reads.load(Ordering::SeqCst) > 0);
@@ -211,4 +211,8 @@ async fn inline_only_reads_retained_images_and_preserves_partial_base64_chunks()
         assert_eq!(data.len(), 1_000_001);
         assert!(data.iter().all(|byte| *byte == 0x5a));
     }
+}
+
+fn connection() -> ResolvedDeepSeekOptions {
+    resolve_adapter_options(&DeepSeekConfig::default()).unwrap()
 }

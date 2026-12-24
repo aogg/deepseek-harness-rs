@@ -58,10 +58,8 @@ pub(crate) fn catalog_url(profile: &Value) -> Result<reqwest::Url, String> {
         .ok_or("供应商没有配置服务地址")?;
     let mut url = reqwest::Url::parse(base).map_err(|_| "供应商地址无效")?;
     let host = url.host_str().ok_or("供应商地址无效")?.to_string();
-    if url.scheme() != "https"
-        && !(url.scheme() == "http" && matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"))
-    {
-        return Err("目录发现要求HTTPS，本机测试地址可使用HTTP".into());
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("目录发现要求HTTP或HTTPS服务地址".into());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("供应商地址不得包含凭据".into());
@@ -83,6 +81,11 @@ pub(crate) fn catalog_url(profile: &Value) -> Result<reqwest::Url, String> {
         }
         url.set_path("/backend-api/codex/models");
         url.set_query(Some("client_version=1.0.0"));
+    } else if host == "api.deepseek.com" {
+        // DeepSeek's native listing lives at the origin's `/models`, not under
+        // the Messages inference path (`/anthropic`).
+        url.set_path("/models");
+        url.set_query(None);
     } else if matches!(host.as_str(), "api.minimax.io" | "api.minimaxi.com") {
         // MiniMax exposes its catalog through the OpenAI model-list endpoint,
         // independently of its Anthropic inference endpoint.
@@ -319,7 +322,10 @@ impl AccountAuth {
     pub(crate) fn effective_native_config(&self, value: &Value) -> Value {
         let mut profile = value.clone();
         let rows=self.effective_model_rows("deepseek-official",value).into_iter().map(|mut row|{
-            if let Some(input)=row.get("input").and_then(Value::as_array){row["imageInput"]=json!(input.iter().any(|v|v=="image"));}
+            if let Some(input)=row.get("input").and_then(Value::as_array).cloned(){
+                row["imageInput"]=json!(input.iter().any(|v|v=="image"));
+                row["inputModalities"]=Value::Array(input);
+            }
             if let Some(levels)=row.get("reasoningEfforts").and_then(Value::as_object).cloned(){
                 let descriptions=row.get("effortDescriptions").cloned().unwrap_or(json!({}));
                 row["reasoningEfforts"]=Value::Array(levels.iter().map(|(id,wire)|json!({"id":id,"name":id,"wire":wire.as_str().unwrap_or("off"),"description":descriptions.get(id)})).collect());

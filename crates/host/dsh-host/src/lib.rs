@@ -870,15 +870,10 @@ fn openai_compatible_schema() -> dsh_schemastery::Schema {
 fn discovery_models_url(base_url: &str) -> Result<reqwest::Url, String> {
     let mut url = reqwest::Url::parse(base_url)
         .map_err(|error| format!("invalid provider baseURL: {error}"))?;
-    let host = url
-        .host_str()
+    url.host_str()
         .ok_or_else(|| "provider baseURL has no host".to_string())?;
-    if url.scheme() != "https"
-        && !(url.scheme() == "http" && matches!(host, "127.0.0.1" | "localhost" | "::1"))
-    {
-        return Err(
-            "model discovery requires HTTPS (loopback HTTP is allowed for testing)".to_string(),
-        );
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("model discovery requires an HTTP or HTTPS baseURL".to_string());
     }
     let path = url.path().trim_end_matches('/');
     url.set_path(&format!("{path}/models"));
@@ -1151,12 +1146,15 @@ fn openai_profiles(value: &dsh_schemastery::Data) -> Result<OpenAiCompatibleSett
                 "llm-pi-ai: provider \"{provider}\" must use openai-completions, openai-responses, anthropic-messages or devin-agent"
             ));
         }
-        if !(profile.base_url.starts_with("https://")
-            || profile.base_url.starts_with("http://127.0.0.1")
-            || profile.base_url.starts_with("http://localhost"))
-        {
+        let valid_base_url = reqwest::Url::parse(&profile.base_url).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        });
+        if !valid_base_url {
             return Err(format!(
-                "llm-pi-ai: provider \"{provider}\" needs an HTTPS baseURL (loopback HTTP is allowed for testing)"
+                "llm-pi-ai: provider \"{provider}\" needs an HTTP(S) baseURL"
             ));
         }
         validated_discovery_headers(provider, &profile.headers)?;
@@ -1310,6 +1308,25 @@ impl OpenAiCompatibleAdapter {
                         .iter()
                         .map(|model| dsh_llm_deepseek::DeepSeekCatalogModel {
                             system_prompt_update: model.system_prompt_update,
+                            tool_update: None,
+                            input_modalities: model
+                                .input
+                                .as_ref()
+                                .filter(|input| !input.is_empty())
+                                .or(profile.default_input.as_ref())
+                                .filter(|input| !input.is_empty())
+                                .map(|input| {
+                                    if input.contains(&OpenAiInputModality::Image) {
+                                        vec![
+                                            dsh_llm::ModelModality::Text,
+                                            dsh_llm::ModelModality::Image,
+                                        ]
+                                    } else {
+                                        vec![dsh_llm::ModelModality::Text]
+                                    }
+                                }),
+                            image_pixel_budget: None,
+                            image_target_bytes: None,
                             compat: model.compat.clone(),
                             execution_modes: if profile.auth_provider.as_deref()
                                 == Some("openai-codex")

@@ -52,9 +52,15 @@ pub const PUBLIC_BASE_URL: &str = "https://api.deepseek.com/anthropic";
 const MAX_STREAM_EVENT_CHUNKS: usize = 100_000;
 pub const DEFAULT_API_KEY_ENV: &str = "DEEPSEEK_API_KEY";
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
+/// Context window of both official models, as the official `/models` listing declares it.
+pub const OFFICIAL_CONTEXT_WINDOW: u64 = 1_048_576;
+/// Encoded-byte target for one deterministic request preview.
+pub const DEFAULT_REQUEST_IMAGE_TARGET_BYTES: u64 = 2 * 1024 * 1024;
+/// Provider hard encoded-byte limit for one request image.
+pub const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_TOKENS: u64 = 256_000;
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
-pub const DEFAULT_FILES_API_TIMEOUT_MS: u64 = 120_000;
+pub const DEFAULT_FILES_API_TIMEOUT_MS: u64 = 20_000;
 pub const DEFAULT_MAX_REQUEST_FILES_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 pub const DEFAULT_MAX_REQUEST_IMAGE_BYTES: usize = DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES as usize;
@@ -105,24 +111,57 @@ pub struct CatalogReasoningEffort {
     pub wire: String,
 }
 
+/// Pixel budget for one deterministic request preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ImagePixelBudget {
+    Pixels(u64),
+    Preset(ImagePixelBudgetPreset),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImagePixelBudgetPreset {
+    Low,
+}
+
+/// One optional model entry advertised by the direct-fetch adapter.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeepSeekCatalogModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt_update: Option<dsh_llm::SystemPromptUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_update: Option<dsh_llm::ToolUpdate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<ProviderCompatibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_modes: Vec<dsh_llm::ExecutionMode>,
 
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    /// Accepted request modalities; omission is text-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<dsh_llm::ModelModality>>,
+    /// Total-pixel budget replacing the published token-grid projection, or
+    /// the 512x512 `low` preset; omission uses the token grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pixel_budget: Option<ImagePixelBudget>,
+    /// Encoded-byte target for one deterministic request preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_target_bytes: Option<u64>,
     /// Optional exact-model reasoning catalog. Absence keeps the DeepSeek
     /// adapter defaults; an explicit catalog is used by generic routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<CatalogReasoningEffort>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_default: Option<String>,
@@ -132,7 +171,8 @@ pub struct DeepSeekCatalogModel {
     pub supports_reasoning_summaries: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supported_parameters: Option<Vec<String>>,
-    /// Whether this exact catalog route accepts image input.
+    /// Legacy `imageInput` form kept readable for existing saved settings.
+    #[serde(default, skip_serializing)]
     pub image_input: Option<bool>,
 }
 
@@ -182,74 +222,148 @@ pub struct ResolvedDeepSeekOptions {
     pub retry_policy: ResolvedRetryPolicy,
 }
 
+/// Default DeepSeek model catalog (V4.1 Flash and V4 Pro).
+pub fn built_in_models() -> Vec<DeepSeekCatalogModel> {
+    vec![
+        DeepSeekCatalogModel {
+            system_prompt_update: Some(dsh_llm::SystemPromptUpdate::InHistory),
+            tool_update: Some(dsh_llm::ToolUpdate::AdditionOnly),
+            compat: None,
+            execution_modes: Vec::new(),
+            id: "deepseek-flash".to_string(),
+            enabled: None,
+            name: Some("DeepSeek-V4.1-Flash".to_string()),
+            description: None,
+            context_window: Some(OFFICIAL_CONTEXT_WINDOW),
+            max_tokens: None,
+            input_modalities: Some(vec![dsh_llm::ModelModality::Text, dsh_llm::ModelModality::Image]),
+            image_pixel_budget: None,
+            image_target_bytes: None,
+            reasoning_efforts: None,
+            reasoning_default: None,
+            api: None,
+            supports_reasoning_summaries: None,
+            supported_parameters: None,
+            image_input: None,
+        },
+        DeepSeekCatalogModel {
+            system_prompt_update: None,
+            tool_update: None,
+            compat: None,
+            execution_modes: Vec::new(),
+            id: "deepseek-v4-pro".to_string(),
+            enabled: None,
+            name: Some("DeepSeek-V4-Pro".to_string()),
+            description: Some("Stronger agentic coding, knowledge, and difficult reasoning; suited to complex or quality-critical tasks at higher cost.".to_string()),
+            context_window: Some(OFFICIAL_CONTEXT_WINDOW),
+            max_tokens: None,
+            input_modalities: Some(vec![dsh_llm::ModelModality::Text]),
+            image_pixel_budget: None,
+            image_target_bytes: None,
+            reasoning_efforts: None,
+            reasoning_default: None,
+            api: None,
+            supports_reasoning_summaries: None,
+            supported_parameters: None,
+            image_input: None,
+        },
+    ]
+}
+
+fn normalize_models(models: &mut [DeepSeekCatalogModel]) -> Result<(), LlmError> {
+    let mut seen = std::collections::HashSet::new();
+    for model in models.iter_mut() {
+        if model.id.is_empty() || model.id.trim() != model.id || !seen.insert(model.id.clone()) {
+            return Err(LlmError::new(
+                "llm-deepseek: catalog model ids must be non-empty, trimmed and unique",
+                "INVALID_CONFIG",
+                Default::default(),
+            ));
+        }
+        if model.name.as_deref() == Some("") {
+            return Err(LlmError::new(
+                &format!("llm-deepseek: catalog model \"{}\" has an empty name", model.id),
+                "INVALID_CONFIG",
+                Default::default(),
+            ));
+        }
+        if model.context_window == Some(0) || model.max_tokens == Some(0) {
+            return Err(LlmError::new(
+                &format!("llm-deepseek: catalog model \"{}\" capacities must be positive integers", model.id),
+                "INVALID_CONFIG",
+                Default::default(),
+            ));
+        }
+        let modalities = match model.input_modalities.clone() {
+            Some(modalities) => modalities,
+            None => match model.image_input {
+                Some(true) => vec![dsh_llm::ModelModality::Text, dsh_llm::ModelModality::Image],
+                _ => vec![dsh_llm::ModelModality::Text],
+            },
+        };
+        if modalities.is_empty() {
+            return Err(LlmError::new(
+                &format!("llm-deepseek: catalog model \"{}\" inputModalities must not be empty", model.id),
+                "INVALID_CONFIG",
+                Default::default(),
+            ));
+        }
+        let mut unique = std::collections::HashSet::new();
+        for modality in &modalities {
+            if !unique.insert(modality.as_str()) {
+                return Err(LlmError::new(
+                    &format!("llm-deepseek: catalog model \"{}\" inputModalities must not contain duplicates", model.id),
+                    "INVALID_CONFIG",
+                    Default::default(),
+                ));
+            }
+        }
+        let has_image = modalities.contains(&dsh_llm::ModelModality::Image);
+        if !has_image && (model.image_pixel_budget.is_some() || model.image_target_bytes.is_some()) {
+            return Err(LlmError::new(
+                &format!("llm-deepseek: text-only catalog model \"{}\" cannot declare image request limits", model.id),
+                "INVALID_CONFIG",
+                Default::default(),
+            ));
+        }
+        if let Some(ImagePixelBudget::Pixels(0)) = model.image_pixel_budget {
+            return Err(LlmError::new(
+                &format!("llm-deepseek: catalog model \"{}\" imagePixelBudget must be \"low\" or a positive integer", model.id),
+                "INVALID_CONFIG",
+                Default::default(),
+            ));
+        }
+        if model.image_target_bytes.is_some_and(|bytes| bytes == 0 || bytes > MAX_IMAGE_BYTES) {
+            return Err(LlmError::new(
+                &format!("llm-deepseek: catalog model \"{}\" imageTargetBytes must be a positive integer no greater than 32 MiB", model.id),
+                "INVALID_CONFIG",
+                Default::default(),
+            ));
+        }
+        model.input_modalities = Some(modalities);
+        model.image_input = None;
+    }
+    Ok(())
+}
+
 #[allow(clippy::result_large_err)] // Match the core LlmRuntime error seam.
 pub fn resolve_adapter_options(
     config: &DeepSeekConfig,
 ) -> Result<ResolvedDeepSeekOptions, LlmError> {
-    let models = config.models.clone().unwrap_or_else(|| {
-        let mut models = vec![
-            DeepSeekCatalogModel {
-                system_prompt_update: None,
-                compat: None,
-                execution_modes: Default::default(),
-                reasoning_default: None,
-                api: None,
-                supports_reasoning_summaries: None,
-                supported_parameters: None,
-                id: "deepseek-v4-flash".to_string(),
-                enabled: None,
-                name: Some("DeepSeek-V4-Flash".to_string()),
-                description: None,
-                context_window: Some(DEFAULT_CONTEXT_WINDOW),
-                max_tokens: None,
-                reasoning_efforts: None,
-                image_input: Some(false),
-            },
-            DeepSeekCatalogModel {
-                system_prompt_update: None,
-                compat: None,
-                execution_modes: Default::default(),
-                reasoning_default: None,
-                api: None,
-                supports_reasoning_summaries: None,
-                supported_parameters: None,
-                id: "deepseek-v4-pro".to_string(),
-                enabled: None,
-                name: Some("DeepSeek-V4-Pro".to_string()),
-                description: None,
-                context_window: Some(DEFAULT_CONTEXT_WINDOW),
-                max_tokens: None,
-                reasoning_efforts: None,
-                image_input: Some(false),
-            },
-            DeepSeekCatalogModel {
-                system_prompt_update: None,
-                compat: None,
-                execution_modes: Default::default(),
-                reasoning_default: None,
-                api: None,
-                supports_reasoning_summaries: None,
-                supported_parameters: None,
-                id: "deepseek-v4-flash-vision-exp".to_string(),
-                enabled: None,
-                name: Some("DeepSeek-V4-Flash-Vision-Exp".to_string()),
-                description: None,
-                context_window: Some(DEFAULT_CONTEXT_WINDOW),
-                max_tokens: None,
-                reasoning_efforts: None,
-                image_input: Some(true),
-            },
-        ];
-        // Current directory alias. Keep historical explicit IDs usable for
-        // existing profiles instead of silently renaming stored selections.
-        let mut flash = models[0].clone();
-        flash.id = "deepseek-flash".into();
-        flash.name = Some("DeepSeek-V41-Flash".into());
-        flash.system_prompt_update = Some(dsh_llm::SystemPromptUpdate::InHistory);
-        flash.image_input = Some(true);
-        models.insert(0, flash);
-        models
-    });
+    let mut models = match config.models.clone() {
+        Some(models) => models,
+        None => built_in_models(),
+    };
+    normalize_models(&mut models)?;
+    if config.thinking == Some(ThinkingMode::Disabled)
+        && !matches!(config.reasoning_effort, None | Some(DeepSeekReasoningEffort::Off))
+    {
+        return Err(LlmError::new(
+            "llm-deepseek: only reasoningEffort \"off\" can be configured when thinking is disabled",
+            "INVALID_CONFIG",
+            Default::default(),
+        ));
+    }
     let retry_policy =
         resolve_retry_policy(config.retry_policy.as_ref(), "llm-deepseek: retryPolicy").map_err(
             |message| LlmError::new(&message, "INVALID_CONFIG", LlmErrorOptions::default()),
@@ -835,13 +949,7 @@ fn project_text_only_images(
     mut options: GenerateOptions,
     connection: &ResolvedDeepSeekOptions,
 ) -> GenerateOptions {
-    if connection
-        .models
-        .iter()
-        .find(|model| model.id == options.model)
-        .and_then(|model| model.image_input)
-        != Some(false)
-    {
+    if model_accepts_image(connection.models.iter().find(|model| model.id == options.model)) {
         return options;
     }
     // Native computer results have their own screenshot and safety-receipt
@@ -1099,14 +1207,32 @@ fn deepseek_image_tokens(width: u64, height: u64) -> u64 {
 
 fn model_modalities(model: Option<&DeepSeekCatalogModel>) -> Option<Vec<ModelModality>> {
     model.and_then(|model| {
-        model.image_input.map(|image_input| {
-            if image_input {
-                vec![ModelModality::Text, ModelModality::Image]
-            } else {
-                vec![ModelModality::Text]
-            }
-        })
+        model
+            .input_modalities
+            .clone()
+            .or_else(|| {
+                model.image_input.map(|image_input| {
+                    if image_input {
+                        vec![ModelModality::Text, ModelModality::Image]
+                    } else {
+                        vec![ModelModality::Text]
+                    }
+                })
+            })
     })
+}
+
+fn model_accepts_image(model: Option<&DeepSeekCatalogModel>) -> bool {
+    model_modalities(model)
+        .is_some_and(|modalities| modalities.contains(&ModelModality::Image))
+}
+
+fn model_image_max_pixels(model: Option<&DeepSeekCatalogModel>) -> u64 {
+    match model.and_then(|model| model.image_pixel_budget) {
+        Some(ImagePixelBudget::Preset(ImagePixelBudgetPreset::Low)) => 512 * 512,
+        Some(ImagePixelBudget::Pixels(pixels)) => pixels,
+        None => 640_000,
+    }
 }
 
 #[cfg(test)]
@@ -1159,19 +1285,19 @@ mod image_pricing_tests {
         };
 
         let vision = adapter
-            .image_request_pricing(PROVIDER, "deepseek-v4-flash-vision-exp")
+            .image_request_pricing(PROVIDER, "deepseek-flash")
             .expect("vision pricing")(&[image.clone()]);
         assert_eq!(vision[0].visual_tokens, 349);
         assert!(vision[0].text.contains("request image 800x800px"));
 
         let text = adapter
-            .image_request_pricing(PROVIDER, "deepseek-v4-flash")
+            .image_request_pricing(PROVIDER, "deepseek-v4-pro")
             .expect("text pricing")(&[image]);
         assert_eq!(text[0].visual_tokens, 0);
         assert!(text[0].text.contains("text-only"));
         let unknown = adapter
             .image_request_pricing(PROVIDER, "future-model")
-            .expect("unknown model remains image-capable")(&[
+            .expect("uncatalogued model is text-only")(&[
             dsh_llm::ImageAttachmentRef {
                 attachment_id: "sha256:unknown".to_string(),
                 media_type: Some("image/png".to_string()),
@@ -1181,8 +1307,8 @@ mod image_pricing_tests {
                 name: None,
             },
         ]);
-        assert!(unknown[0].visual_tokens > 0);
-        assert!(!unknown[0].text.contains("text-only"));
+        assert_eq!(unknown[0].visual_tokens, 0);
+        assert!(unknown[0].text.contains("text-only"));
     }
 
     #[tokio::test]
@@ -1196,22 +1322,28 @@ mod image_pricing_tests {
             reasoning_wire_format: ReasoningWireFormat::DeepSeek,
         });
         let listed = adapter.list_models(PROVIDER).await;
+        assert_eq!(
+            listed.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(),
+            vec!["deepseek-flash", "deepseek-v4-pro"]
+        );
         let flash = listed
             .iter()
-            .find(|model| model.id == "deepseek-v4-flash")
+            .find(|model| model.id == "deepseek-flash")
             .expect("flash model");
-        let vision = listed
+        let pro = listed
             .iter()
-            .find(|model| model.id == "deepseek-v4-flash-vision-exp")
-            .expect("vision model");
-        assert_eq!(flash.input_modalities, Some(vec![ModelModality::Text]));
+            .find(|model| model.id == "deepseek-v4-pro")
+            .expect("pro model");
         assert_eq!(
-            vision.input_modalities,
+            flash.input_modalities,
             Some(vec![ModelModality::Text, ModelModality::Image])
         );
+        assert_eq!(pro.input_modalities, Some(vec![ModelModality::Text]));
+        assert_eq!(flash.tool_update, Some(dsh_llm::ToolUpdate::AdditionOnly));
+        assert_eq!(flash.name, "DeepSeek-V4.1-Flash");
 
         let uncatalogued = adapter.resolve_model(PROVIDER, "future-model", None).await;
-        assert_eq!(uncatalogued.input_modalities, None);
+        assert_eq!(uncatalogued.input_modalities, Some(vec![ModelModality::Text]));
     }
 
     #[tokio::test]
@@ -1360,6 +1492,7 @@ mod preparation_budget_tests {
 
 async fn resolve_image_urls(
     options: &GenerateOptions,
+    connection: &ResolvedDeepSeekOptions,
     store: Option<&Arc<dyn dsh_attachment::AttachmentStore>>,
 ) -> Result<
     (
@@ -1370,6 +1503,17 @@ async fn resolve_image_urls(
 > {
     use std::io::Write;
     use tokio::io::AsyncReadExt;
+    let model = connection
+        .models
+        .iter()
+        .find(|model| model.id == options.model);
+    let policy = dsh_attachment::RequestImagePolicy {
+        max_pixels: model_image_max_pixels(model),
+        max_bytes: model
+            .and_then(|model| model.image_target_bytes)
+            .unwrap_or(DEFAULT_REQUEST_IMAGE_TARGET_BYTES),
+        preferred_media_type: dsh_attachment::ImageMediaType::Webp,
+    };
     let mut urls = std::collections::HashMap::new();
     let mut image_meta = std::collections::HashMap::new();
     let mut prepared = Vec::new();
@@ -1437,11 +1581,6 @@ async fn resolve_image_urls(
             ));
         };
         let reference = attachment_reference(attachment)?;
-        let policy = dsh_attachment::RequestImagePolicy {
-            max_pixels: 640_000,
-            max_bytes: 1024 * 1024,
-            preferred_media_type: dsh_attachment::ImageMediaType::Webp,
-        };
         let version = if native_images.contains(attachment.attachment_id.as_str()) {
             // Native computer coordinates refer to screenshot pixels. A generic
             // 640k-pixel resize would change their meaning before the next call.
@@ -1648,9 +1787,15 @@ async fn resolve_image_file_ids(
     };
     let scope = deepseek_file_scope(files.api_root(), api_key);
     cleanup.schedule(files.clone(), index.clone(), scope.clone());
+    let model = connection
+        .models
+        .iter()
+        .find(|model| model.id == options.model);
     let policy = dsh_attachment::RequestImagePolicy {
-        max_pixels: 640_000,
-        max_bytes: 1024 * 1024,
+        max_pixels: model_image_max_pixels(model),
+        max_bytes: model
+            .and_then(|model| model.image_target_bytes)
+            .unwrap_or(DEFAULT_REQUEST_IMAGE_TARGET_BYTES),
         preferred_media_type: dsh_attachment::ImageMediaType::Webp,
     };
     let now = std::time::SystemTime::now()
@@ -1947,7 +2092,7 @@ async fn request_chunks(
         "openai-responses" | "anthropic-messages" | "devin-agent"
     ) {
         let (image_urls, image_meta) = prepare_attachments(
-            resolve_image_urls(&options, attachment_store.as_ref()),
+            resolve_image_urls(&options, &connection, attachment_store.as_ref()),
             cancelled.clone(),
             options.signal_event.clone(),
         )
@@ -2052,7 +2197,7 @@ async fn request_chunks(
                         }
                     }
                     let (image_urls, image_meta) =
-                        resolve_image_urls(&options, attachment_store.as_ref()).await?;
+                        resolve_image_urls(&options, &connection, attachment_store.as_ref()).await?;
                     let exact_options = project_exact_request(
                         &options,
                         &image_meta,
@@ -2177,7 +2322,7 @@ async fn request_chunks(
             && detail.contains("expected `text`");
         if image_schema_mismatch {
             let (image_urls, image_meta) =
-                resolve_image_urls(&options, attachment_store.as_ref()).await?;
+                resolve_image_urls(&options, &connection, attachment_store.as_ref()).await?;
             let exact_options = project_exact_request(
                 &options,
                 &image_meta,
@@ -2613,12 +2758,9 @@ impl LlmAdapter for DeepSeekAdapter {
         model: &str,
     ) -> Option<dsh_llm::LlmImageRequestPricing> {
         let options = (self.config.options)().ok()?;
-        let image_input = options
-            .models
-            .iter()
-            .find(|entry| entry.id == model)
-            .and_then(|entry| entry.image_input)
-            .unwrap_or(true);
+        let entry = options.models.iter().find(|entry| entry.id == model);
+        let image_input = model_accepts_image(entry);
+        let max_pixels = model_image_max_pixels(entry);
         let model = model.to_string();
         Some(Arc::new(move |images| {
             if !image_input {
@@ -2639,7 +2781,7 @@ impl LlmAdapter for DeepSeekAdapter {
                     let (width, height) = request_image_dimensions(
                         image.width.unwrap_or(1),
                         image.height.unwrap_or(1),
-                        640_000,
+                        max_pixels,
                     );
                     dsh_llm::LlmImageRequestPrice {
                         visual_tokens: deepseek_image_tokens(width, height),
@@ -2674,6 +2816,7 @@ impl LlmAdapter for DeepSeekAdapter {
                 let input_modalities = model_modalities(Some(&model));
                 LlmModelInfo {
                     system_prompt_update: model.system_prompt_update,
+                    tool_update: model.tool_update,
                     provider: provider.to_string(),
                     name: model.name.clone().unwrap_or_else(|| model.id.clone()),
                     id: model.id,
@@ -2704,6 +2847,7 @@ impl LlmAdapter for DeepSeekAdapter {
                 .collect::<Vec<_>>();
             return LlmResolvedModelInfo {
                 system_prompt_update: configured.and_then(|entry| entry.system_prompt_update),
+                tool_update: configured.and_then(|entry| entry.tool_update),
                 execution_modes: configured
                     .map(|m| m.execution_modes.clone())
                     .unwrap_or_default(),
@@ -2713,7 +2857,9 @@ impl LlmAdapter for DeepSeekAdapter {
                     .and_then(|entry| entry.name.clone())
                     .unwrap_or_else(|| model.to_string()),
                 description: configured.and_then(|entry| entry.description.clone()),
-                input_modalities: model_modalities(configured),
+                input_modalities: Some(
+                    model_modalities(configured).unwrap_or_else(|| vec![ModelModality::Text]),
+                ),
                 context: Some(LlmModelContext {
                     estimated,
                     context_window: configured
@@ -2737,6 +2883,7 @@ impl LlmAdapter for DeepSeekAdapter {
         if self.config.reasoning_wire_format == ReasoningWireFormat::OpenAi {
             return LlmResolvedModelInfo {
                 system_prompt_update: configured.and_then(|entry| entry.system_prompt_update),
+                tool_update: configured.and_then(|entry| entry.tool_update),
                 execution_modes: configured
                     .map(|m| m.execution_modes.clone())
                     .unwrap_or_default(),
@@ -2746,7 +2893,9 @@ impl LlmAdapter for DeepSeekAdapter {
                     .and_then(|entry| entry.name.clone())
                     .unwrap_or_else(|| model.to_string()),
                 description: configured.and_then(|entry| entry.description.clone()),
-                input_modalities: model_modalities(configured),
+                input_modalities: Some(
+                    model_modalities(configured).unwrap_or_else(|| vec![ModelModality::Text]),
+                ),
                 context: Some(LlmModelContext {
                     estimated,
                     context_window: configured
@@ -2789,6 +2938,7 @@ impl LlmAdapter for DeepSeekAdapter {
         };
         LlmResolvedModelInfo {
             system_prompt_update: configured.and_then(|entry| entry.system_prompt_update),
+            tool_update: configured.and_then(|entry| entry.tool_update),
             execution_modes: configured
                 .map(|m| m.execution_modes.clone())
                 .unwrap_or_default(),
@@ -2798,7 +2948,9 @@ impl LlmAdapter for DeepSeekAdapter {
                 .and_then(|entry| entry.name.clone())
                 .unwrap_or_else(|| model.to_string()),
             description: configured.and_then(|entry| entry.description.clone()),
-            input_modalities: model_modalities(configured),
+            input_modalities: Some(
+                    model_modalities(configured).unwrap_or_else(|| vec![ModelModality::Text]),
+                ),
             context: Some(LlmModelContext {
                 estimated,
                 context_window: configured

@@ -36,6 +36,25 @@ pub(crate) fn preferences_schema() -> dsh_schemastery::Schema {
         ("contextWindow".into(), Schema::number().min(1.0).step(1.0)),
         ("maxTokens".into(), Schema::number().min(1.0).step(1.0)),
         ("input".into(), Schema::array(Schema::string())),
+        (
+            "inputModalities".into(),
+            Schema::array(Schema::union(vec![
+                Schema::constant(Data::String("text".into())),
+                Schema::constant(Data::String("image".into())),
+            ])),
+        ),
+        ("toolUpdate".into(), Schema::union(vec![
+            Schema::constant(Data::String("in-history".into())),
+            Schema::constant(Data::String("addition-only".into())),
+        ])),
+        ("imagePixelBudget".into(), Schema::union(vec![
+            Schema::number().min(1.0).step(1.0),
+            Schema::constant(Data::String("low".into())),
+        ])),
+        (
+            "imageTargetBytes".into(),
+            Schema::number().min(1.0).max(33_554_432.0).step(1.0),
+        ),
         ("imageInput".into(), Schema::boolean()),
         (
             "reasoningEfforts".into(),
@@ -219,7 +238,11 @@ pub(crate) const OVERRIDE_FIELDS: &[&str] = &[
     "contextWindow",
     "maxTokens",
     "input",
+    "inputModalities",
     "imageInput",
+    "toolUpdate",
+    "imagePixelBudget",
+    "imageTargetBytes",
     "reasoningEfforts",
     "reasoningDefault",
     "effortDescriptions",
@@ -242,19 +265,18 @@ pub(crate) fn merge_models(profile: &Value, catalog: &Catalog, native: bool) -> 
                 .unwrap_or(dsh_llm_deepseek::PUBLIC_BASE_URL),
         )
         .is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("api.deepseek.com"));
-    let native_flash = official.then(|| {
+    let native_defaults: Vec<Value> = if official {
         let defaults =
             dsh_llm_deepseek::resolve_adapter_options(&dsh_llm_deepseek::DeepSeekConfig::default())
                 .expect("native defaults");
-        serde_json::to_value(
-            defaults
-                .models
-                .into_iter()
-                .find(|model| model.id == "deepseek-flash")
-                .expect("native Flash model"),
-        )
-        .expect("native model JSON")
-    });
+        defaults
+            .models
+            .into_iter()
+            .map(|model| serde_json::to_value(model).expect("native model JSON"))
+            .collect()
+    } else {
+        Vec::new()
+    };
     for model in &catalog.models {
         let mut row = serde_json::to_value(model).expect("model metadata JSON");
         row["source"] = json!(catalog.source);
@@ -266,8 +288,11 @@ pub(crate) fn merge_models(profile: &Value, catalog: &Catalog, native: bool) -> 
         row["enabled"] = json!(model.available != Some(false));
         rows.insert(model.id.clone(), row);
     }
-    if let Some(defaults) = &native_flash {
-        rows.entry("deepseek-flash".into()).or_insert_with(|| {
+    for defaults in &native_defaults {
+        let Some(id) = defaults.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        rows.entry(id.to_string()).or_insert_with(|| {
             let mut row = defaults.clone();
             row["source"] = json!("builtin");
             row["available"] = json!(true);
@@ -308,8 +333,15 @@ pub(crate) fn merge_models(profile: &Value, catalog: &Catalog, native: bool) -> 
                     }
                 }
             }
-            if id == "deepseek-flash" && official {
-                for field in ["systemPromptUpdate", "imageInput"] {
+            if official && native_defaults.iter().any(|default| default["id"] == id) {
+                for field in [
+                    "systemPromptUpdate",
+                    "toolUpdate",
+                    "inputModalities",
+                    "imageInput",
+                    "imagePixelBudget",
+                    "imageTargetBytes",
+                ] {
                     if let Some(value) = model.get(field).filter(|value| !value.is_null()) {
                         row[field] = value.clone();
                     }
@@ -349,12 +381,25 @@ pub(crate) fn merge_models(profile: &Value, catalog: &Catalog, native: bool) -> 
         .and_then(|v| v.get(&catalog.account_scope))
         .and_then(Value::as_object);
     for (id, row) in &mut rows {
-        if id == "deepseek-flash"
-            && let Some(defaults) = &native_flash
+        if let Some(defaults) = native_defaults
+            .iter()
+            .find(|default| default["id"] == id.as_str())
         {
-            for field in ["systemPromptUpdate", "imageInput", "contextWindow", "name"] {
-                if row.get(field).is_none_or(Value::is_null) {
-                    row[field] = defaults[field].clone();
+            for field in [
+                "systemPromptUpdate",
+                "toolUpdate",
+                "inputModalities",
+                "imageInput",
+                "imagePixelBudget",
+                "imageTargetBytes",
+                "contextWindow",
+                "name",
+                "description",
+            ] {
+                if row.get(field).is_none_or(Value::is_null)
+                    && let Some(value) = defaults.get(field).filter(|value| !value.is_null())
+                {
+                    row[field] = value.clone();
                 }
             }
         }
@@ -374,14 +419,22 @@ pub(crate) fn merge_models(profile: &Value, catalog: &Catalog, native: bool) -> 
         if row.get("available") == Some(&Value::Bool(false)) {
             row["enabled"] = json!(false);
         }
-        if row.get("input").is_none()
-            && let Some(image) = row.get("imageInput").and_then(Value::as_bool)
-        {
-            row["input"] = if image {
-                json!(["text", "image"])
-            } else {
-                json!(["text"])
-            };
+        if row.get("input").is_none_or(Value::is_null) {
+            if let Some(modalities) = row.get("inputModalities").and_then(Value::as_array) {
+                row["input"] = Value::Array(modalities.clone());
+            } else if let Some(image) = row.get("imageInput").and_then(Value::as_bool) {
+                row["input"] = if image {
+                    json!(["text", "image"])
+                } else {
+                    json!(["text"])
+                };
+            }
+        }
+        if let Some(input) = row.get("input").and_then(Value::as_array).cloned() {
+            if row.get("inputModalities").is_none_or(Value::is_null) {
+                row["inputModalities"] = Value::Array(input.clone());
+            }
+            row["imageInput"] = json!(input.iter().any(|value| value == "image"));
         }
         enrich_capabilities(row, profile);
     }
@@ -645,6 +698,24 @@ fn merge_override(row: &mut Value, field: &str, value: &Value) {
             .as_object_mut()
             .unwrap()
             .extend(value.as_object().unwrap().clone());
+    } else if field == "input" && value.is_array() {
+        row["input"] = value.clone();
+        row["inputModalities"] = value.clone();
+        row["imageInput"] = json!(value.as_array().is_some_and(|values| values.iter().any(|v| v == "image")));
+    } else if field == "inputModalities" && value.is_array() {
+        row["inputModalities"] = value.clone();
+        row["input"] = value.clone();
+        row["imageInput"] = json!(value.as_array().is_some_and(|values| values.iter().any(|v| v == "image")));
+    } else if field == "imageInput" {
+        let image = value.as_bool().unwrap_or(false);
+        let modalities = if image {
+            json!(["text", "image"])
+        } else {
+            json!(["text"])
+        };
+        row["imageInput"] = json!(image);
+        row["input"] = modalities.clone();
+        row["inputModalities"] = modalities;
     } else {
         row[field] = value.clone();
     }

@@ -247,6 +247,7 @@ pub trait LlmAdapter: Send + Sync {
     ) -> LlmResolvedModelInfo {
         LlmResolvedModelInfo {
             system_prompt_update: None,
+            tool_update: None,
             execution_modes: Default::default(),
             provider: provider.to_string(),
             id: model.to_string(),

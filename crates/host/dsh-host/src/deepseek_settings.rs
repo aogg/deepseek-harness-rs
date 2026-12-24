@@ -28,6 +28,27 @@ pub(crate) fn schema() -> Schema {
         ("contextWindow".into(), Schema::number().min(1.0).step(1.0)),
         ("maxTokens".into(), Schema::number().min(1.0).step(1.0)),
         ("compat".into(), super::provider_compatibility::schema()),
+        (
+            "inputModalities".into(),
+            Schema::array(Schema::union(vec![
+                Schema::constant(Data::String("text".into())),
+                Schema::constant(Data::String("image".into())),
+            ]))
+            .min(1.0),
+        ),
+        ("toolUpdate".into(), Schema::union(vec![
+            Schema::constant(Data::String("in-history".into())),
+            Schema::constant(Data::String("addition-only".into())),
+        ])),
+        ("imagePixelBudget".into(), Schema::union(vec![
+            Schema::number().min(1.0).step(1.0),
+            Schema::constant(Data::String("low".into())),
+        ])),
+        (
+            "imageTargetBytes".into(),
+            Schema::number().min(1.0).max(33_554_432.0).step(1.0),
+        ),
+        // Legacy modality flag kept for existing saved settings.
         ("imageInput".into(), Schema::boolean()),
         (
             "systemPromptUpdate".into(),
@@ -72,6 +93,40 @@ pub(crate) fn schema() -> Schema {
         // The flag must be declared here so schema validation keeps it and
         // config() can map it into the adapter configuration.
         ("keyless".into(), Schema::boolean()),
+        (
+            "thinking".into(),
+            Schema::union(vec![
+                Schema::constant(Data::String("enabled".into())),
+                Schema::constant(Data::String("disabled".into())),
+            ]),
+        ),
+        (
+            "reasoningEffort".into(),
+            Schema::union(vec![
+                Schema::constant(Data::String("off".into())),
+                Schema::constant(Data::String("low".into())),
+                Schema::constant(Data::String("high".into())),
+                Schema::constant(Data::String("max".into())),
+            ]),
+        ),
+        (
+            "streamIdleTimeoutMs".into(),
+            Schema::number().min(1.0).step(1.0),
+        ),
+        ("filesApiTimeoutMs".into(), Schema::number().min(1.0).step(1.0)),
+        ("maxRequestFilesBytes".into(), Schema::number().min(1.0).step(1.0)),
+        ("maxInlineRequestImageBytes".into(), Schema::number().min(1.0).step(1.0)),
+        ("maxImagesPerRequest".into(), Schema::number().min(1.0).step(1.0)),
+        ("imageOffloadByteQuantum".into(), Schema::number().min(1.0).step(1.0)),
+        ("inlineImageOffloadByteQuantum".into(), Schema::number().min(1.0).step(1.0)),
+        ("imageOffloadCountQuantum".into(), Schema::number().min(1.0).step(1.0)),
+        ("fileUploadConcurrency".into(), Schema::number().min(1.0).step(1.0)),
+        ("fileUploadMaxRetries".into(), Schema::number().min(0.0).step(1.0)),
+        ("fileUploadRetryDelayMs".into(), Schema::number().min(0.0).step(1.0)),
+        ("fileExpiresAfterSeconds".into(), Schema::number().min(1.0).step(1.0)),
+        ("fileRefreshMarginSeconds".into(), Schema::number().min(0.0).step(1.0)),
+        ("fileQuotaCleanupBatch".into(), Schema::number().min(1.0).step(1.0)),
+        ("retryPolicy".into(), Schema::any()),
         (
             "maxTokens".into(),
             Schema::number()
@@ -141,9 +196,29 @@ pub(crate) fn config(value: &Value) -> Result<DeepSeekConfig, String> {
             .get("baseURL")
             .and_then(Value::as_str)
             .map(str::to_string)
+            .or_else(|| std::env::var("DEEPSEEK_BASE_URL").ok())
             .or_else(|| std::env::var("DSH_DEEPSEEK_BASE_URL").ok()),
         max_tokens: value.get("maxTokens").and_then(Value::as_u64),
         default_context_window: value.get("defaultContextWindow").and_then(Value::as_u64),
+        thinking: value
+            .get("thinking")
+            .and_then(Value::as_str)
+            .map(|value| match value {
+                "disabled" => dsh_llm_deepseek::ThinkingMode::Disabled,
+                _ => dsh_llm_deepseek::ThinkingMode::Enabled,
+            }),
+        reasoning_effort: value
+            .get("reasoningEffort")
+            .and_then(Value::as_str)
+            .map(|value| match value {
+                "off" => dsh_llm_deepseek::DeepSeekReasoningEffort::Off,
+                "low" => dsh_llm_deepseek::DeepSeekReasoningEffort::Low,
+                "max" => dsh_llm_deepseek::DeepSeekReasoningEffort::Max,
+                _ => dsh_llm_deepseek::DeepSeekReasoningEffort::High,
+            }),
+        stream_idle_timeout_ms: value.get("streamIdleTimeoutMs").and_then(Value::as_u64),
+        files_api_timeout_ms: value.get("filesApiTimeoutMs").and_then(Value::as_u64),
+        retry_policy: value.get("retryPolicy").cloned(),
         models,
         ..Default::default()
     };
@@ -255,6 +330,102 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn latest_dsh_deepseek_model_capabilities_round_trip() {
+        let parsed = Schema::validate(
+            &schema(),
+            super::super::json_to_settings_data(&serde_json::json!({
+                "thinking": "disabled",
+                "reasoningEffort": "off",
+                "streamIdleTimeoutMs": 12345,
+                "filesApiTimeoutMs": 54321,
+                "models": [{
+                    "id": "custom-vision",
+                    "name": "Custom Vision",
+                    "contextWindow": 1048576,
+                    "inputModalities": ["text", "image"],
+                    "toolUpdate": "addition-only",
+                    "systemPromptUpdate": "in-history",
+                    "imagePixelBudget": "low",
+                    "imageTargetBytes": 2097152
+                }]
+            })),
+        )
+        .unwrap()
+        .to_json()
+        .unwrap();
+        let config = config(&parsed).unwrap();
+        assert_eq!(
+            config.thinking,
+            Some(dsh_llm_deepseek::ThinkingMode::Disabled)
+        );
+        assert_eq!(
+            config.reasoning_effort,
+            Some(dsh_llm_deepseek::DeepSeekReasoningEffort::Off)
+        );
+        assert_eq!(config.stream_idle_timeout_ms, Some(12345));
+        assert_eq!(config.files_api_timeout_ms, Some(54321));
+        let resolved = resolve_adapter_options(&config).unwrap();
+        let model = resolved.models.iter().find(|m| m.id == "custom-vision").unwrap();
+        assert_eq!(
+            model.input_modalities,
+            Some(vec![
+                dsh_llm::ModelModality::Text,
+                dsh_llm::ModelModality::Image
+            ])
+        );
+        assert_eq!(
+            model.tool_update,
+            Some(dsh_llm::ToolUpdate::AdditionOnly)
+        );
+        assert_eq!(
+            model.image_pixel_budget,
+            Some(dsh_llm_deepseek::ImagePixelBudget::Preset(
+                dsh_llm_deepseek::ImagePixelBudgetPreset::Low
+            ))
+        );
+        assert_eq!(model.image_target_bytes, Some(2_097_152));
+    }
+
+    #[test]
+    fn latest_dsh_default_catalog_has_flash_and_pro() {
+        let resolved = resolve_adapter_options(&DeepSeekConfig::default()).unwrap();
+        let ids = resolved
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec!["deepseek-flash", "deepseek-v4-pro"]);
+        let flash = &resolved.models[0];
+        assert_eq!(flash.name.as_deref(), Some("DeepSeek-V4.1-Flash"));
+        assert_eq!(flash.context_window, Some(1_048_576));
+        assert_eq!(flash.tool_update, Some(dsh_llm::ToolUpdate::AdditionOnly));
+        assert_eq!(
+            flash.input_modalities,
+            Some(vec![
+                dsh_llm::ModelModality::Text,
+                dsh_llm::ModelModality::Image
+            ])
+        );
+        let pro = &resolved.models[1];
+        assert_eq!(pro.context_window, Some(1_048_576));
+        assert_eq!(pro.input_modalities, Some(vec![dsh_llm::ModelModality::Text]));
+    }
+
+    #[test]
+    fn latest_dsh_invalid_model_capabilities_are_rejected() {
+        for value in [
+            serde_json::json!({"models":[{"id":"x","inputModalities":[]}]}),
+            serde_json::json!({"models":[{"id":"x","inputModalities":["text","text"]}]}),
+            serde_json::json!({"models":[{"id":"x","inputModalities":["text"],"imagePixelBudget":"low"}]}),
+            serde_json::json!({"models":[{"id":"x","inputModalities":["text","image"],"imagePixelBudget":0}]}),
+            serde_json::json!({"models":[{"id":"x","inputModalities":["text","image"],"imageTargetBytes":0}]}),
+            serde_json::json!({"thinking":"disabled","reasoningEffort":"high"}),
+        ] {
+            assert!(config(&value).is_err(), "{value}");
+        }
     }
 
     #[test]

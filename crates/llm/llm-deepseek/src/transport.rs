@@ -226,12 +226,7 @@ async fn post_inner(
         .host_str()
         .ok_or_else(|| "provider URL has no host".to_string())?;
     match url.scheme() {
-        "https" => {}
-        "http" if is_loopback_host(host) => {}
-        "http" => return Err(
-            "plain HTTP provider URLs are restricted to loopback; remote providers require HTTPS"
-                .to_string(),
-        ),
+        "https" | "http" => {}
         scheme => return Err(format!("unsupported provider URL scheme {scheme:?}")),
     }
     if url.scheme() == "http" {
@@ -328,13 +323,6 @@ async fn post_inner(
         cancelled,
         event,
     })
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
 }
 
 #[cfg(test)]
