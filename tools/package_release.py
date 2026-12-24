@@ -199,6 +199,8 @@ def main() -> None:
         migration = migration_source.read_text(encoding="utf-8").replace("__DSH_NATIVE_EXPECTED_HASHES__", json.dumps(native_hashes))
         (stage / "runtime/native-install-upgrade.cjs").write_text(migration, encoding="utf-8")
     (stage / "docs").mkdir(exist_ok=True)
+    for guide in ("installation.md", "configuration.md", "cli.md"):
+        shutil.copy2(ROOT / "docs" / guide, stage / "docs" / guide)
     shutil.copy2(ROOT / "docs" / "storage-compatibility.md", stage / "docs" / "storage-compatibility.md")
     shutil.copy2(ROOT / "docs" / "protocol-matrix.md", stage / "docs" / "protocol-matrix.md")
     shutil.copy2(ROOT / "docs" / "computer-use-compatibility.zh.md", stage / "docs" / "computer-use-compatibility.zh.md")
