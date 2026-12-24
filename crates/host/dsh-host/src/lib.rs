@@ -5513,14 +5513,16 @@ fn compose_host_in_fiber(
             .into()
         });
     let _external_client_plugin_routes = if let Some(js_root) = js_root.as_ref() {
-        let dist_index = js_root
-            .join("web/dist/index.html")
+        // 前端成品目录：新布局 dist/web（rs-js 的编译产物统一目录），旧布局回退 web/dist。
+        let web_dist_dir = js_bundle::web_dist_dir(js_root);
+        let dist_index = web_dist_dir
+            .join("index.html")
             .to_string_lossy()
             .into_owned();
         let _ = apply_frontend_static(ctx, FrontendConfig { dist_index })
             .map_err(|error| format!("frontend-static: {error}"))?;
         __boot_mark!("spa-fallback:registered");
-        let manifest_path = js_root.join("web/dist/plugins/manifest.json");
+        let manifest_path = web_dist_dir.join("plugins/manifest.json");
         let manifest_text = std::fs::read_to_string(&manifest_path).map_err(|error| {
             format!("读取 JS 插件清单失败 {}: {error}", manifest_path.display())
         })?;

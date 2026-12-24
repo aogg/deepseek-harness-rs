@@ -87,15 +87,35 @@ def extract_js_bundle(bundle: pathlib.Path, stage: pathlib.Path) -> None:
             if handle is None:
                 raise ValueError(f"unreadable JS bundle member: {member.name}")
             target.write_bytes(handle.read())
+    normalize_web_layout(stage)
     if not (stage / "web/dist/index.html").is_file():
-        raise ValueError("JS bundle did not provide web/dist/index.html")
+        raise ValueError("JS bundle did not provide dist/web/index.html (or legacy web/dist/index.html)")
+
+
+def normalize_web_layout(stage: pathlib.Path) -> None:
+    """Accept the rs-js `dist/web` build-output layout and stage it as the package's `web/dist`."""
+    new_layout = stage / "dist" / "web"
+    legacy_layout = stage / "web" / "dist"
+    if new_layout.is_dir() and not legacy_layout.is_dir():
+        legacy_layout.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(new_layout), str(legacy_layout))
+        try:
+            (stage / "dist").rmdir()
+        except OSError:
+            pass
 
 
 def stage_js_dir(js_dir: pathlib.Path, stage: pathlib.Path) -> None:
-    """Stage a local deepseek-harness-rs-js checkout verbatim into the package root."""
-    if not (js_dir / "web" / "dist" / "index.html").is_file():
-        raise ValueError(f"JS directory is missing web/dist/index.html: {js_dir}")
-    for relative in ("web/dist", "plugins", "runtime-js", "installer"):
+    """Stage a local deepseek-harness-rs-js checkout into the package root."""
+    web_dist = js_dir / "dist" / "web"
+    if not (web_dist / "index.html").is_file():
+        web_dist = js_dir / "web" / "dist"
+    if not (web_dist / "index.html").is_file():
+        raise ValueError(f"JS directory is missing dist/web/index.html: {js_dir}")
+    destination = stage / "web" / "dist"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(web_dist, destination, dirs_exist_ok=True, symlinks=False)
+    for relative in ("plugins", "runtime-js", "installer"):
         source = js_dir / relative
         if not source.is_dir():
             raise ValueError(f"JS directory is missing {relative}: {js_dir}")

@@ -9,7 +9,7 @@
 | [`deepseek-harness-rs`](https://github.com/aogg/deepseek-harness-rs)（本仓库） | Rust Host、`dsh` 命令行、`dsh-launcher` 启动器、Flutter 桌面客户端、原生沙箱 |
 | [`deepseek-harness-rs-js`](https://github.com/aogg/deepseek-harness-rs-js) | Web 前端（`web/`）、内置与运行时插件（`plugins/`）、JS 运行时内核（`runtime-js/`）、安装期迁移脚本（`installer/`） |
 
-- 使用官方安装包或便携包时，**不需要**单独安装 `deepseek-harness-rs-js`：打包脚本已把 JS 资产（`web/dist`、`plugins`、`runtime-js`、`installer`）放入包根目录，Host 会按“可执行文件邻接目录”默认规则直接加载。
+- 使用官方安装包或便携包时，**不需要**单独安装 `deepseek-harness-rs-js`：打包脚本已把 JS 资产（`dist/web`，旧版为 `web/dist`；`plugins`、`runtime-js`、`installer`）放入包根目录，Host 会按“可执行文件邻接目录”默认规则直接加载。
 - 源码运行、自定义安装或需要独立升级 JS 资产时，才需要单独获取 `deepseek-harness-rs-js`，见第 4 节。
 
 其他文档：[配置说明](configuration.md) · [命令行说明](cli.md) · [JS 资产来源参数](https://github.com/aogg/deepseek-harness-rs-js/blob/main/docs/js-source.md)
@@ -94,10 +94,10 @@ Host 按 `JS_ROOT` 目录约定读取 Web 前端、内置插件与运行时内�
 
 ```text
 JS_ROOT/
-  web/dist/index.html
-  web/dist/plugins/manifest.json
-  web/dist/plugins/*.js
-  web/dist/assets/*
+  dist/web/index.html
+  dist/web/plugins/manifest.json
+  dist/web/plugins/*.js
+  dist/web/assets/*
   plugins/<pkg>/package.json
   plugins/<pkg>/lib/client.js
   runtime-js/runner.cjs
@@ -105,6 +105,8 @@ JS_ROOT/
   runtime-js/acorn.cjs
   runtime-js/browser-video.js
 ```
+
+> 旧布局 `web/dist/...` 仍被 Host 兼容读取（同时存在时优先 `dist/web`）。
 
 JS 来源按优先级解析（详细参数见[配置说明](configuration.md#32-宿主启动配置手动编辑时最常用)与 rs-js 仓库的 [docs/js-source.md](https://github.com/aogg/deepseek-harness-rs-js/blob/main/docs/js-source.md)）：
 
@@ -148,10 +150,11 @@ cargo build --release -p dsh-host-cli --bin dsh -p dsh-launcher --bin dsh-launch
 git clone https://github.com/aogg/deepseek-harness-rs-js.git
 cd deepseek-harness-rs-js
 
-# 可选：重新同步运行时插件到 web/dist/plugins 与 manifest
-npm run build:runtime-plugins
+# 首次（或改动前端/运行时插件后）：安装依赖并构建前端 → dist/web（官方包源码已随仓库 vendor/ 携带）
+npm install
+npm run build
 
-# 可选：产出可发布的 JS 归档包 dist/dsh-js-bundle-v<version>.tar.gz
+# 可选：产出可发布的 JS 归档包 dist/bundle/dsh-js-bundle-v<version>.tar.gz
 npm run bundle
 ```
 
@@ -174,7 +177,7 @@ python tools/package_release.py \
 ```
 
 - `--js-dir` 与 `--js-bundle <tar.gz>` 二选一；都不传时回退到环境变量 `DSH_JS_DIR`。
-- 打包脚本会把 `config/agent-presets`、Node 与 ripgrep 运行时、`web/dist`、`plugins`、`runtime-js`、`installer` 以及 `docs/` 一并放入包目录，并生成 `PACKAGE.json` 构建清单。
+- 打包脚本会把 `config/agent-presets`、Node 与 ripgrep 运行时、前端成品（从 rs-js 的 `dist/web` 或旧 `web/dist` 平铺为包根的 `web/dist/`）、`plugins`、`runtime-js`、`installer` 以及 `docs/` 一并放入包目录，并生成 `PACKAGE.json` 构建清单。
 
 ### 5.5 基础门禁
 
@@ -205,7 +208,7 @@ dsh plugin --profile web recover
 
 | 现象 | 原因与处理 |
 |---|---|
-| `dsh web` 报“未配置 JS 资源（Web 前端与内置插件）” | 源码运行未指定 JS 来源：用 `--js-dir`、`DSH_JS_DIR` 或 `settings.json` 的 `jsBundle` 指向 `deepseek-harness-rs-js` 根目录；官方包则确认 `web/dist`、`plugins` 与可执行文件同目录 |
+| `dsh web` 报“未配置 JS 资源（Web 前端与内置插件）” | 源码运行未指定 JS 来源：用 `--js-dir`、`DSH_JS_DIR` 或 `settings.json` 的 `jsBundle` 指向 `deepseek-harness-rs-js` 根目录；官方包则确认 `web/dist`（或 `dist/web`）、`plugins` 与可执行文件同目录 |
 | 报缺少 `runtime-js/runner.cjs` 等 | JS 目录来自旧版本，更新到包含 `runtime-js/` 的 `deepseek-harness-rs-js` |
 | Linux 受限命令直接失败 | 便携包未安装 `bubblewrap`，或 Ubuntu 用户命名空间被 AppArmor 限制，见第 1 节 |
 | 文件搜索不可用 | 源码方式运行且 `PATH` 中没有 `rg`，安装 ripgrep；发布包自带搜索运行时 |

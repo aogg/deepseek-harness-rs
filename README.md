@@ -29,7 +29,7 @@ DeepSeek Harness Rust 是 DeepSeek Harness Host 的 Rust 迁移实现。它使�
 - **deepseek-harness-rs（本仓库）**：Rust Host、`dsh` 命令行、`dsh-launcher` 启动器、Flutter 桌面客户端与原生沙箱。安装、配置与命令行的主文档都在本仓库的 `docs/` 下。
 - **[deepseek-harness-rs-js](https://github.com/aogg/deepseek-harness-rs-js)**：独立维护 Web 前端（`web/`）、运行时与内置插件（`plugins/`）、JS 运行时内核（`runtime-js/`）和安装期迁移脚本（`installer/`）。该仓库的安装、配置、命令行文档以引用本仓库说明为主，并补充自身构建/打包内容。
 
-Rust Host 只按 `JS_ROOT` 目录约定读取 `web/dist/index.html`、`web/dist/plugins/manifest.json`、`plugins/<pkg>/` 与 `runtime-js/`，不改 `@deepseek-ai/*` 包名与插件 id，官方插件零改迁移。JS 来源支持命令行（`--js-dir` / `--js-url` / `--js-sha256`）、环境变量（`DSH_JS_DIR` / `DSH_JS_URL` / `DSH_JS_SHA256`）、`$DSH_HOME/settings.json` 的 `jsBundle` 以及可执行文件邻接目录，完整优先级与校验规则见[安装指南](docs/installation.md#4-js-资产独立仓库-deepseek-harness-rs-js)与[配置说明](docs/configuration.md#32-宿主启动配置手动编辑时最常用)。
+Rust Host 只按 `JS_ROOT` 目录约定读取 `dist/web/index.html`、`dist/web/plugins/manifest.json`（旧布局 `web/dist/...` 仍兼容）、`plugins/<pkg>/` 与 `runtime-js/`，不改 `@deepseek-ai/*` 包名与插件 id，官方插件零改迁移。JS 来源支持命令行（`--js-dir` / `--js-url` / `--js-sha256`）、环境变量（`DSH_JS_DIR` / `DSH_JS_URL` / `DSH_JS_SHA256`）、`$DSH_HOME/settings.json` 的 `jsBundle` 以及可执行文件邻接目录，完整优先级与校验规则见[安装指南](docs/installation.md#4-js-资产独立仓库-deepseek-harness-rs-js)与[配置说明](docs/configuration.md#32-宿主启动配置手动编辑时最常用)。
 
 ## 安装与启动
 

@@ -5,9 +5,9 @@
 //!
 //! ```text
 //! JS_ROOT/
-//!   web/dist/index.html
-//!   web/dist/plugins/manifest.json
-//!   web/dist/plugins/*.js
+//!   dist/web/index.html            # 新布局（rs-js 编译产物统一放 dist/）；旧布局 web/dist 仍兼容
+//!   dist/web/plugins/manifest.json
+//!   dist/web/plugins/*.js
 //!   plugins/<pkg>/package.json
 //!   runtime-js/runner.cjs
 //!   runtime-js/computer-js.cjs
@@ -218,6 +218,28 @@ fn verify_bundle_manifest(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 前端成品目录相对 JS_ROOT 的新布局：rs-js 把所有编译产物统一放进 `dist/`，每个一个目录，
+/// 前端成品固定在 `dist/web`（`index.html`、`assets/`、`plugins/`）。
+pub const WEB_DIST_DIR: &str = "dist/web";
+/// 旧布局（历史 JS 目录 / 旧 bundle / 可执行文件邻接目录）：前端成品在 `web/dist`。
+pub const LEGACY_WEB_DIST_DIR: &str = "web/dist";
+
+/// 定位 JS_ROOT 下的前端成品目录：优先新布局 `dist/web`（同时含 index.html 与
+/// plugins/manifest.json），否则回退旧布局 `web/dist`（由调用方校验存在性）。
+pub fn web_dist_dir(root: &Path) -> PathBuf {
+    let candidate = root.join(WEB_DIST_DIR);
+    if candidate.join("index.html").is_file() && candidate.join("plugins/manifest.json").is_file() {
+        return candidate;
+    }
+    root.join(LEGACY_WEB_DIST_DIR)
+}
+
+/// JS_ROOT 下是否存在任一布局的前端成品（index.html + plugins/manifest.json）。
+fn has_web_dist(root: &Path) -> bool {
+    let dist = web_dist_dir(root);
+    dist.join("index.html").is_file() && dist.join("plugins/manifest.json").is_file()
+}
+
 /// Validate a `JS_ROOT` directory: required Web shell + plugin manifest exist.
 pub fn validate_root(root: &Path) -> Result<PathBuf, String> {
     let canonical = std::fs::canonicalize(root)
@@ -225,17 +247,18 @@ pub fn validate_root(root: &Path) -> Result<PathBuf, String> {
     if !canonical.is_dir() {
         return Err(format!("JS 路径不是目录: {}", canonical.display()));
     }
-    let index = canonical.join("web/dist/index.html");
+    let web_dist = web_dist_dir(&canonical);
+    let index = web_dist.join("index.html");
     if !index.is_file() {
         return Err(format!(
-            "JS 根目录 {} 缺少 web/dist/index.html（应指向 deepseek-harness-rs-js 仓库根目录或 bundle 解压目录）",
+            "JS 根目录 {} 缺少 {WEB_DIST_DIR}/index.html（兼容旧布局 {LEGACY_WEB_DIST_DIR}/index.html；应指向 deepseek-harness-rs-js 仓库根目录或 bundle 解压目录）",
             canonical.display()
         ));
     }
-    let manifest = canonical.join("web/dist/plugins/manifest.json");
+    let manifest = web_dist.join("plugins/manifest.json");
     if !manifest.is_file() {
         return Err(format!(
-            "JS 根目录 {} 缺少 web/dist/plugins/manifest.json",
+            "JS 根目录 {} 缺少 {WEB_DIST_DIR}/plugins/manifest.json（兼容旧布局 {LEGACY_WEB_DIST_DIR}/plugins/manifest.json）",
             canonical.display()
         ));
     }
@@ -265,7 +288,7 @@ fn missing_js_message() -> String {
      --js-dir <本地目录> 或 --js-url <https://.../dsh-js-bundle-v<version>.tar.gz> [--js-sha256 <hex>]\n  \
      环境变量 DSH_JS_DIR 或 DSH_JS_URL（可配 DSH_JS_SHA256）\n  \
      $DSH_HOME/settings.json 的 jsBundle: { \"dir\": \"...\" } 或 { \"url\": \"...\", \"sha256\": \"...\" }\n  \
-     或把包含 web/dist 与 plugins 的 JS 目录放在可执行文件旁（旧安装布局）。"
+     或把包含 dist/web（旧版为 web/dist）与 plugins 的 JS 目录放在可执行文件旁（旧安装布局）。"
         .to_string()
 }
 
@@ -282,9 +305,7 @@ pub fn missing_js_error() -> String {
 pub fn default_js_root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("DSH_JS_DIR") {
         let dir = PathBuf::from(dir);
-        if dir.join("web/dist/index.html").is_file()
-            && dir.join("web/dist/plugins/manifest.json").is_file()
-        {
+        if has_web_dist(&dir) {
             return Some(dir);
         }
     }
@@ -292,9 +313,7 @@ pub fn default_js_root() -> Option<PathBuf> {
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
     {
-        if parent.join("web/dist/index.html").is_file()
-            && parent.join("web/dist/plugins/manifest.json").is_file()
-        {
+        if has_web_dist(&parent) {
             return Some(parent);
         }
     }
@@ -518,9 +537,7 @@ async fn fetch_bundle(url: &str, sha256: Option<&str>, home: &Path) -> Result<Pa
         None => sha256_hex(url.as_bytes()),
     };
     let cache_dir = cache_root.join(&key);
-    if cache_dir.join("web/dist/index.html").is_file()
-        && cache_dir.join("web/dist/plugins/manifest.json").is_file()
-    {
+    if has_web_dist(&cache_dir) {
         return validate_root(&cache_dir);
     }
 
@@ -761,6 +778,62 @@ mod tests {
         assert!(validated.join("web/dist/index.html").is_file());
         assert!(validated.join("manifest.json").is_file());
         assert!(!validated.join("dsh-js-bundle-v9").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn fixture_root_dist_web() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("dsh-js-distweb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("dist/web/plugins")).unwrap();
+        std::fs::write(root.join("dist/web/index.html"), "<html></html>").unwrap();
+        std::fs::write(
+            root.join("dist/web/plugins/manifest.json"),
+            r#"{"rev":"test","entries":[]}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("runtime-js")).unwrap();
+        for relative in RUNTIME_JS_REQUIRED {
+            std::fs::write(root.join(relative), "// fixture runtime script").unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn dist_web_frontend_layout_is_accepted() {
+        // Given(前提条件): JS_ROOT 只有新布局 dist/web（index.html + plugins/manifest.json + runtime-js）
+        // When(触发动作): validate_root 校验根目录并定位前端成品目录
+        // Then(预期结果): 校验通过，前端成品目录解析为 dist/web
+        let root = fixture_root_dist_web();
+        assert_eq!(web_dist_dir(&root), root.join("dist/web"));
+        let validated = validate_root(&root).unwrap();
+        assert_eq!(validated, root.canonicalize().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_web_dist_layout_remains_supported() {
+        // Given(前提条件): JS_ROOT 只有旧布局 web/dist
+        // When(触发动作): validate_root 校验根目录并定位前端成品目录
+        // Then(预期结果): 校验通过，前端成品目录仍解析为 web/dist（向后兼容）
+        let root = fixture_root();
+        assert_eq!(web_dist_dir(&root), root.join("web/dist"));
+        assert!(validate_root(&root).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dist_web_layout_wins_when_both_exist() {
+        // Given(前提条件): JS_ROOT 同时存在 dist/web 与旧布局 web/dist
+        // When(触发动作): 定位前端成品目录
+        // Then(预期结果): 优先使用新布局 dist/web
+        let root = fixture_root_dist_web();
+        std::fs::create_dir_all(root.join("web/dist/plugins")).unwrap();
+        std::fs::write(root.join("web/dist/index.html"), "<html>legacy</html>").unwrap();
+        std::fs::write(
+            root.join("web/dist/plugins/manifest.json"),
+            r#"{"rev":"legacy","entries":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(web_dist_dir(&root), root.join("dist/web"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
