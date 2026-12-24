@@ -334,7 +334,7 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
             }
             _ => {
                 return Err(format!(
-                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0>, --port <port>, --trusted-host <host[:port]> (repeatable), --js-dir <dir>, --js-url <url> and --js-sha256 <hex>, got {args:?}"
+                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0>, --port <port>, --trusted-host <host[:port]> (repeatable; host supports * and **), --js-dir <dir>, --js-url <url> and --js-sha256 <hex>, got {args:?}"
                 ));
             }
         }
@@ -768,6 +768,52 @@ mod web_bind_tests {
         .expect("variadic trusted hosts parse");
         assert_eq!(variadic.trusted_hosts.len(), 2);
         assert_eq!(variadic.port, 3080);
+    }
+
+    #[test]
+    fn web_launch_parses_wildcard_and_repeated_trusted_hosts() {
+        let launch = parse_web_launch(&[
+            "--trusted-host".to_string(),
+            "*.example.com".to_string(),
+            "--trusted-host".to_string(),
+            "**.internal.example:3080".to_string(),
+            "--trusted-host".to_string(),
+            "api-*.example.com".to_string(),
+            "--port".to_string(),
+            "3080".to_string(),
+        ])
+        .expect("wildcard trusted hosts parse");
+        assert_eq!(launch.trusted_hosts.len(), 3);
+        assert_eq!(
+            launch.trusted_hosts[0],
+            dsh_host::TrustedHostAuthority::parse("*.example.com").unwrap()
+        );
+        assert_eq!(
+            launch.trusted_hosts[1],
+            dsh_host::TrustedHostAuthority::parse("**.internal.example:3080").unwrap()
+        );
+        assert_eq!(
+            launch.trusted_hosts[2],
+            dsh_host::TrustedHostAuthority::parse("api-*.example.com").unwrap()
+        );
+        assert_eq!(launch.port, 3080);
+
+        let variadic = parse_web_launch(&[
+            "--trusted-host".to_string(),
+            "*.example.com".to_string(),
+            "**.internal.example".to_string(),
+            "--trusted-host".to_string(),
+            "exact.example".to_string(),
+        ])
+        .expect("variadic wildcard trusted hosts parse");
+        assert_eq!(variadic.trusted_hosts.len(), 3);
+
+        let rejected = parse_web_launch(&["--trusted-host".to_string(), "*".to_string()])
+            .expect_err("catch-all wildcard must be rejected");
+        assert!(
+            rejected.contains("bare host[:port] authority"),
+            "{rejected}"
+        );
     }
 
     #[test]

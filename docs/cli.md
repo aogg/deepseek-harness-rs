@@ -50,6 +50,7 @@ dsh --version | -V | --help | -h | --build-info
 dsh web
 dsh web --port 58080
 dsh web --host 0.0.0.0 --port 3080 --trusted-host 192.168.1.10:3080
+dsh web --port 3080 --trusted-host "*.example.com" "**.internal.example:3080"
 dsh web --port 58080 --js-dir /absolute/path/to/deepseek-harness-rs-js
 dsh web --port 58080 --js-url https://example.com/dsh-js-bundle-v0.1.3-alpha.38.tar.gz --js-sha256 <hex>
 ```
@@ -60,7 +61,7 @@ dsh web --port 58080 --js-url https://example.com/dsh-js-bundle-v0.1.3-alpha.38.
 |---|---|---|---|
 | `--host <addr>` | `127.0.0.1` \| `0.0.0.0` | `127.0.0.1` | 监听地址；只能指定一次。`0.0.0.0` 会在启动后向 stderr 打印无传输鉴权 WARNING |
 | `--port <port>` | `0`–`65535` | `3080` | 监听端口；只能指定一次。`0` 表示由系统分配可用端口，就绪后打印实际地址 |
-| `--trusted-host <host[:port]>` | 可信主机；可重复，也可在一个 `--trusted-host` 后连续写多个值（直到下一个 `--` 开头参数） | 无 | 为 `/api` 的 Host/Origin 栅栏追加可信 authority。`host:port` 精确匹配；不带端口匹配任意端口；回环地址始终可信。带路径、用户信息、前导零端口等非法 authority 在启动时直接报错 |
+| `--trusted-host <host[:port]>` | 可信主机；可重复，也可在一个 `--trusted-host` 后连续写多个值（直到下一个 `--` 开头参数） | 无 | 为 `/api` 的 Host/Origin 栅栏追加可信 authority。host 支持通配：`*` 匹配单个 label 内任意字符（不跨 `.`），`**` 作为完整 label 匹配 0 个或多个 label（如 `*.example.com`、`**.example.com`、`*.example.com:3080`）；`host:port` 精确匹配端口，不带端口匹配任意端口；端口不支持通配；回环地址始终可信。带路径、用户信息、前导零端口、纯通配（`*`/`**`）等非法 authority 在启动时直接报错 |
 | `--js-dir <dir>` | 本地目录 | — | 指定 JS 资产根目录（`deepseek-harness-rs-js` 根目录或 bundle 解压目录）；与 `--js-url` 互斥，只能指定一次 |
 | `--js-url <url>` | `https://…`（本机回环 `http://` 允许） | — | 指定 JS 资产网络地址（当前支持 `dsh-js-bundle-v<version>.tar.gz` 归档包）；与 `--js-dir` 互斥，只能指定一次 |
 | `--js-sha256 <hex>` | 64 位十六进制 | — | 对下载到的原始响应体做 sha256 校验；只能指定一次 |

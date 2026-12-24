@@ -2092,13 +2092,148 @@ fn origin_matches_host(origin: &str, host: &str) -> bool {
 }
 
 /// One validated `--trusted-host` entry: a bare `host` or `host:port`
-/// authority, accepted by the `/api` browser-trust fence.
+/// authority, accepted by the `/api` browser-trust fence. The host part may
+/// use `*` (within a single label) and `**` (zero or more whole labels).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedHostAuthority {
-    /// Canonical hostname; IPv6 literals keep their brackets (`[::1]`).
-    host: String,
+    /// Canonical hostname or wildcard host pattern.
+    host: TrustedHostPattern,
     /// Explicit port, or `None` for a port-less entry that matches any port.
     port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrustedHostPattern {
+    /// Canonical exact hostname; IPv6 literals keep their brackets (`[::1]`).
+    Exact(String),
+    /// Dot-separated hostname pattern where labels may contain `*`, and a
+    /// whole `**` label matches zero or more host labels.
+    Wildcard(Vec<PatternLabel>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PatternLabel {
+    Globstar,
+    Glob(String),
+}
+
+impl TrustedHostPattern {
+    fn matches(&self, host: &str) -> bool {
+        match self {
+            Self::Exact(exact) => exact == host,
+            Self::Wildcard(labels) => {
+                // Concrete canonical IPv6 literals are never matched by a
+                // wildcard pattern; wildcard entries reject brackets.
+                if host.starts_with('[') || host.is_empty() {
+                    return false;
+                }
+                let host_labels = host.split('.').collect::<Vec<_>>();
+                wildcard_labels_match(labels, &host_labels)
+            }
+        }
+    }
+}
+
+fn parse_trusted_host_pattern(raw: &str) -> Option<TrustedHostPattern> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || !raw.is_ascii()
+        || raw.contains('[')
+        || raw.contains(']')
+        || raw.contains(':')
+        || raw.contains('%')
+    {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.ends_with('.') || lower.contains("..") {
+        return None;
+    }
+    let raw_labels = lower.split('.').collect::<Vec<_>>();
+    // A catch-all such as `*`, `**`, or `*.*` would disable the Host fence
+    // by accident; require at least one literal character in the pattern.
+    if raw_labels
+        .iter()
+        .all(|label| !label.is_empty() && label.bytes().all(|byte| byte == b'*'))
+    {
+        return None;
+    }
+    let mut labels = Vec::with_capacity(raw_labels.len());
+    for label in raw_labels {
+        if label.is_empty() {
+            return None;
+        }
+        if label == "**" {
+            labels.push(PatternLabel::Globstar);
+            continue;
+        }
+        // `**` is only meaningful as a whole label; reject `***` and
+        // embedded globstars so matching stays unambiguous.
+        if label.contains("**") {
+            return None;
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'*'))
+        {
+            return None;
+        }
+        labels.push(PatternLabel::Glob(label.to_string()));
+    }
+    Some(TrustedHostPattern::Wildcard(labels))
+}
+
+fn wildcard_labels_match(patterns: &[PatternLabel], host_labels: &[&str]) -> bool {
+    let (pattern_count, host_count) = (patterns.len(), host_labels.len());
+    let mut matched = vec![vec![false; host_count + 1]; pattern_count + 1];
+    matched[0][0] = true;
+    for (pattern_index, pattern) in patterns.iter().enumerate() {
+        let row = pattern_index + 1;
+        match pattern {
+            PatternLabel::Globstar => {
+                let mut reachable = false;
+                for host_index in 0..=host_count {
+                    reachable |= matched[row - 1][host_index];
+                    matched[row][host_index] = reachable;
+                }
+            }
+            PatternLabel::Glob(label_pattern) => {
+                for host_index in 1..=host_count {
+                    matched[row][host_index] = matched[row - 1][host_index - 1]
+                        && host_label_matches(label_pattern, host_labels[host_index - 1]);
+                }
+            }
+        }
+    }
+    matched[pattern_count][host_count]
+}
+
+fn host_label_matches(pattern: &str, label: &str) -> bool {
+    // Anchored glob inside one label: `*` matches any byte sequence,
+    // including an empty one, while a literal byte must match exactly.
+    let pattern = pattern.as_bytes();
+    let label = label.as_bytes();
+    let (mut pattern_index, mut label_index) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while label_index < label.len() {
+        if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star = Some((pattern_index, label_index));
+            pattern_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == label[label_index] {
+            pattern_index += 1;
+            label_index += 1;
+        } else if let Some((star_pattern, star_label)) = star {
+            pattern_index = star_pattern + 1;
+            label_index = star_label + 1;
+            star = Some((star_pattern, label_index));
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
 }
 
 impl TrustedHostAuthority {
@@ -2108,7 +2243,13 @@ impl TrustedHostAuthority {
         let invalid =
             || format!("dsh: --trusted-host entry {entry:?} is not a bare host[:port] authority");
         let (host_raw, port_raw) = split_authority(entry).ok_or_else(invalid)?;
-        let host = canonical_host(host_raw).ok_or_else(invalid)?;
+        let (host, canonical) = if host_raw.contains('*') {
+            let pattern = parse_trusted_host_pattern(host_raw).ok_or_else(invalid)?;
+            (pattern, host_raw.to_ascii_lowercase())
+        } else {
+            let host = canonical_host(host_raw).ok_or_else(invalid)?;
+            (TrustedHostPattern::Exact(host.clone()), host)
+        };
         let port = match port_raw {
             Some(port) => {
                 if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -2122,7 +2263,7 @@ impl TrustedHostAuthority {
             }
             None => None,
         };
-        let mut canonical = host.clone();
+        let mut canonical = canonical;
         if let Some(port) = port {
             canonical.push_str(&format!(":{port}"));
         }
@@ -2133,7 +2274,7 @@ impl TrustedHostAuthority {
     }
 
     fn matches(&self, host: &str, port: Option<u16>) -> bool {
-        if self.host != host {
+        if !self.host.matches(host) {
             return false;
         }
         let Some(entry_port) = self.port else {
@@ -6144,6 +6285,133 @@ mod remote_bind_policy_tests {
                 "app.example",
                 Some("https://attacker.example"),
                 Some("same-origin")
+            ),
+            &policy
+        ));
+    }
+
+    #[test]
+    fn trusted_host_single_star_matches_within_one_label() {
+        let policy = trusted_policy(&["*.example.com", "api-*.internal.example"]);
+        assert!(policy.allows_authority("a.example.com"));
+        assert!(policy.allows_authority("a.example.com:3080"));
+        assert!(policy.allows_authority("sub.example.com:443"));
+        assert!(!policy.allows_authority("example.com"));
+        assert!(!policy.allows_authority("a.b.example.com"));
+        assert!(!policy.allows_authority("badexample.com"));
+
+        assert!(policy.allows_authority("api-1.internal.example"));
+        assert!(policy.allows_authority("api-prod-2.internal.example"));
+        assert!(policy.allows_authority("api-.internal.example"));
+        assert!(!policy.allows_authority("api-1.eu.internal.example"));
+    }
+
+    #[test]
+    fn trusted_host_double_star_matches_zero_or_more_labels() {
+        let policy = trusted_policy(&["**.example.com"]);
+        assert!(policy.allows_authority("example.com"));
+        assert!(policy.allows_authority("a.example.com"));
+        assert!(policy.allows_authority("a.b.example.com"));
+        assert!(policy.allows_authority("a.b.example.com:3080"));
+        assert!(!policy.allows_authority("badexample.com"));
+        assert!(!policy.allows_authority("example.com.evil.com"));
+        assert!(!policy.allows_authority("example.com:8080.evil.com"));
+
+        let middle = trusted_policy(&["a.**.example.com"]);
+        assert!(middle.allows_authority("a.example.com"));
+        assert!(middle.allows_authority("a.b.example.com"));
+        assert!(middle.allows_authority("a.b.c.example.com"));
+        assert!(!middle.allows_authority("b.a.example.com"));
+    }
+
+    #[test]
+    fn trusted_host_wildcards_combine_with_ports_and_multiple_entries() {
+        let policy =
+            trusted_policy(&["*.example.com:3080", "**.internal.example", "exact.example"]);
+        assert!(policy.allows_authority("a.example.com:3080"));
+        assert!(!policy.allows_authority("a.example.com:80"));
+        assert!(!policy.allows_authority("a.example.com:8080"));
+        assert!(policy.allows_authority("x.internal.example:9000"));
+        assert!(policy.allows_authority("x.y.internal.example"));
+        assert!(policy.allows_authority("exact.example"));
+
+        let any_port = trusted_policy(&["*.example.com"]);
+        assert!(any_port.allows_authority("a.example.com:8080"));
+        assert!(any_port.allows_authority("a.example.com"));
+
+        let ip = trusted_policy(&["192.168.1.*"]);
+        assert!(ip.allows_authority("192.168.1.20"));
+        assert!(ip.allows_authority("192.168.1.20:3080"));
+        assert!(!ip.allows_authority("192.168.2.20"));
+    }
+
+    #[test]
+    fn trusted_host_wildcard_entries_are_validated() {
+        for valid in [
+            "*.example.com",
+            "**.example.com",
+            "a.**.example.com",
+            "api-*.example.com",
+            "192.168.1.*",
+            "*.example.com:3080",
+            "**.Example.COM",
+        ] {
+            assert!(TrustedHostAuthority::parse(valid).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "*",
+            "**",
+            "*.*",
+            "*.**",
+            "***.example.com",
+            "a.**b.example.com",
+            "*.example.com:*",
+            "*.example.com:080",
+            "*.example.com/path",
+            "user@*.example.com",
+            "[::*]:3080",
+            "*..example.com",
+            "*.example.com.",
+            "*.exa mple.com",
+        ] {
+            assert!(TrustedHostAuthority::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn trusted_host_wildcards_keep_request_and_origin_fences() {
+        let policy = trusted_policy(&["*.example.com"]);
+        assert!(trusted_web_headers(
+            &headers(
+                "a.example.com",
+                Some("https://a.example.com"),
+                Some("same-origin")
+            ),
+            &policy
+        ));
+        // Wildcard characters in the actual request Host are never accepted.
+        assert!(!trusted_web_headers(
+            &headers("*.example.com", None, None),
+            &policy
+        ));
+        assert!(!trusted_web_headers(
+            &headers("a.*.example.com", None, None),
+            &policy
+        ));
+        // A trusted wildcard Host must still match the exact Origin.
+        assert!(!trusted_web_headers(
+            &headers(
+                "a.example.com",
+                Some("https://b.example.com"),
+                Some("same-origin")
+            ),
+            &policy
+        ));
+        assert!(!trusted_web_headers(
+            &headers(
+                "a.example.com",
+                Some("https://a.example.com"),
+                Some("cross-site")
             ),
             &policy
         ));
