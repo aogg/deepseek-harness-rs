@@ -25,6 +25,7 @@ pub mod in_process;
 pub mod index;
 pub mod lifecycle;
 pub mod list_children;
+pub mod model_selection;
 pub mod parallel_quota;
 pub mod projection;
 pub mod resident_quota;
@@ -54,6 +55,10 @@ pub use crate::error::SubagentError;
 pub use crate::in_process::{InProcessRunOptions, start_in_process_run, to_stop_reason};
 pub use crate::index::{SubagentPlugin, SubagentRuntime};
 pub use crate::list_children::{SubagentDescendantListEntry, SubagentListEntry};
+pub use crate::model_selection::{
+    AllowedModelRoute, SUBAGENT_MODEL_SELECTION_NAMESPACE, SUBAGENT_MODEL_SELECTION_SERVICE,
+    SubagentModelSelectionConfig, assert_allowed_model_routes, record_child_model_selection,
+};
 pub use crate::projection::{
     SubagentIdentityProjection, SubagentTimingProjection, same_lifecycle,
     subagent_identity_projection_definition, subagent_timing_projection_definition,

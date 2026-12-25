@@ -12,6 +12,8 @@
 //!   the TS apply does; registration runs on the calling context.
 
 pub mod invariant;
+pub mod list_models;
+pub mod model_selection;
 
 use std::sync::Arc;
 
@@ -53,6 +55,12 @@ pub struct Config {
     pub tool_filter: Option<dsh_tools::ToolRestriction>,
     /// Maximum child depth (default `1`), or `provider-managed`.
     pub max_depth: Option<u64>,
+    /// Expose optional child route fields (`provider`/`model`/`reasoning_effort`)
+    /// on this tool instance (default false; official `modelSelection`).
+    pub model_selection: bool,
+    /// Register the shared `list_subagent_models` discovery tool for this
+    /// scope (default false; official `modelDiscovery`). One owner per scope.
+    pub model_discovery: bool,
 }
 
 impl Default for Config {
@@ -66,6 +74,8 @@ impl Default for Config {
             persona: None,
             tool_filter: None,
             max_depth: Some(dsh_subagent::resident_quota::DEFAULT_MAX_DEPTH),
+            model_selection: false,
+            model_discovery: false,
         }
     }
 }
@@ -159,42 +169,98 @@ fn provider_wording(inherits_conversation: bool) -> (String, String) {
     }
 }
 
-fn subagent_parameters(prompt_description: &str) -> serde_json::Value {
+fn subagent_parameters(
+    prompt_description: &str,
+    model_selection: bool,
+    model_discovery: bool,
+) -> serde_json::Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "description".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": "A short (3-5 word) description of the delegated task, for display."
+        }),
+    );
+    properties.insert(
+        "prompt".to_string(),
+        serde_json::json!({
+            "type": "string",
+            "description": prompt_description
+        }),
+    );
+    if model_selection {
+        let provider_source = if model_discovery {
+            " Use a provider id listed by `list_subagent_models`."
+        } else {
+            ""
+        };
+        properties.insert(
+            "provider".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "description": format!("LLM provider id for the subagent. Set it with `model` only when the task requires a specific model.{provider_source}")
+            }),
+        );
+        properties.insert(
+            "model".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "description": "Model id within that provider; requires `provider`."
+            }),
+        );
+        properties.insert(
+            "reasoning_effort".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "description": "Reasoning effort id; requires `provider` and `model`. Omit to use that model's default effort."
+            }),
+        );
+    }
+    properties.insert(
+        "max_tokens".to_string(),
+        serde_json::json!({
+            "type": "integer",
+            "description": "Optional maximum output tokens for this child only. Values below 1 are rejected by the tool body."
+        }),
+    );
     serde_json::json!({
         "type": "object",
-        "properties": {
-            "description": {
-                "type": "string",
-                "description": "A short (3-5 word) description of the delegated task, for display."
-            },
-            "prompt": {
-                "type": "string",
-                "description": prompt_description
-            },
-            "provider": {
-                "type": "string",
-                "description": "Optional requested provider route for this child only. It must name a provider registered in the parent Host."
-            },
-            "model": {
-                "type": "string",
-                "description": "Optional requested model id for this child only. The selected provider validates the id."
-            },
-            "reasoning_effort": {
-                "type": "string",
-                "description": "Optional adapter-owned reasoning effort for this child only. Use the exact id advertised by the selected model; built-in GPT-5 routes expose max (dispatched as OpenAI xhigh). Omit it to keep the configured/provider default behavior."
-            },
-            "max_tokens": {
-                "type": "integer",
-                "description": "Optional maximum output tokens for this child only. Values below 1 are rejected by the tool body."
-            }
-        },
+        "properties": serde_json::Value::Object(properties),
         "required": ["description", "prompt"],
         "additionalProperties": false
     })
 }
 
-fn resolve_requested_provider(mounted: &str, requested: Option<&str>) -> String {
-    requested.unwrap_or(mounted).to_string()
+fn parse_agent_options(value: &serde_json::Value) -> Result<AgentOptions, String> {
+    let Some(object) = value.as_object() else {
+        return Err("agentOptions must be an object".to_string());
+    };
+    let mut options = AgentOptions::default();
+    if let Some(provider) = object.get("provider").and_then(serde_json::Value::as_str) {
+        options.provider = Some(provider.to_string());
+    }
+    if let Some(model) = object.get("model").and_then(serde_json::Value::as_str) {
+        options.model = Some(model.to_string());
+    }
+    if let Some(effort) = object
+        .get("reasoningEffort")
+        .and_then(serde_json::Value::as_str)
+        .filter(|effort| !effort.is_empty())
+    {
+        options.reasoning_effort = Some(dsh_llm::ReasoningEffortId::new(effort));
+    }
+    if let Some(max_tokens) = object.get("maxTokens").and_then(serde_json::Value::as_u64) {
+        if max_tokens == 0 {
+            return Err("agentOptions.maxTokens must be at least 1".to_string());
+        }
+        options.max_tokens = Some(max_tokens);
+    }
+    if let Some(mode) = object.get("executionMode") {
+        options.execution_mode = serde_json::from_value(mode.clone())
+            .map_err(|_| "agentOptions.executionMode must be \"standard\" or \"ultra\"".to_string())?;
+    }
+    Ok(options)
 }
 
 /// Install the tool, mirroring the provider lifecycle (TS `apply`).
@@ -218,6 +284,9 @@ pub fn apply(ctx: &Context, config: &Config) -> Result<(), String> {
             config.provider
         ));
     };
+    if config.model_discovery {
+        list_models::register(ctx)?;
+    }
     mount_tool(ctx, &tools, &subagents, provider, config, &tool_name)
 }
 
@@ -241,13 +310,30 @@ fn mount_tool(
         dsh_subagent::assert_subagent_max_depth(Some(max_depth))
             .map_err(|message| format!("tool-subagent: {message}"))?;
     }
+    if config.agent_options.is_some() && !provider.capabilities().agent_options {
+        return Err(format!(
+            "tool-subagent: provider \"{}\" does not support child agentOptions",
+            provider.name()
+        ));
+    }
+    if config.model_selection && !provider.capabilities().agent_options {
+        return Err(format!(
+            "tool-subagent: provider \"{}\" does not support child model selection",
+            provider.name()
+        ));
+    }
     let (description, prompt_description) = provider_wording(provider.inherits_parent_context());
-    let description = description
+    let mut description = description
         + if background_enabled {
             " This call waits for the result by default. Set `run_in_background: true` to return a job id; collect with `job_output` and stop with `job_kill`."
         } else {
             " This call waits for the subagent and returns its result."
         };
+    if config.model_selection && provider.inherits_parent_context() {
+        description.push_str(
+            " Changing the route can prevent provider-side reuse of the inherited conversation prefix.",
+        );
+    }
 
     let ctx_for_tool = ctx.clone();
     let provider_for_tool = config.provider.clone();
@@ -256,7 +342,11 @@ fn mount_tool(
     let definition = ToolDefinition {
         name: tool_name.to_string(),
         description,
-        parameters: subagent_parameters(&prompt_description),
+        parameters: subagent_parameters(
+            &prompt_description,
+            config.model_selection,
+            config.model_discovery,
+        ),
         output: ToolOutputDefinition {
             schema: serde_json::json!({
                 "oneOf": [
@@ -324,36 +414,68 @@ fn mount_tool(
                         "subagent tool requires a calling agent (exec.agent was undefined)",
                     ));
                 };
-                let mut agent_options = config.agent_options.clone();
-                let requested_provider = args
-                    .get("provider")
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let requested_model = args
-                    .get("model")
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                if requested_model.is_some() && requested_provider.is_none() {
-                    return Err(ToolBodyError::plain(
-                        "requested provider/model route needs `provider` whenever `model` is set",
-                    ));
+                let parent_selection = dsh_agent::current_agent_selection(parent.as_ref());
+                let model_request = model_selection::delegation_model_request(&args);
+                let has_model_request =
+                    model_selection::has_delegation_model_request(&model_request);
+                let selection_config = model_selection::model_selection_config(&ctx);
+                let policy = if config.model_selection && has_model_request {
+                    match selection_config.as_ref() {
+                        Some(settings) => settings
+                            .allowed_routes()
+                            .map_err(model_selection::subagent_error)?
+                            .map(|routes| model_selection::ModelSelectionPolicy { routes }),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let settings_route = if !has_model_request
+                    && config.model_selection
+                    && config.agent_options.as_ref().is_none_or(|options| {
+                        options.provider.is_none() && options.model.is_none()
+                    }) {
+                    selection_config
+                        .as_ref()
+                        .and_then(|settings| settings.default_route())
+                } else {
+                    None
+                };
+                let mut configured_child = config.agent_options.clone();
+                if let Some(route) = &settings_route {
+                    let options = configured_child.get_or_insert_with(AgentOptions::default);
+                    options.provider = Some(route.provider.clone());
+                    options.model = Some(route.model.clone());
+                    options.reasoning_effort = None;
                 }
-                let provider = resolve_requested_provider(&provider, requested_provider);
-                if let Some(model) = requested_model {
-                    agent_options
-                        .get_or_insert_with(AgentOptions::default)
-                        .model = Some(model.to_string());
-                }
-                if let Some(effort) = args
-                    .get("reasoning_effort")
-                    .and_then(|value| value.as_str())
-                    .filter(|effort| !effort.trim().is_empty())
-                {
-                    agent_options
-                        .get_or_insert_with(AgentOptions::default)
-                        .reasoning_effort = Some(dsh_llm::ReasoningEffortId::new(effort));
+                let mut agent_options = model_selection::requested_agent_options(
+                    configured_child,
+                    &model_request,
+                    config.model_selection,
+                    policy.as_ref(),
+                    parent_selection.as_ref(),
+                )?;
+                let requires_route_preflight = has_model_request
+                    || model_selection::has_configured_llm_selection(config.agent_options.as_ref())
+                    || settings_route.is_some();
+                if requires_route_preflight {
+                    let Some(llm) = ctx
+                        .get_typed::<Arc<dsh_llm::LlmRuntime>>("llm", false)
+                        .map(|slot| slot.as_ref().clone())
+                    else {
+                        return Err(ToolBodyError::plain(
+                            "cannot resolve the selected child LLM route because the `llm` service is unavailable",
+                        ));
+                    };
+                    let inherit_parent_reasoning_effort =
+                        settings_route.is_none() && !has_model_request;
+                    model_selection::preflight_child_llm_route(
+                        &llm,
+                        parent_selection.as_ref(),
+                        agent_options.as_ref(),
+                        inherit_parent_reasoning_effort,
+                    )
+                    .await?;
                 }
                 if let Some(max_tokens) = args.get("max_tokens").and_then(|value| value.as_u64()) {
                     if max_tokens == 0 {
@@ -409,7 +531,7 @@ fn mount_tool(
                                 signal,
                             })
                             .await
-                            .map_err(|error| ToolBodyError::plain(error.message))?;
+                            .map_err(model_selection::subagent_error)?;
                         return Ok(serde_json::json!({
                             "kind": "continuable",
                             "subagentId": started.child_id.as_str(),
@@ -460,7 +582,7 @@ fn mount_tool(
                 let run = subagents
                     .start(&provider, request)
                     .await
-                    .map_err(|error| ToolBodyError::plain(error.message))?;
+                    .map_err(model_selection::subagent_error)?;
                 settle_foreground_run(run)
                     .await
                     .map_err(ToolBodyError::plain)
@@ -597,6 +719,19 @@ impl Plugin for ToolSubagentPlugin {
                     Some(value) => Some(value.as_u64().or_else(||value.as_f64().filter(|number|number.is_finite()&&*number>=0.0&&number.fract()==0.0&&*number<=9_007_199_254_740_991.0).map(|number|number as u64)).ok_or_else(||PluginError::from(anyhow::anyhow!("maxDepth must be a nonnegative safe integer or provider-managed")))?),
                     None => Some(dsh_subagent::resident_quota::DEFAULT_MAX_DEPTH),
                 },
+                agent_options: value
+                    .get("agentOptions")
+                    .map(parse_agent_options)
+                    .transpose()
+                    .map_err(|error| PluginError::from(anyhow::anyhow!(error)))?,
+                model_selection: value
+                    .get("modelSelection")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                model_discovery: value
+                    .get("modelDiscovery")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
                 ..Default::default()
             }
         } else {
@@ -608,15 +743,21 @@ impl Plugin for ToolSubagentPlugin {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_requested_provider, subagent_parameters};
+    use super::subagent_parameters;
+    use crate::model_selection::{
+        DelegationModelRequest, ModelSelectionPolicy, delegation_model_request,
+        has_delegation_model_request, requested_agent_options,
+    };
+    use dsh_agent::{AgentOptions, ModelSelection};
+    use dsh_subagent::AllowedModelRoute;
 
     #[test]
-    fn schema_exposes_optional_per_call_reasoning_effort() {
-        let schema = subagent_parameters("task");
-        assert_eq!(
-            schema.pointer("/properties/reasoning_effort/type"),
-            Some(&serde_json::json!("string"))
-        );
+    fn schema_omits_model_selection_fields_by_default() {
+        let schema = subagent_parameters("task", false, false);
+        for field in ["provider", "model", "reasoning_effort"] {
+            assert!(schema.pointer(&format!("/properties/{field}")).is_none());
+        }
+        assert!(schema.pointer("/properties/max_tokens").is_some());
         assert_eq!(
             schema.pointer("/required"),
             Some(&serde_json::json!(["description", "prompt"]))
@@ -624,27 +765,101 @@ mod tests {
     }
 
     #[test]
-    fn schema_exposes_optional_per_call_route() {
-        let schema = subagent_parameters("task");
+    fn schema_exposes_optional_per_call_route_when_enabled() {
+        let schema = subagent_parameters("task", true, true);
         for field in ["provider", "model", "reasoning_effort", "max_tokens"] {
             assert!(
                 schema.pointer(&format!("/properties/{field}")).is_some(),
                 "missing per-call field {field}"
             );
         }
-        assert_eq!(
-            schema.pointer("/required"),
-            Some(&serde_json::json!(["description", "prompt"]))
-        );
+        assert!(schema
+            .pointer("/properties/provider/description")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.contains("list_subagent_models")));
         assert!(
             schema.pointer("/properties/max_tokens/minimum").is_none(),
             "tool schemas must stay inside the supported JSON-schema subset"
         );
     }
 
+    fn parent(provider: &str, model: &str) -> ModelSelection {
+        ModelSelection {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            reasoning_effort: Some(dsh_llm::ReasoningEffortId::new("high")),
+            execution_mode: dsh_llm::ExecutionMode::Standard,
+        }
+    }
+
     #[test]
-    fn per_call_provider_overrides_the_mounted_provider() {
-        assert_eq!(resolve_requested_provider("spawn", Some("codex")), "codex");
-        assert_eq!(resolve_requested_provider("spawn", None), "spawn");
+    fn disabled_selection_only_allows_the_parent_route() {
+        let request = delegation_model_request(&serde_json::json!({
+            "provider": "p", "model": "same"
+        }));
+        let parent_selection = parent("p", "same");
+        let allowed = requested_agent_options(
+            None,
+            &request,
+            true,
+            None,
+            Some(&parent_selection),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(allowed.provider.as_deref(), Some("p"));
+        assert_eq!(allowed.model.as_deref(), Some("same"));
+        assert!(allowed.reasoning_effort.is_none());
+
+        let denied = delegation_model_request(&serde_json::json!({
+            "provider": "p", "model": "other"
+        }));
+        let error = requested_agent_options(
+            None,
+            &denied,
+            true,
+            None,
+            Some(&parent_selection),
+        )
+        .unwrap_err();
+        assert_eq!(error.info.as_ref().map(|i| i.code.as_str()), Some("MODEL_ROUTE_NOT_ALLOWED"));
+    }
+
+    #[test]
+    fn explicit_route_requires_enabled_policy_and_complete_pair() {
+        let request = delegation_model_request(&serde_json::json!({ "provider": "p" }));
+        let error = requested_agent_options(None, &request, false, None, None).unwrap_err();
+        assert_eq!(error.info.as_ref().map(|i| i.code.as_str()), Some("MODEL_SELECTION_DISABLED"));
+
+        let error = requested_agent_options(None, &request, true, None, None).unwrap_err();
+        assert_eq!(error.info.as_ref().map(|i| i.code.as_str()), Some("INVALID_ARGS"));
+
+        let allowed_request = delegation_model_request(&serde_json::json!({
+            "provider": "p", "model": "m"
+        }));
+        let policy = ModelSelectionPolicy {
+            routes: vec![AllowedModelRoute {
+                provider: "p".to_string(),
+                model: "m".to_string(),
+            }],
+        };
+        let options = requested_agent_options(None, &allowed_request, true, Some(&policy), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(options.provider.as_deref(), Some("p"));
+        assert_eq!(options.model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn empty_strings_count_as_omitted() {
+        let request = delegation_model_request(&serde_json::json!({
+            "provider": " ", "model": "", "reasoning_effort": ""
+        }));
+        assert!(!has_delegation_model_request(&request));
+        assert_eq!(request, DelegationModelRequest::default());
+        let configured = AgentOptions::default();
+        assert!(requested_agent_options(Some(configured), &request, false, None, None)
+            .unwrap()
+            .is_some());
     }
 }

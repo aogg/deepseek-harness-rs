@@ -2362,6 +2362,7 @@ dependencies = [
  "dsh-tool-str-replace-editor",
  "dsh-tool-subagent",
  "dsh-tool-subagent-control",
+ "dsh-tool-switch-model",
  "dsh-tool-terminal",
  "dsh-tool-todo",
  "dsh-tool-voice-command",
@@ -4248,6 +4249,20 @@ dependencies = [
  "dsh-session-projection",
  "dsh-subagent",
  "dsh-system-prompt",
+ "dsh-tools",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "dsh-tool-switch-model"
+version = "0.1.0-rc.8"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cordis",
+ "dsh-agent",
+ "dsh-llm",
  "dsh-tools",
  "serde_json",
  "tokio",

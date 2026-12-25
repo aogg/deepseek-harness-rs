@@ -103,6 +103,7 @@ pub const CLIENT_REQUEST_METHODS: &[&str] = &[
     "subagent.interrupt",
     "subagent.list",
     "subagent.prompt",
+    "subagent.selectModelByUser",
     "workspace.archiveSession",
     "workspace.cancelCreate",
     "workspace.create",

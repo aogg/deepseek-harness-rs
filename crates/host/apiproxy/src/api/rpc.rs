@@ -88,6 +88,8 @@ pub enum RpcErrorCode {
     SubagentNotResumable,
     SubagentUnauthorized,
     SubagentDeliveryUnavailable,
+    SubagentModelUnavailable,
+    SubagentModelSelectionUnavailable,
     Internal,
 }
 
@@ -150,6 +152,8 @@ impl RpcErrorCode {
             Self::SubagentNotResumable => "subagent-not-resumable",
             Self::SubagentUnauthorized => "subagent-unauthorized",
             Self::SubagentDeliveryUnavailable => "subagent-delivery-unavailable",
+            Self::SubagentModelUnavailable => "subagent-model-unavailable",
+            Self::SubagentModelSelectionUnavailable => "subagent-model-selection-unavailable",
             Self::Internal => "internal",
         }
     }
@@ -209,6 +213,8 @@ impl RpcErrorCode {
             "subagent-not-resumable" => Self::SubagentNotResumable,
             "subagent-unauthorized" => Self::SubagentUnauthorized,
             "subagent-delivery-unavailable" => Self::SubagentDeliveryUnavailable,
+            "subagent-model-unavailable" => Self::SubagentModelUnavailable,
+            "subagent-model-selection-unavailable" => Self::SubagentModelSelectionUnavailable,
             "internal" => Self::Internal,
             _ => return None,
         })
@@ -491,6 +497,8 @@ pub enum RpcError {
     SubagentNotResumable(RpcErrorBody<ChildSessionIdDetails>),
     SubagentUnauthorized(RpcErrorBody<ChildSessionIdDetails>),
     SubagentDeliveryUnavailable(RpcErrorBody<ChildSessionIdDetails>),
+    SubagentModelUnavailable(RpcErrorBody<ChildSessionIdDetails>),
+    SubagentModelSelectionUnavailable(RpcErrorBody<ChildSessionIdDetails>),
     Internal(RpcErrorBody<EmptyDetails>),
 }
 
@@ -572,6 +580,8 @@ impl RpcError {
             Self::SubagentNotResumable(_) => RpcErrorCode::SubagentNotResumable,
             Self::SubagentUnauthorized(_) => RpcErrorCode::SubagentUnauthorized,
             Self::SubagentDeliveryUnavailable(_) => RpcErrorCode::SubagentDeliveryUnavailable,
+            Self::SubagentModelUnavailable(_) => RpcErrorCode::SubagentModelUnavailable,
+            Self::SubagentModelSelectionUnavailable(_) => RpcErrorCode::SubagentModelSelectionUnavailable,
             Self::Internal(_) => RpcErrorCode::Internal,
         }
     }
@@ -630,6 +640,8 @@ impl RpcError {
             Self::SubagentNotResumable(body) => &body.message,
             Self::SubagentUnauthorized(body) => &body.message,
             Self::SubagentDeliveryUnavailable(body) => &body.message,
+            Self::SubagentModelUnavailable(body) => &body.message,
+            Self::SubagentModelSelectionUnavailable(body) => &body.message,
             Self::Internal(body) => &body.message,
         }
     }

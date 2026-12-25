@@ -3,10 +3,12 @@
 
 use std::sync::Arc;
 
-use cordis::{Context, Disposer, EventOptions, Listener, NextFn, arc, downcast};
-use dsh_llm::{LlmCallConfig, ReasoningEffortId};
+use cordis::{Context, Disposer, EventOptions, Listener, NextFn, Service, arc, downcast};
+use dsh_llm::{ExecutionMode, LlmCallConfig, ReasoningEffortId};
 use dsh_system_prompt::SharedAssembly;
 use parking_lot::Mutex;
+
+use crate::{Agent, AgentOptions};
 
 /// A switch is conversation context, not a system-prompt mutation: keeping
 /// it in the durable message history preserves the stable cache prefix.
@@ -66,17 +68,402 @@ fn is_context_snapshot(message: &dsh_llm::UserMessage) -> bool {
 }
 
 /// Complete provider, model, and optional reasoning effort selected for one
-/// live Agent.
-#[derive(Debug, Clone, PartialEq)]
+/// live Agent. Serialized form matches the official `model/selection` session
+/// event and `session.selectModel` wire payload.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
-    pub execution_mode: dsh_llm::ExecutionMode,
+    #[serde(default, skip_serializing_if = "ExecutionMode::is_standard")]
+    pub execution_mode: ExecutionMode,
 
     /// Registered provider route.
     pub provider: String,
     /// Provider-owned model id.
     pub model: String,
     /// Adapter-owned reasoning effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffortId>,
+}
+
+impl ModelSelection {
+    /// Project a complete selection from resolved Agent options.
+    pub fn from_agent_options(options: &AgentOptions) -> Option<Self> {
+        Some(Self {
+            execution_mode: options.execution_mode,
+            provider: options.provider.clone()?,
+            model: options.model.clone()?,
+            reasoning_effort: options.reasoning_effort.clone(),
+        })
+    }
+}
+
+/// Read a durable selection from session events: the latest `model/selection`
+/// wins; a session without one falls back to its latest persisted
+/// `request/header` config (ignoring adapter-materialized default effort).
+pub fn model_selection_from_events(events: &[dsh_session::SessionEvent]) -> Option<ModelSelection> {
+    if let Some(selected) = events.iter().rev().find_map(|event| {
+        if event.type_ != "model/selection" {
+            return None;
+        }
+        serde_json::from_value::<ModelSelection>(event.data.clone()).ok()
+    }) {
+        return Some(selected);
+    }
+    events.iter().rev().find_map(|event| {
+        if event.type_ != "request/header" {
+            return None;
+        }
+        let config = event.data.get("header")?.get("config")?;
+        let default_effort = event
+            .data
+            .pointer("/header/adapterDefaults/reasoningEffort")
+            == Some(&serde_json::Value::Bool(true));
+        Some(ModelSelection {
+            execution_mode: config
+                .get("executionMode")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default(),
+            provider: config.get("provider")?.as_str()?.to_string(),
+            model: config.get("model")?.as_str()?.to_string(),
+            reasoning_effort: config
+                .get("reasoningEffort")
+                .filter(|_| !default_effort)
+                .and_then(serde_json::Value::as_str)
+                .map(ReasoningEffortId::new),
+        })
+    })
+}
+
+/// Read the durable model selection currently projected for `session`.
+pub fn persisted_model_selection(
+    session: &dsh_session::Session,
+) -> Result<Option<ModelSelection>, String> {
+    for kind in ["model/selection", "request/header"] {
+        let mut selected = None;
+        session.find_event_rev(|event| {
+            if event.type_ == kind {
+                selected = model_selection_from_events(std::slice::from_ref(event));
+            }
+            selected.is_some()
+        })?;
+        if selected.is_some() {
+            return Ok(selected);
+        }
+    }
+    Ok(None)
+}
+
+/// Append a durable `model/selection` event for one Agent/session.
+pub fn append_model_selection(
+    session: &dsh_session::Session,
+    selection: &ModelSelection,
+) -> Result<(), String> {
+    let value = serde_json::to_value(selection).map_err(|error| error.to_string())?;
+    session.append("model/selection", value, None)?;
+    Ok(())
+}
+
+/// Mutable selection state attached to this exact live Agent scope, when
+/// model selection has been installed.
+pub fn model_selection_state(ctx: &Context) -> Option<Arc<Mutex<ModelSelectionRef>>> {
+    ctx.get_typed::<Arc<Mutex<ModelSelectionRef>>>(&model_selection_service_name(ctx), false)
+        .map(|slot| slot.as_ref().clone())
+}
+
+/// The model selection the Agent will use for its next request. Reads the
+/// live selection projection first, then durable session events, then the
+/// Agent's creation-time options.
+pub fn current_agent_selection(agent: &dyn Agent) -> Option<ModelSelection> {
+    if let Some(state) = model_selection_state(agent.ctx())
+        && let Some(selected) = state.lock().resolved_current()
+    {
+        return Some(selected);
+    }
+    if let Ok(Some(selected)) = persisted_model_selection(agent.session()) {
+        return Some(selected);
+    }
+    if let Some(header) = agent.session().request_header() {
+        return Some(ModelSelection {
+            execution_mode: header.config.execution_mode,
+            provider: header.config.provider,
+            model: header.config.model,
+            reasoning_effort: header.config.reasoning_effort,
+        });
+    }
+    ModelSelection::from_agent_options(agent.options())
+}
+
+/// Ensure this Agent has a live model-selection projection installed. Used by
+/// child Agents and non-API-created Agents, whose route initially comes from
+/// their `AgentOptions` or durable session events.
+pub async fn ensure_agent_model_selection(
+    agent: &Arc<dyn Agent>,
+) -> Arc<Mutex<ModelSelectionRef>> {
+    if let Some(state) = model_selection_state(agent.ctx()) {
+        return state;
+    }
+    let weak = Arc::downgrade(agent);
+    let state = Arc::new(Mutex::new(ModelSelectionRef::with_resolver(Arc::new(
+        move || {
+            let agent = weak.upgrade()?;
+            if let Ok(Some(selected)) = persisted_model_selection(agent.session()) {
+                return Some(selected);
+            }
+            if let Some(header) = agent.session().request_header() {
+                return Some(ModelSelection {
+                    execution_mode: header.config.execution_mode,
+                    provider: header.config.provider,
+                    model: header.config.model,
+                    reasoning_effort: header.config.reasoning_effort,
+                });
+            }
+            ModelSelection::from_agent_options(agent.options())
+        },
+    ))));
+    let _ = install_model_selection(agent.ctx(), state.clone()).await;
+    state
+}
+
+/// Recorder for extensible Agent-triggered model switches: extensions may
+/// call [`AgentModelSwitch::switch`] directly or subscribe to the
+/// `agent/model-switch` event after a durable switch.
+#[derive(Debug, Clone)]
+pub struct ModelSwitchTarget {
+    /// New provider route; must be supplied together with `model`.
+    pub provider: Option<String>,
+    /// New model id; must be supplied together with `provider`.
+    pub model: Option<String>,
+    /// `None` keeps the route's effort semantics (current effort for an
+    /// unchanged route, model default for a route change); `Some(None)` clears
+    /// an explicit effort; `Some(Some(id))` selects one.
+    pub reasoning_effort: Option<Option<ReasoningEffortId>>,
+    /// Explicit execution mode override (defaults to standard on changes).
+    pub execution_mode: Option<ExecutionMode>,
+}
+
+impl ModelSwitchTarget {
+    /// Switch both route and (optionally) reasoning effort.
+    pub fn route(
+        provider: impl Into<String>,
+        model: impl Into<String>,
+        reasoning_effort: Option<ReasoningEffortId>,
+    ) -> Self {
+        Self {
+            provider: Some(provider.into()),
+            model: Some(model.into()),
+            reasoning_effort: Some(reasoning_effort),
+            execution_mode: None,
+        }
+    }
+
+    /// Change only reasoning effort on the current route (`None` resets to the
+    /// selected model's default effort).
+    pub fn effort(reasoning_effort: Option<ReasoningEffortId>) -> Self {
+        Self {
+            provider: None,
+            model: None,
+            reasoning_effort: Some(reasoning_effort),
+            execution_mode: None,
+        }
+    }
+}
+
+/// Coded failure for a refused model switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSwitchError {
+    pub code: String,
+    pub message: String,
+}
+
+impl ModelSwitchError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ModelSwitchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ModelSwitchError {}
+
+/// Payload of the `agent/model-switch` notification event emitted after a
+/// durable switch. Listener payloads are downcast from `ArcValue`.
+#[derive(Debug, Clone)]
+pub struct AgentModelSwitchEvent {
+    pub session_id: dsh_session::SessionId,
+    pub previous: Option<ModelSelection>,
+    pub selected: ModelSelection,
+    /// Who requested the switch (`tool:switch_model`, `rpc:session.selectModel`, ...).
+    pub trigger: String,
+}
+
+/// Cordis service name of [`AgentModelSwitch`].
+pub const AGENT_MODEL_SWITCH_SERVICE: &str = "agentModelSwitch";
+
+/// Shared switch service: persist a validated selection, update the live
+/// projection so the Agent's next request uses it, and notify observers.
+pub struct AgentModelSwitch {
+    ctx: Context,
+}
+
+impl Service for AgentModelSwitch {
+    fn service_name(&self) -> &'static str {
+        AGENT_MODEL_SWITCH_SERVICE
+    }
+}
+
+impl AgentModelSwitch {
+    /// Create and register the `agentModelSwitch` service on `ctx`.
+    pub fn install(ctx: &Context) -> Arc<Self> {
+        let service = Arc::new(Self { ctx: ctx.clone() });
+        ctx.register_service(service.clone());
+        service
+    }
+
+    /// Look up the installed switch service from any Agent or root context.
+    pub fn from_context(ctx: &Context) -> Option<Arc<Self>> {
+        ctx.get_typed::<Self>(AGENT_MODEL_SWITCH_SERVICE, false)
+    }
+
+    /// Validate through the live LLM runtime, persist `model/selection`, and
+    /// make the selection effective from the Agent's next request. A route
+    /// change is announced to the model by the existing model-switch notice;
+    /// an effort-only change updates requests without a notice.
+    pub async fn switch(
+        &self,
+        agent: &Arc<dyn Agent>,
+        target: ModelSwitchTarget,
+        trigger: &str,
+    ) -> Result<ModelSelection, ModelSwitchError> {
+        let llm = agent
+            .ctx()
+            .get_typed::<Arc<dsh_llm::LlmRuntime>>("llm", false)
+            .or_else(|| self.ctx.get_typed::<Arc<dsh_llm::LlmRuntime>>("llm", false))
+            .map(|slot| slot.as_ref().clone())
+            .ok_or_else(|| {
+                ModelSwitchError::new(
+                    "MODEL_SWITCH_UNAVAILABLE",
+                    "the llm service is not composed",
+                )
+            })?;
+        let previous = current_agent_selection(agent.as_ref());
+        let (provider, model, effort, execution_mode) = match (
+            target.provider.as_deref(),
+            target.model.as_deref(),
+        ) {
+            (Some(provider), Some(model)) => {
+                if provider.trim().is_empty() || model.trim().is_empty() {
+                    return Err(ModelSwitchError::new(
+                        "INVALID_MODEL_SELECTION",
+                        "provider and model ids must be non-empty",
+                    ));
+                }
+                (
+                    provider.to_string(),
+                    model.to_string(),
+                    target.reasoning_effort.unwrap_or(None),
+                    target.execution_mode.unwrap_or(ExecutionMode::Standard),
+                )
+            }
+            (None, None) => {
+                let Some(current) = previous.clone() else {
+                    return Err(ModelSwitchError::new(
+                        "INVALID_MODEL_SELECTION",
+                        "no current model selection is available; supply provider and model together",
+                    ));
+                };
+                let effort_was_supplied = target.reasoning_effort.is_some();
+                let effort = match &target.reasoning_effort {
+                    Some(effort) => effort.clone(),
+                    None => current.reasoning_effort.clone(),
+                };
+                let execution_mode = target.execution_mode.unwrap_or_else(|| {
+                    if effort_was_supplied {
+                        ExecutionMode::Standard
+                    } else {
+                        current.execution_mode
+                    }
+                });
+                (current.provider, current.model, effort, execution_mode)
+            }
+            _ => {
+                return Err(ModelSwitchError::new(
+                    "INVALID_MODEL_SELECTION",
+                    "provider and model must be supplied together",
+                ));
+            }
+        };
+        let resolved = llm
+            .resolve_call_config(
+                &LlmCallConfig {
+                    execution_mode,
+                    provider,
+                    model,
+                    reasoning_effort: effort,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|error| ModelSwitchError::new(error.code, error.message))?;
+        let pending_images = agent
+            .inbox()
+            .next_turn()
+            .into_iter()
+            .chain(agent.inbox().next_step())
+            .any(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, dsh_llm::ContentBlock::Image { .. }))
+            });
+        if pending_images {
+            let explicitly_rejects_images = llm
+                .resolve_model_info(&resolved.provider, &resolved.model, None)
+                .await
+                .is_ok_and(|model| {
+                    model.input_modalities.as_ref().is_some_and(|modalities| {
+                        !modalities.contains(&dsh_llm::ModelModality::Image)
+                    })
+                });
+            if explicitly_rejects_images {
+                return Err(ModelSwitchError::new(
+                    "MODEL_DOES_NOT_SUPPORT_IMAGES",
+                    format!(
+                        "model {}/{} does not declare image input support",
+                        resolved.provider, resolved.model
+                    ),
+                ));
+            }
+        }
+        let selected = ModelSelection {
+            execution_mode: resolved.execution_mode,
+            provider: resolved.provider,
+            model: resolved.model,
+            reasoning_effort: resolved.reasoning_effort,
+        };
+        append_model_selection(agent.session(), &selected)
+            .map_err(|error| ModelSwitchError::new("MODEL_SELECTION_PERSIST_FAILED", error))?;
+        let state = ensure_agent_model_selection(agent).await;
+        state.lock().current = Some(selected.clone());
+        self.ctx.emit(
+            "agent/model-switch",
+            vec![arc(AgentModelSwitchEvent {
+                session_id: agent.id().clone(),
+                previous,
+                selected: selected.clone(),
+                trigger: trigger.to_string(),
+            })],
+        );
+        Ok(selected)
+    }
 }
 
 /// Mutable model selection plus the value captured for the current step.

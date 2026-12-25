@@ -193,6 +193,11 @@
         provider: spawn
         toolName: subagent
         backgroundMode: continuable
+        modelSelection: true
+        modelDiscovery: true
+
+    - id: tool-switch-model
+      name: '@deepseek-ai/dsh-tool-switch-model'
 
     - id: tool-subagent-fork
       name: '@deepseek-ai/dsh-tool-subagent'

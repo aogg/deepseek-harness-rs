@@ -242,14 +242,7 @@ pub fn resolve_child_agent_options(
     child_depth: u64,
 ) -> AgentOptions {
     let parent_options = parent.options();
-    let selection_name = dsh_agent::model_selection_service_name(parent.ctx());
-    let current_selection = parent
-        .ctx()
-        .get_typed::<Arc<parking_lot::Mutex<dsh_agent::ModelSelectionRef>>>(&selection_name, false)
-        .and_then(|selection| {
-            let state = selection.lock();
-            state.assembled.clone().or_else(|| state.resolved_current())
-        });
+    let current_selection = dsh_agent::current_agent_selection(parent);
     let defaults = ctx_defaults(parent.ctx());
     resolve_child_options(
         parent_options,

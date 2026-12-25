@@ -5656,6 +5656,12 @@ impl ApiProxyService {
     /// Agent. Directly-registered test/deployment Agents are supported through
     /// the same lazy path; factory-created Agents install it before publication.
     async fn selection_state_for(&self, agent: &Arc<dyn Agent>) -> Result<SelectionState, String> {
+        // Child Agents (and other non-API-created Agents) install their own
+        // selection projection before first use; reuse it instead of
+        // replacing the listeners and dropping their recorded selection.
+        if let Some(state) = dsh_agent::model_selection_state(agent.ctx()) {
+            return Ok(state);
+        }
         if let Some(commit) = (self.model_selection_setup)(agent.ctx(), agent.clone()).await? {
             commit.commit();
         }
@@ -5803,6 +5809,54 @@ impl ApiProxyService {
                 }),
             );
         };
+        // Route every selection through the shared switch service so tool,
+        // RPC, UI, and extension triggers share persistence, validation,
+        // image admission, the live projection update, and the
+        // `agent/model-switch` notification.
+        if let Some(switch) = dsh_agent::AgentModelSwitch::from_context(&self.ctx) {
+            let target = dsh_agent::ModelSwitchTarget {
+                provider: Some(request.payload.provider.clone()),
+                model: Some(request.payload.model.clone()),
+                reasoning_effort: Some(
+                    request
+                        .payload
+                        .reasoning_effort
+                        .clone()
+                        .map(dsh_llm::ReasoningEffortId::new),
+                ),
+                execution_mode: Some(request.payload.execution_mode),
+            };
+            return match switch
+                .switch(&agent, target, "rpc:session.selectModel")
+                .await
+            {
+                Ok(selected) => ok(
+                    request.rpc_id,
+                    crate::api::sessions::SessionSelectModelResult {
+                        selected: wire_selection(selected),
+                    },
+                ),
+                Err(error) if error.code == "MODEL_DOES_NOT_SUPPORT_IMAGES" => err(
+                    request.rpc_id,
+                    RpcError::AttachmentError(RpcErrorBody {
+                        message: error.message,
+                        details: crate::api::rpc::ReasonDetails {
+                            reason: "MODEL_DOES_NOT_SUPPORT_IMAGES".to_string(),
+                        },
+                    }),
+                ),
+                Err(error) => err(
+                    request.rpc_id,
+                    RpcError::ModelUnavailable(RpcErrorBody {
+                        message: error.message,
+                        details: crate::api::rpc::ModelUnavailableDetails {
+                            provider: request.payload.provider,
+                            model: request.payload.model,
+                        },
+                    }),
+                ),
+            };
+        }
         let resolved_config = runtime
             .resolve_call_config(
                 &dsh_llm::LlmCallConfig {
@@ -8012,6 +8066,130 @@ impl ApiProxyService {
         }
     }
 
+    /// `subagent.selectModelByUser`: choose a live local child's model under
+    /// the caller's target-Session permission. Like Session model selection it
+    /// accepts only a model its provider lists in the current catalog, records
+    /// a complete choice, and leaves user defaults unchanged.
+    async fn subagent_select_model(
+        &self,
+        request: RpcRequest<crate::api::subagents::SubagentSelectModelRequest>,
+        _signal: AbortSignal,
+    ) -> RpcResponse<serde_json::Value> {
+        use crate::api::rpc::ChildSessionIdDetails;
+        use crate::api::subagents::SubagentSelectModelReceipt;
+        let child_session_id = request.payload.child_session_id.clone();
+        let child_details = || ChildSessionIdDetails {
+            child_session_id: child_session_id.to_string(),
+        };
+        let unavailable = |message: String| {
+            RpcError::SubagentModelUnavailable(RpcErrorBody {
+                message,
+                details: child_details(),
+            })
+        };
+        if request.payload.provider.trim().is_empty() || request.payload.model.trim().is_empty() {
+            return err(
+                request.rpc_id,
+                invalid_prompt("subagent.selectModel: provider and model must be non-empty"),
+            );
+        }
+        let header = match self.request_control_header(&child_session_id).await {
+            Ok(header) => header,
+            Err(error) => return err(request.rpc_id, error),
+        };
+        if header.origin.as_deref() != Some("subagent") {
+            return err(
+                request.rpc_id,
+                RpcError::SubagentUnauthorized(RpcErrorBody {
+                    message: format!(
+                        "session \"{child_session_id}\" is not a subagent child"
+                    ),
+                    details: child_details(),
+                }),
+            );
+        }
+        let Some(agent) = self
+            .agents()
+            .and_then(|registry| registry.get(&child_session_id))
+        else {
+            return err(
+                request.rpc_id,
+                RpcError::SubagentModelSelectionUnavailable(RpcErrorBody {
+                    message: format!(
+                        "subagent session \"{child_session_id}\" is not live; direct child model selection requires a live child"
+                    ),
+                    details: child_details(),
+                }),
+            );
+        };
+        let Some(runtime) = self.llm_runtime() else {
+            return err(
+                request.rpc_id,
+                unavailable(
+                    "cannot validate the selected subagent model because the LLM service is unavailable"
+                        .to_string(),
+                ),
+            );
+        };
+        let listed = match runtime.list_models(&request.payload.provider).await {
+            Ok(models) => models
+                .iter()
+                .any(|model| model.id == request.payload.model),
+            Err(error) => {
+                return err(
+                    request.rpc_id,
+                    unavailable(format!(
+                        "cannot validate the selected subagent model: {}",
+                        error.message
+                    )),
+                );
+            }
+        };
+        if !listed {
+            return err(
+                request.rpc_id,
+                unavailable(format!(
+                    "provider \"{}\" does not list model \"{}\"",
+                    request.payload.provider, request.payload.model
+                )),
+            );
+        }
+        let Some(switch) = dsh_agent::AgentModelSwitch::from_context(agent.ctx())
+            .or_else(|| dsh_agent::AgentModelSwitch::from_context(&self.ctx))
+        else {
+            return err(
+                request.rpc_id,
+                RpcError::Internal(RpcErrorBody {
+                    message: "subagent.selectModel: the agentModelSwitch service is not composed"
+                        .to_string(),
+                    details: EmptyDetails {},
+                }),
+            );
+        };
+        let target = dsh_agent::ModelSwitchTarget::route(
+            request.payload.provider.clone(),
+            request.payload.model.clone(),
+            request
+                .payload
+                .reasoning_effort
+                .clone()
+                .map(dsh_llm::ReasoningEffortId::new),
+        );
+        let selected = match switch
+            .switch(&agent, target, "rpc:subagent.selectModelByUser")
+            .await
+        {
+            Ok(selected) => selected,
+            Err(error) => return err(request.rpc_id, unavailable(error.message)),
+        };
+        ok(
+            request.rpc_id,
+            SubagentSelectModelReceipt {
+                selected: wire_selection(selected),
+            },
+        )
+    }
+
     // ---- agentPreset domain -------------------------------------------------
 
     /// Open one Host-resolved target and map native failures onto the wire
@@ -9368,6 +9546,20 @@ impl ApiProxyCarrier for ApiProxyService {
                         Err(error) => return err(rpc_id, bad_request("subagent.interrupt", error)),
                     };
                 self.subagent_interrupt(RpcRequest { rpc_id, payload })
+                    .await
+            }
+            "subagent.selectModelByUser" => {
+                let payload: crate::api::subagents::SubagentSelectModelRequest =
+                    match serde_json::from_value(request.payload) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            return err(
+                                rpc_id,
+                                bad_request("subagent.selectModelByUser", error),
+                            );
+                        }
+                    };
+                self.subagent_select_model(RpcRequest { rpc_id, payload }, signal)
                     .await
             }
             "agentPreset.list" => {

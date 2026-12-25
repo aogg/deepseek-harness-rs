@@ -1433,7 +1433,7 @@ impl SubagentContinuationManager {
                                         SubagentError::new("CHILD_CREATE_FAILED", error)
                                     })?,
                             ),
-                            agent_options: Some(child_options),
+                            agent_options: Some(child_options.clone()),
                             setup: Some(quota_setup.clone()),
                         },
                     )
@@ -1445,13 +1445,21 @@ impl SubagentContinuationManager {
                         parent.ctx(),
                         dsh_agent::ResumeAgentOptions {
                             resume_session_id: Some(child_id.clone()),
-                            agent_options: Some(child_options),
+                            agent_options: Some(child_options.clone()),
                             setup: Some(quota_setup.clone()),
                         },
                     )
                     .await
                     .map_err(|error| SubagentError::new("CHILD_RESUME_FAILED", error))?
             };
+            // Fresh children record their complete initial model choice after
+            // inherited history; resumed children keep their durable selection.
+            crate::model_selection::record_child_model_selection(
+                &handle.agent,
+                &child_options,
+                seed.is_some(),
+            )
+            .await;
             if seed.is_some()
                 && let Err(error) =
                     append_delegated_policy_overrides(handle.agent.session(), &delegated)

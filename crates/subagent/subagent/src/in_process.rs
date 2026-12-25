@@ -87,6 +87,11 @@ pub async fn start_in_process_run(
         .map(|_| dsh_session::SessionLogOffset::new(activation_boundary as u64))
         .transpose()
         .map_err(|error| SubagentError::new("CHILD_CREATE_FAILED", error))?;
+    let child_options = resolve_child_agent_options(
+        parent.as_ref(),
+        request.request.agent_options.as_ref(),
+        child_depth,
+    );
     let handle = registry
         .create_with_context(
             parent.ctx(),
@@ -99,11 +104,7 @@ pub async fn start_in_process_run(
                 )),
                 seed: options.seed,
                 inherited_event_count,
-                agent_options: Some(resolve_child_agent_options(
-                    parent.as_ref(),
-                    request.request.agent_options.as_ref(),
-                    child_depth,
-                )),
+                agent_options: Some(child_options.clone()),
                 setup: None,
             },
         )
@@ -118,6 +119,10 @@ pub async fn start_in_process_run(
         handle.dispose.await;
         return Err(SubagentError::new("CHILD_COMPOSE_FAILED", error));
     }
+    // Record the child's complete initial model choice after inherited
+    // history and before its first turn; the live projection makes later
+    // switches visible to the same child.
+    crate::model_selection::record_child_model_selection(&handle.agent, &child_options, true).await;
 
     if let Err(error) = crate::ultra::mark_child(parent.as_ref(), handle.agent.as_ref()) {
         handle.dispose.await;

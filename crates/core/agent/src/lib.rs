@@ -23,8 +23,11 @@ pub use consumed_work::{ConsumedWork, ConsumedWorkFold, fold_consumed_work};
 pub use dispatch::{AgentEventDispatch, agent_carrier, assemble_context_for, emit_agent_event};
 pub use inbox::{Inbox, InboxNotifications};
 pub use model_selection::{
-    ModelSelection, ModelSelectionRef, ModelSelectionResolver, install_model_selection,
-    model_selection_service_name,
+    AGENT_MODEL_SWITCH_SERVICE, AgentModelSwitch, AgentModelSwitchEvent, ModelSelection,
+    ModelSelectionRef, ModelSelectionResolver, ModelSwitchError, ModelSwitchTarget,
+    append_model_selection, current_agent_selection, ensure_agent_model_selection,
+    install_model_selection, model_selection_from_events, model_selection_service_name,
+    model_selection_state, persisted_model_selection,
 };
 pub use registry::AgentRegistry;
 pub use runtime_types::{

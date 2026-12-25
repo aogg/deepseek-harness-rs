@@ -169,6 +169,27 @@ pub struct SubagentInterruptRequest {
     pub request_ids: Vec<String>,
 }
 
+/// `subagent.selectModelByUser` request payload (official
+/// `SubagentSelectModelRequest`): complete human-selected model choice for a
+/// live continuable child.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSelectModelRequest {
+    pub child_session_id: SessionId,
+    pub provider: String,
+    pub model: String,
+    /// Omission clears an explicit effort and uses the model's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Choice returned after the child's persistence barrier confirms it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentSelectModelReceipt {
+    pub selected: crate::api::sessions::ModelSelection,
+}
+
 /// Subagent-domain unary methods.
 #[async_trait]
 pub trait SubagentsApi: Send + Sync {
@@ -201,6 +222,13 @@ pub trait SubagentsApi: Send + Sync {
         &self,
         request: RpcRequest<SubagentInterruptRequest>,
     ) -> RpcResponse<SubagentInterruptReceipt>;
+
+    /// Selects a live local child's model without changing user defaults.
+    async fn select_model_by_user(
+        &self,
+        request: RpcRequest<SubagentSelectModelRequest>,
+        signal: AbortSignal,
+    ) -> RpcResponse<SubagentSelectModelReceipt>;
 }
 
 #[cfg(test)]

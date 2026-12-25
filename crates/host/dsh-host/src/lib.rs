@@ -3640,6 +3640,150 @@ fn compose_host_in_fiber(
             dsh_settings::SettingsRegisterOptions::default(),
         )
         .map_err(|error| format!("settings subagent: {error}"))?;
+    // Official `subagent-model-selection-settings` namespace: Host-owned
+    // opt-in and route allowlist sampled live by `subagentModelSelection`.
+    let route_object = || {
+        dsh_schemastery::Schema::object(indexmap::IndexMap::from([
+            (
+                "provider".to_string(),
+                dsh_schemastery::Schema::string().required(true),
+            ),
+            (
+                "model".to_string(),
+                dsh_schemastery::Schema::string().required(true),
+            ),
+        ]))
+    };
+    let subagent_model_selection_scope = settings
+        .register(
+            ctx,
+            dsh_settings::settings_namespace(dsh_subagent::SUBAGENT_MODEL_SELECTION_NAMESPACE)
+                .map_err(|error| format!("settings namespace: {error}"))?,
+            dsh_schemastery::Schema::object(indexmap::IndexMap::from([
+                (
+                    "enabled".to_string(),
+                    dsh_schemastery::Schema::boolean().default(dsh_schemastery::Data::Bool(false)),
+                ),
+                (
+                    "allowedModels".to_string(),
+                    dsh_schemastery::Schema::array(route_object())
+                        .default(dsh_schemastery::Data::Array(Vec::new())),
+                ),
+                (
+                    "defaultModel".to_string(),
+                    dsh_schemastery::Schema::union(vec![
+                        route_object(),
+                        dsh_schemastery::Schema::constant(dsh_schemastery::Data::Null),
+                    ])
+                    .default(dsh_schemastery::Data::Null),
+                ),
+            ])),
+            dsh_settings::SettingsRegisterOptions::default(),
+        )
+        .map_err(|error| format!("settings subagent model selection: {error}"))?;
+    let decode_subagent_model_selection = |scope: &dsh_settings::SettingsScope| {
+        use dsh_schemastery::Data;
+        let parse_route = |value: &Data| -> Result<dsh_subagent::AllowedModelRoute, String> {
+            match value {
+                Data::Object(object) => {
+                    let provider = match object.get("provider") {
+                        Some(Data::String(value)) => value.clone(),
+                        _ => return Err("route provider must be a string".to_string()),
+                    };
+                    let model = match object.get("model") {
+                        Some(Data::String(value)) => value.clone(),
+                        _ => return Err("route model must be a string".to_string()),
+                    };
+                    Ok(dsh_subagent::AllowedModelRoute { provider, model })
+                }
+                _ => Err("route must be an object with provider and model strings".to_string()),
+            }
+        };
+        let value = (scope.get)();
+        let Data::Object(object) = &value else {
+            return (
+                false,
+                Vec::new(),
+                None,
+                Some("subagent model selection settings must be an object".to_string()),
+            );
+        };
+        let mut invalid: Option<String> = None;
+        let enabled = match object.get("enabled") {
+            Some(Data::Bool(value)) => *value,
+            None => false,
+            Some(_) => {
+                invalid.get_or_insert_with(|| "enabled must be a boolean".to_string());
+                false
+            }
+        };
+        let mut allowed_models = Vec::new();
+        match object.get("allowedModels") {
+            None | Some(Data::Null) => {}
+            Some(Data::Array(items)) => {
+                for item in items {
+                    match parse_route(item) {
+                        Ok(route) => allowed_models.push(route),
+                        Err(error) => {
+                            invalid.get_or_insert(error);
+                        }
+                    }
+                }
+            }
+            Some(_) => {
+                invalid.get_or_insert_with(|| {
+                    "allowedModels must be an array of routes".to_string()
+                });
+            }
+        }
+        let default_model = match object.get("defaultModel") {
+            None | Some(Data::Null) | Some(Data::Undefined) => None,
+            Some(value) => match parse_route(value) {
+                Ok(route) => Some(route),
+                Err(error) => {
+                    invalid.get_or_insert(error);
+                    None
+                }
+            },
+        };
+        (enabled, allowed_models, default_model, invalid)
+    };
+    let (enabled, allowed_models, default_model, invalid) =
+        decode_subagent_model_selection(&subagent_model_selection_scope);
+    let subagent_model_selection = Arc::new(
+        dsh_subagent::SubagentModelSelectionConfig::new(
+            enabled,
+            allowed_models,
+            default_model,
+            invalid,
+        ),
+    );
+    ctx.register_service(subagent_model_selection.clone());
+    {
+        use futures::FutureExt;
+        let bridge_scope = subagent_model_selection_scope.clone();
+        let bridge_config = subagent_model_selection.clone();
+        let listener: Arc<cordis::Listener> =
+            Arc::new(move |_ctx: &Context, args: Vec<cordis::ArcValue>| {
+                let is_namespace = args
+                    .first()
+                    .and_then(|v| v.downcast_ref::<dsh_settings::SettingsNamespace>())
+                    .is_some_and(|ns| {
+                        ns.as_str() == dsh_subagent::SUBAGENT_MODEL_SELECTION_NAMESPACE
+                    });
+                if is_namespace {
+                    let (enabled, allowed, default_model, invalid) =
+                        decode_subagent_model_selection(&bridge_scope);
+                    bridge_config.update(enabled, allowed, default_model, invalid);
+                }
+                async move { None }.boxed()
+            });
+        let _ = futures::executor::block_on(ctx.on(
+            "settings/updated",
+            listener,
+            cordis::EventOptions::default(),
+        ));
+    }
     let theme_preference_schema = dsh_schemastery::Schema::union(
         [
             "light",
@@ -3738,6 +3882,7 @@ fn compose_host_in_fiber(
             .map_err(|error| format!("settings {namespace}: {error}"))?;
     }
     let llm = LlmRuntime::install(ctx);
+    let _agent_model_switch = dsh_agent::AgentModelSwitch::install(ctx);
     let retry_dispose = dsh_llm_retry::apply(
         ctx,
         &serde_json::json!({}),
@@ -5128,6 +5273,10 @@ fn compose_host_in_fiber(
     loader.core.register(
         "@deepseek-ai/dsh-tool-subagent",
         Arc::new(dsh_tool_subagent::ToolSubagentPlugin),
+    );
+    loader.core.register(
+        "@deepseek-ai/dsh-tool-switch-model",
+        Arc::new(dsh_tool_switch_model::ToolSwitchModelPlugin),
     );
     loader.core.register(
         "@deepseek-ai/dsh-workflow-worker-thread",

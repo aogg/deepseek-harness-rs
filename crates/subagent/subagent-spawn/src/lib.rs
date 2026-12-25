@@ -50,6 +50,7 @@ impl SubagentProvider for SpawnInProcessProvider {
             depth_limit: true,
             tool_filter: true,
             persona: true,
+            agent_options: true,
         }
     }
 

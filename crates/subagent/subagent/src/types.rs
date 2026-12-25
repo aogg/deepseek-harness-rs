@@ -63,6 +63,8 @@ pub struct SubagentCapabilities {
     pub depth_limit: bool,
     pub tool_filter: bool,
     pub persona: bool,
+    /// Provider honors per-child `agentOptions` (including model selection).
+    pub agent_options: bool,
 }
 
 /// Cancellation from the spawning context (the TS `AbortSignal` seam).
