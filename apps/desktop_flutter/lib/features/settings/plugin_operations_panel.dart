@@ -236,6 +236,22 @@ class _PluginOperationsPanelState extends State<PluginOperationsPanel> {
     }
   }
 
+  bool _validPluginSource(String spec) {
+    if (RegExp(r'^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[A-Fa-f0-9]{40}$')
+        .hasMatch(spec)) {
+      return true;
+    }
+    var path = spec;
+    for (final prefix in const ['file:', 'link:']) {
+      if (path.startsWith(prefix)) {
+        path = path.substring(prefix.length);
+        break;
+      }
+    }
+    return path.startsWith('/') ||
+        RegExp(r'^[A-Za-z]:[\\/]').hasMatch(path);
+  }
+
   void _prepare() {
     if (!_canStart) return;
     final spec = _draft.text.trim();
@@ -244,9 +260,7 @@ class _PluginOperationsPanelState extends State<PluginOperationsPanel> {
         utf8.encode(spec).length > 400 ||
         RegExp(r'[\x00-\x1f\x7f-\x9f]').hasMatch(spec)) {
       invalid = DshSettingsZh.pluginSourceTooLong;
-    } else if (_action == 'add' &&
-        !RegExp(r'^github:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[A-Fa-f0-9]{40}$')
-            .hasMatch(spec)) {
+    } else if (_action == 'add' && !_validPluginSource(spec)) {
       invalid = DshSettingsZh.pluginSourceInvalid;
     }
     setState(() {
