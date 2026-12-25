@@ -224,9 +224,6 @@ async fn install_spec_kind_grammar_matches_pnpm_forms() {
     assert_eq!(parse_install_spec_kind("https://r.example/pkg.tgz"), InstallSpecKind::Tarball);
     assert_eq!(parse_install_spec_kind("./local/dir"), InstallSpecKind::Path);
     assert_eq!(parse_install_spec_kind("file:/tmp/x"), InstallSpecKind::Path);
-    assert_eq!(parse_install_spec_kind("link:/tmp/x"), InstallSpecKind::Path);
-    assert_eq!(parse_install_spec_kind("gitlab:owner/repo#abc"), InstallSpecKind::Git);
-    assert_eq!(parse_install_spec_kind("git@github.com:owner/repo.git"), InstallSpecKind::Git);
     assert_eq!(parse_install_spec_kind("@acme/bundle@^1.0.0"), InstallSpecKind::Registry);
     assert_eq!(parse_install_spec_kind("https://registry.example/x"), InstallSpecKind::Registry);
 }

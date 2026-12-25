@@ -141,7 +141,7 @@ impl BundleOperationExecutor for DisabledBundleExecutor {
         _options: InstallBundleOptions,
     ) -> BoxFuture<'static, Result<Value, String>> {
         Box::pin(async {
-            Err("bundle 安装执行器未启用：本构建默认禁止 npm 拉网（installBundle 不可用，请用本地目录或 github: 来源的 add 操作）".to_string())
+            Err("bundle 安装执行器未启用：本构建默认禁止 npm 拉网（installBundle 不可用，请用 github: 来源的 add 操作）".to_string())
         })
     }
 }
@@ -158,24 +158,12 @@ pub enum InstallSpecKind {
 /// Classify one spec without touching the network (official
 /// `install-spec.ts` reduced to the kind grammar).
 pub fn parse_install_spec_kind(spec: &str) -> InstallSpecKind {
-    let spec = spec.trim();
-    let git_shorthand = ["github:", "gitlab:", "bitbucket:", "gist:"]
-        .iter()
-        .any(|prefix| {
-            spec.get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-        });
-    if git_shorthand
-        || spec.starts_with("git:")
-        || spec.starts_with("git+")
-        || spec.starts_with("git@")
-    {
+    if spec.starts_with("git:") || spec.starts_with("git+") || spec.starts_with("github:") {
         return InstallSpecKind::Git;
     }
     if spec.starts_with("http://") || spec.starts_with("https://") {
-        let lower = spec.to_ascii_lowercase();
-        return if lower.ends_with(".tar.gz")
-            || lower.ends_with(".tgz")
+        return if spec.ends_with(".tar.gz")
+            || spec.ends_with(".tgz")
             || spec.contains("/tarball/")
         {
             InstallSpecKind::Tarball
@@ -187,8 +175,6 @@ pub fn parse_install_spec_kind(spec: &str) -> InstallSpecKind {
         || spec.starts_with("../")
         || spec.starts_with('/')
         || spec.starts_with("file:")
-        || spec.starts_with("link:")
-        || std::path::Path::new(spec).is_absolute()
     {
         return InstallSpecKind::Path;
     }

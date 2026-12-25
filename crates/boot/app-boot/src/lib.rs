@@ -23,7 +23,6 @@ use serde_json::Value;
 
 pub mod plugin_compatibility;
 pub mod plugin_profile;
-pub mod plugin_source;
 pub mod profile_compatibility;
 pub mod shipped_registry;
 

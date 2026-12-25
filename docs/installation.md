@@ -193,17 +193,14 @@ cargo test -p dsh-host-cli --lib -- --test-threads=1
 
 ## 6. 安装第三方插件
 
-Rust Host 只直接安装**纯 Web 插件**（`package.json` 声明 `dsh.client.platform = "web"` 与 `exports["./client"]`，客户端入口必须是包内不超过 2 MiB 的 `.js`）。来源支持本地目录（绝对路径，可带 `file:` / `link:` 前缀）与固定到完整 40 位 commit SHA 的 GitHub 来源：
+Rust Host 只直接安装**纯 Web 插件**（`package.json` 声明 `dsh.client.platform = "web"` 与 `exports["./client"]`，客户端入口必须是包内不超过 2 MiB 的 `.js`），来源必须固定到完整 40 位 Git commit：
 
 ```bash
-dsh plugin --profile web add /absolute/path/to/plugin
 dsh plugin --profile web add github:owner/repository#0123456789abcdef0123456789abcdef01234567
 dsh plugin --profile web list
 dsh plugin --profile web remove package-name
 dsh plugin --profile web recover
 ```
-
-本地目录安装是安装时快照（复制到 `$DSH_HOME/profiles/web/node_modules/<name>`，不含 `.git`），修改源码后重新 `add` 同一路径即可升级，插件停用状态与配置会保留。
 
 完整命令说明见[命令行说明](cli.md#4-插件管理-dsh-plugin)。
 

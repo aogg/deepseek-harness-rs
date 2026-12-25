@@ -509,7 +509,7 @@ abstract final class DshSettingsZh {
   static const mcpNameInvalid = '名称须为 1–32 个字母、数字、下划线或连字符';
   static const mcpArgumentsInvalid = '参数必须为字符串组成的 JSON 数组';
   static const pluginSourceTooLong = '请输入不超过 400 字节的插件来源或包名。';
-  static const pluginSourceInvalid = '安装来源须为本地目录绝对路径（/abs/path 或 file:/abs/path），或 github:owner/repo#完整的 40 位提交 SHA。';
+  static const pluginSourceInvalid = '安装来源须为 github:owner/repo#完整的 40 位提交 SHA。';
   static const providerIdInvalid = '请使用不重复、以字母开头的提供方 ID。';
   static const noLearningMatches = '没有匹配的自动经验记录';
   static const learningLoadFailed = '经验目录读取失败，可刷新重试';
@@ -684,14 +684,14 @@ abstract final class DshSettingsZh {
   static const pluginCancelMismatch = '取消结果与指定操作不一致';
   static const pluginOutcomeUnknown = '操作结果需要核对，正在重新读取后台状态。';
   static const installUpdateRemove = '安装、更新与卸载';
-  static const pluginSourceHint = '支持纯 Web 插件：本地目录绝对路径（/abs/path 或 file:/abs/path），或固定到完整提交 SHA 的 GitHub 来源；插件界面在网页端运行。';
+  static const pluginSourceHint = '支持纯 Web 插件，安装来源须固定到完整提交 SHA；插件界面在网页端运行。';
   static const pluginBackgroundHint = '关闭面板不会取消后台操作，重新打开可继续查看进度。';
   static const installUpdate = '安装 / 更新';
   static const uninstall = '卸载';
   static const refreshStatus = '刷新状态';
-  static const githubSource = '插件来源';
+  static const githubSource = 'GitHub 来源';
   static const installedPackage = '已安装包名';
-  static const pinnedSourceHint = '/abs/path/to/plugin 或 github:owner/repo#40位提交 SHA';
+  static const pinnedSourceHint = 'github:owner/repo#完整提交 SHA';
   static const inspectOperation = '检查操作';
   static const restoreConfiguration = '恢复上次有效配置';
   static const pluginInstallConfirmation = '插件将在网页端运行，请确认信任此来源并安装或更新：';
