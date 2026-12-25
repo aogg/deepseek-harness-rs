@@ -62,7 +62,7 @@ pub(crate) fn preferences_schema() -> dsh_schemastery::Schema {
                 Schema::constant(Data::Bool(false)),
                 Schema::dict(
                     Schema::union(vec![Schema::string(), Schema::constant(Data::Null)]),
-                    None,
+                    Some(super::model_capabilities::reasoning_levels_schema()),
                 ),
             ]),
         ),

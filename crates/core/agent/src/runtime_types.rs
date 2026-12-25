@@ -442,6 +442,9 @@ pub struct AgentPreStepPayload {
     pub turn: u64,
     pub step: u64,
     pub signal: Arc<CancellationSignal>,
+    /// Selection fixed for this step; listeners may inspect it, e.g. to
+    /// narrate a model switch before context snapshots.
+    pub model_selection: Option<crate::ModelSelection>,
 }
 
 /// `agent/request` payload.

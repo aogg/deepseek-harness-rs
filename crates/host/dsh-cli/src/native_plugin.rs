@@ -1,7 +1,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use dsh_app_boot::plugin_profile::{Documents, Profile};
+use dsh_app_boot::plugin_profile::{Documents, Profile, copy_package};
+use dsh_app_boot::plugin_source::PluginSource;
 use serde_json::{Value, json};
 
 fn valid_package_name(name: &str) -> bool {
@@ -147,79 +148,88 @@ fn update_documents(
     Ok(documents)
 }
 
-fn github_source(spec: &str) -> Result<(String, &str), String> {
-    let source = spec.strip_prefix("github:").ok_or_else(|| {
-        "dsh: only github:owner/repo#<40-character-commit> is supported".to_string()
+fn local_plugin_stage(profile: &Profile, path: &Path, staging: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        format!(
+            "dsh: 本地插件目录不存在或无法访问 {}: {error}",
+            path.display()
+        )
     })?;
-    let (repo, reference) = source.split_once('#').ok_or_else(|| {
-        "dsh: GitHub plugins require an immutable 40-character commit SHA".to_string()
-    })?;
-    if reference.len() != 40 || !reference.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("dsh: GitHub plugin ref must be a full 40-character commit SHA".to_string());
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "dsh: 本地插件来源必须是普通目录（不支持符号链接）: {}",
+            path.display()
+        ));
     }
-    let parts: Vec<_> = repo.split('/').collect();
-    if parts.len() != 2
-        || parts.iter().any(|part| {
-            part.is_empty()
-                || !part
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        })
-    {
-        return Err("dsh: invalid GitHub plugin source".to_string());
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| format!("dsh: 本地插件目录无法解析 {}: {error}", path.display()))?;
+    let canonical_profile = profile
+        .root()
+        .canonicalize()
+        .map_err(|error| format!("dsh: 无法解析 Profile 目录: {error}"))?;
+    if canonical.starts_with(&canonical_profile) {
+        return Err("dsh: 本地插件目录不能位于 Profile 目录内，请使用插件源码目录".to_string());
     }
-    Ok((format!("https://github.com/{repo}.git"), reference))
+    copy_package(&canonical, staging).map_err(|error| format!("dsh: 复制本地插件失败：{error}"))
 }
 
 fn add(profile: &Profile, spec: &str) -> Result<(), String> {
-    let (url, reference) = github_source(spec)?;
+    let spec = spec.trim();
+    let source = PluginSource::parse(spec).map_err(|error| format!("dsh: {error}"))?;
     profile.documents()?;
     let operation = profile.operation_dir()?;
     let staging = operation.join("download");
     let result = (|| {
-        for (cwd, args) in [
-            (
-                profile.root(),
-                vec![
-                    "clone".to_string(),
-                    "--no-checkout".into(),
-                    "--depth".into(),
-                    "1".into(),
-                    url,
-                    staging.to_string_lossy().into_owned(),
-                ],
-            ),
-            (
-                staging.as_path(),
-                vec![
-                    "fetch".into(),
-                    "--depth".into(),
-                    "1".into(),
-                    "origin".into(),
-                    reference.into(),
-                ],
-            ),
-            (
-                staging.as_path(),
-                vec!["checkout".into(), "--detach".into(), "FETCH_HEAD".into()],
-            ),
-        ] {
-            let mut command = Command::new("git");
-            command
-                .current_dir(cwd)
-                .args(args)
-                .env("GIT_TERMINAL_PROMPT", "0");
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x08000000);
+        match &source {
+            PluginSource::GitHub { repo, commit } => {
+                let url = format!("https://github.com/{repo}.git");
+                for (cwd, args) in [
+                    (
+                        profile.root(),
+                        vec![
+                            "clone".to_string(),
+                            "--no-checkout".into(),
+                            "--depth".into(),
+                            "1".into(),
+                            url,
+                            staging.to_string_lossy().into_owned(),
+                        ],
+                    ),
+                    (
+                        staging.as_path(),
+                        vec![
+                            "fetch".into(),
+                            "--depth".into(),
+                            "1".into(),
+                            "origin".into(),
+                            commit.clone(),
+                        ],
+                    ),
+                    (
+                        staging.as_path(),
+                        vec!["checkout".into(), "--detach".into(), "FETCH_HEAD".into()],
+                    ),
+                ] {
+                    let mut command = Command::new("git");
+                    command
+                        .current_dir(cwd)
+                        .args(args)
+                        .env("GIT_TERMINAL_PROMPT", "0");
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        command.creation_flags(0x08000000);
+                    }
+                    let status = command
+                        .status()
+                        .map_err(|error| format!("dsh: failed to run Git: {error}"))?;
+                    if !status.success() {
+                        return Err(format!("dsh: plugin Git operation failed: {status}"));
+                    }
+                }
             }
-            let status = command
-                .status()
-                .map_err(|error| format!("dsh: failed to run Git: {error}"))?;
-            if !status.success() {
-                return Err(format!("dsh: plugin Git operation failed: {status}"));
-            }
+            PluginSource::LocalDir { path } => local_plugin_stage(profile, path, &staging)?,
         }
         let (name, has_host) = validate_web_plugin(&staging)?;
         let documents = update_documents(profile.documents()?, &name, Some(spec))?;
@@ -279,7 +289,7 @@ pub fn run(profile: &Path, args: &[String]) -> Result<(), String> {
         [command,name] if command=="remove"=>remove(&profile,name),
         [command] if command=="list"=>list(profile.root()),
         [command] if command=="recover"=>{profile.restore_last_good()?;println!("restored last validated plugin configuration; rejected documents retained");Ok(())},
-        _=>Err("usage: dsh plugin --profile <name> add github:owner/repo#<commit> | remove <package> | list | recover".into()),
+        _=>Err("usage: dsh plugin --profile <name> add github:owner/repo#<commit> | <absolute-dir> | file:<absolute-dir> | remove <package> | list | recover".into()),
     }
 }
 
@@ -306,5 +316,142 @@ mod tests {
         assert_eq!(plugin["disabled"], true);
         assert_eq!(plugin["config"]["workspacePanel"], "keep");
         assert!(next.entries.iter().any(|entry| entry["id"] == "unrelated"));
+    }
+
+    fn scratch(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "dsh-native-plugin-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn plugin_dir(root: &Path, name: &str, web: bool) {
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        let manifest = if web {
+            json!({
+                "name": name,
+                "dsh": {"client": {"platform": "web"}},
+                "exports": {"./client": "./lib/client.js"}
+            })
+        } else {
+            json!({"name": name})
+        };
+        std::fs::write(
+            root.join("package.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("lib/client.js"), "console.log('demo');").unwrap();
+    }
+
+    #[test]
+    fn add_local_directory_installs_snapshot_and_preserves_state_on_update() {
+        let scratch = scratch("local-add");
+        let profile_root = scratch.join("profile");
+        std::fs::create_dir_all(&profile_root).unwrap();
+        std::fs::write(
+            profile_root.join("package.json"),
+            r#"{"private":true,"dependencies":{}}"#,
+        )
+        .unwrap();
+        let source = scratch.join("demo-plugin");
+        plugin_dir(&source, "demo-plugin", true);
+        let spec = format!("file:{}", source.display());
+        run(&profile_root, &["add".into(), spec.clone()]).unwrap();
+        let installed = profile_root.join("node_modules/demo-plugin/lib/client.js");
+        assert_eq!(
+            std::fs::read_to_string(&installed).unwrap(),
+            "console.log('demo');"
+        );
+        let documents = Profile::open(&profile_root).unwrap().documents().unwrap();
+        assert_eq!(
+            documents.manifest["dependencies"]["demo-plugin"],
+            spec.as_str()
+        );
+        let mut entries = documents.entries.clone();
+        entries[0]["disabled"] = json!(true);
+        Profile::open(&profile_root)
+            .unwrap()
+            .replace(
+                Documents {
+                    manifest: documents.manifest,
+                    entries,
+                },
+                None,
+            )
+            .unwrap();
+        plugin_dir(&source, "demo-plugin", true);
+        std::fs::write(source.join("lib/client.js"), "console.log('v2');").unwrap();
+        run(&profile_root, &["add".into(), spec]).unwrap();
+        let after = Profile::open(&profile_root).unwrap().documents().unwrap();
+        let row = after
+            .entries
+            .iter()
+            .find(|entry| entry["id"] == "demo-plugin")
+            .unwrap();
+        assert_eq!(row["disabled"], true);
+        assert_eq!(
+            std::fs::read_to_string(installed).unwrap(),
+            "console.log('v2');"
+        );
+        drop(after);
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn add_local_directory_rejects_relative_symlink_and_non_web_sources() {
+        let scratch = scratch("local-reject");
+        let profile_root = scratch.join("profile");
+        std::fs::create_dir_all(&profile_root).unwrap();
+        std::fs::write(
+            profile_root.join("package.json"),
+            r#"{"private":true,"dependencies":{}}"#,
+        )
+        .unwrap();
+        let plugin = scratch.join("plugin");
+        plugin_dir(&plugin, "demo-plugin", true);
+        let error = run(&profile_root, &["add".into(), "./plugin".into()]).unwrap_err();
+        assert!(error.contains("绝对路径"), "{error}");
+        let missing = scratch.join("missing");
+        let error = run(
+            &profile_root,
+            &["add".into(), missing.to_string_lossy().into_owned()],
+        )
+        .unwrap_err();
+        assert!(error.contains("不存在"), "{error}");
+        let inside = profile_root.join("inside");
+        plugin_dir(&inside, "inside-plugin", true);
+        let error = run(
+            &profile_root,
+            &["add".into(), inside.to_string_lossy().into_owned()],
+        )
+        .unwrap_err();
+        assert!(error.contains("Profile 目录"), "{error}");
+        let host_only = scratch.join("host-only");
+        plugin_dir(&host_only, "host-only", false);
+        let error = run(
+            &profile_root,
+            &["add".into(), host_only.to_string_lossy().into_owned()],
+        )
+        .unwrap_err();
+        assert!(error.contains("pure Web"), "{error}");
+        #[cfg(unix)]
+        {
+            let link = scratch.join("link-plugin");
+            std::os::unix::fs::symlink(&plugin, &link).unwrap();
+            let error = run(
+                &profile_root,
+                &["add".into(), link.to_string_lossy().into_owned()],
+            )
+            .unwrap_err();
+            assert!(error.contains("符号链接"), "{error}");
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 }

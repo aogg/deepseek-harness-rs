@@ -217,6 +217,27 @@ pub(crate) fn valid_level(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
 }
 
+/// Every pi-ai thinking level a profile may declare, in escalation order.
+pub(crate) const THINKING_LEVELS: [&str; 7] = [
+    "off", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+/// Whether a profile-declared `reasoningEfforts` key names a pi-ai thinking level.
+pub(crate) fn is_thinking_level(level: &str) -> bool {
+    THINKING_LEVELS.contains(&level)
+}
+
+/// `z.union(THINKING_LEVELS)` used as the key schema of `reasoningEfforts` dicts.
+pub(crate) fn reasoning_levels_schema() -> dsh_schemastery::Schema {
+    use dsh_schemastery::{Data, Schema};
+    Schema::union(
+        THINKING_LEVELS
+            .iter()
+            .map(|level| Schema::constant(Data::String((*level).into())))
+            .collect(),
+    )
+}
+
 pub(crate) fn reasoning_default(entry: &Value, efforts: Option<&Value>) -> Option<String> {
     let raw = entry
         .get("reasoningDefault")

@@ -19,7 +19,7 @@
 dsh [--profile <name>] [--patch <path>]... <app-arguments...>
 dsh web [web-options...]
 dsh headless [headless-options...] [task...]
-dsh plugin --profile <name> add github:owner/repo#<40位commit> | remove <package> | list | recover
+dsh plugin --profile <name> add <本地目录绝对路径 | file:<路径> | github:owner/repo#<40位commit>> | remove <package> | list | recover
 dsh history inspect <directory>
 dsh history import <directory> --to <DSH_HOME>
 dsh --version | -V | --help | -h | --build-info
@@ -106,11 +106,12 @@ dsh --profile headless [--json] [--session-id <id>] [task...]
 dsh plugin --profile <name> <command> [...]
 ```
 
-`--profile` 必填且该 Profile 必须已初始化（`$DSH_HOME/profiles/<name>/package.json` 存在）。Rust 版本只直接安装纯 Web 插件：`package.json` 需声明 `dsh.client.platform = "web"` 与 `exports["./client"]`，客户端入口为包内不超过 2 MiB 的 `.js` 文件，包名、导出路径、符号链接与目录越界均做校验。
+`--profile` 必填且该 Profile 必须已初始化（`$DSH_HOME/profiles/<name>/package.json` 存在）。Rust 版本只直接安装纯 Web 插件：`package.json` 需声明 `dsh.client.platform = "web"` 与 `exports["./client"]`，客户端入口为包内不超过 2 MiB 的 `.js` 文件，包名、导出路径、符号链接与目录越界均做校验。安装来源支持本地目录（须为绝对路径，可带 `file:` / `link:` 前缀；不能位于 Profile 目录内）与固定到完整 40 位 commit SHA 的 GitHub 来源；npm 包名、tarball 与未固定 commit 的 Git 来源暂不支持。
 
 | 子命令 | 说明 |
 |---|---|
-| `add github:owner/repo#<40位commit>` | 从 GitHub 安装纯 Web 插件。引用必须是完整 40 位 commit SHA，不接受分支、tag 或短 SHA；需要系统 `git`（禁用交互提示）。安装成功输出 `installed <name> (pure Web client)`；若包同时声明了 Node Host bundle，会在 stderr 提示只安装了 Web 部分。升级请卸载旧版本后用新 commit 重新 `add` |
+| `add <本地目录绝对路径>` | 从本机目录安装纯 Web 插件，可写 `/abs/path`、`file:/abs/path` 或 `link:/abs/path`；相对路径会被拒绝，符号链接与位于 Profile 目录内的来源也会被拒绝。安装时把目录快照复制到 `node_modules/<name>`（跳过 `.git`），之后修改源码需重新 `add` 同一路径升级，已停用状态和配置会保留 |
+| `add github:owner/repo#<40位commit>` | 从 GitHub 安装纯 Web 插件。引用必须是完整 40 位 commit SHA，不接受分支、tag 或短 SHA；需要系统 `git`（禁用交互提示）。安装成功输出 `installed <name> (pure Web client)`；若包同时声明了 Node Host bundle，会在 stderr 提示只安装了 Web 部分。升级请用新 commit 重新 `add` |
 | `remove <package>` | 从 Profile 清单与目录移除插件，输出 `removed <name>` |
 | `list` | 按 `name<TAB>spec` 列出 Profile `dependencies` 中的插件 |
 | `recover` | 丢弃被拒绝的插件文档，恢复上一次通过校验的插件配置，输出 `restored last validated plugin configuration; rejected documents retained` |

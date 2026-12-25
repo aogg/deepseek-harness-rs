@@ -119,6 +119,31 @@ async fn enablement_waits_for_browser_ack_and_legacy_rpc_uses_the_same_operation
     }
     cleanup(root);
 }
+#[tokio::test]
+async fn add_accepts_absolute_local_directory_and_refuses_other_sources() {
+    let root = root();
+    let manager = Manager::with_runner(
+        root.clone(),
+        "web".into(),
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+    );
+    let error = manager
+        .dispatch(json!({"action":"add","spec":"./plugin"}))
+        .unwrap_err();
+    assert!(error.contains("绝对路径"), "{error}");
+    let error = manager
+        .dispatch(json!({"action":"add","spec":"@acme/plugin@1.0.0"}))
+        .unwrap_err();
+    assert!(error.contains("不支持的插件来源"), "{error}");
+    let result = manager
+        .dispatch(json!({"action":"add","spec":"/tmp/local-plugin"}))
+        .unwrap();
+    assert_eq!(result["operation"]["action"], "add");
+    assert_eq!(result["operation"]["spec"], "/tmp/local-plugin");
+    finish(&manager).await;
+    cleanup(root);
+}
+
 fn root() -> PathBuf {
     let root = std::env::temp_dir().join(format!("plugin-operations-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();

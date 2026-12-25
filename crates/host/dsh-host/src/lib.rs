@@ -805,7 +805,7 @@ fn openai_compatible_schema() -> dsh_schemastery::Schema {
             Schema::constant(Data::Bool(false)),
             Schema::dict(
                 Schema::union(vec![Schema::string(), Schema::constant(Data::Null)]),
-                None,
+                Some(model_capabilities::reasoning_levels_schema()),
             ),
         ]),
     );
@@ -1217,7 +1217,7 @@ fn openai_profiles(value: &dsh_schemastery::Data) -> Result<OpenAiCompatibleSett
                 ));
             }
             for (level, wire) in efforts {
-                if !model_capabilities::valid_level(level) {
+                if !model_capabilities::is_thinking_level(level) {
                     return Err(format!(
                         "llm-pi-ai: provider \"{provider}\" model \"{}\" has unknown reasoning effort \"{level}\"",
                         model.id
@@ -6040,6 +6040,67 @@ mod reasoning_tests {
     #[test]
     fn unknown_models_do_not_gain_reasoning_capability() {
         assert!(inferred_gpt_reasoning_efforts("muse-spark-1.2").is_none());
+    }
+
+    #[test]
+    fn reasoning_effort_keys_are_the_pi_ai_thinking_level_gate() {
+        let profile = |efforts: serde_json::Value| {
+            super::json_to_settings_data(&serde_json::json!({"providers":{"acme":{
+                "api":"openai-completions", "baseURL":"https://example.com/v1", "keyless":true,
+                "models":[{"id":"model", "reasoningEfforts":efforts}]
+            }}}))
+        };
+        let parsed = super::openai_profiles(&profile(serde_json::json!({
+            "off": null, "minimal": "minimal", "low": "low", "medium": "medium",
+            "high": "high", "xhigh": "xhigh", "max": "max"
+        })))
+        .expect("all pi-ai thinking levels are accepted");
+        assert!(matches!(
+            &parsed.providers["acme"].models[0].reasoning_efforts,
+            Some(super::ReasoningEffortsConfig::Levels(levels)) if levels.len() == 7
+        ));
+        let error = super::openai_profiles(&profile(serde_json::json!({"deep": "deep"})))
+            .expect_err("unknown reasoning levels are rejected");
+        assert!(error.contains("unknown reasoning effort"), "{error}");
+        assert!(super::openai_profiles(&profile(serde_json::json!(false))).is_ok());
+    }
+
+    #[test]
+    fn reasoning_effort_schema_keys_enumerate_thinking_levels() {
+        // `to_json` serializes a reference graph: `sKey` and `list` entries are
+        // node uids resolved through `refs`, the same way the web client's
+        // `rehydrateSchema` resolves them.
+        let schema = super::openai_compatible_schema().to_json();
+        let refs = schema["refs"].as_object().expect("schema refs");
+        let node = |uid: &serde_json::Value| -> &serde_json::Value {
+            refs.get(&uid.to_string())
+                .or_else(|| refs.get(uid.as_str().unwrap_or_default()))
+                .unwrap_or_else(|| panic!("schema node {uid} is missing"))
+        };
+        let key_union = refs
+            .values()
+            .filter(|node| node["type"] == "dict")
+            .map(|dict| node(&dict["sKey"]))
+            .find(|s_key| s_key["type"] == "union")
+            .expect("reasoningEfforts dict carries a union key schema");
+        let levels: Vec<_> = key_union["list"]
+            .as_array()
+            .expect("union of level constants")
+            .iter()
+            .map(|entry| {
+                node(entry)["value"]
+                    .as_str()
+                    .expect("level name")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            levels,
+            super::model_capabilities::THINKING_LEVELS
+                .iter()
+                .map(|level| level.to_string())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

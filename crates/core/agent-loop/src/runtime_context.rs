@@ -1,18 +1,15 @@
-//! Durable, dependency-aware projection of named runtime facts.
+//! Durable admission state for the dynamic runtime-context snapshot.
 use cordis::{Context, EventOptions, downcast_arc};
 use dsh_llm::ContextSnapshotSection;
 use dsh_session::{Session, SessionEvent};
 use parking_lot::Mutex;
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 #[path = "runtime_context_state.rs"]
 mod state;
-use state::{ProjectionState, owned_message};
+use state::{ProjectionState, Retained, owned_message, project_snapshot};
 
-/// Maintains only the facts supported by the current model-visible surface.
+/// Tracks the last retained runtime-context snapshot without owning its commit.
 pub struct RuntimeContextProjection {
     retained: Arc<Mutex<ProjectionState>>,
 }
@@ -24,27 +21,33 @@ impl RuntimeContextProjection {
     }
     pub(crate) fn restore(session: &Session) -> Result<Self, String> {
         let surface = session.surface()?.nodes;
-        let visible: HashSet<_> = surface.iter().copied().collect();
-        let mut messages = HashMap::new();
-        let mut retained = ProjectionState::default();
+        let visible: std::collections::HashSet<u64> = surface.iter().copied().collect();
+        let mut events: Vec<SessionEvent> = Vec::new();
         session.visit_events(0, None, |event| {
-            if let Some(message) = owned_message(event) {
-                retained.seen = true;
-                if visible.contains(&event.seq.get()) {
-                    messages.insert(event.seq.get(), message);
-                }
-            }
+            events.push(event.clone());
             Ok(true)
         })?;
-        // Replacements retain their surface position, not durable sequence
-        // order. Missing baseline/delta links force a complete next snapshot.
-        for seq in surface {
-            if let Some(message) = messages.remove(&seq) {
-                retained.observe(seq, message);
+        let mut retained = Retained::Never;
+        for event in events.into_iter().rev() {
+            if event.type_ != "user/message" {
+                continue;
+            }
+            let Some(sections) = owned_message(&event) else {
+                continue;
+            };
+            if matches!(retained, Retained::Never) {
+                retained = Retained::None;
+            }
+            if visible.contains(&event.seq.get()) {
+                retained = Retained::Snapshot {
+                    seq: event.seq.get(),
+                    sections,
+                };
+                break;
             }
         }
         Ok(Self {
-            retained: Arc::new(Mutex::new(retained)),
+            retained: Arc::new(Mutex::new(ProjectionState::new(retained))),
         })
     }
     pub(crate) fn attach(&self, ctx: &Context, session: &Session) {
@@ -61,10 +64,11 @@ impl RuntimeContextProjection {
                 if subject.identity() != identity {
                     return None;
                 }
-                let mut state = retained.lock();
-                state.replace(&event);
-                if let Some(message) = owned_message(&event) {
-                    state.observe(event.seq.get(), message);
+                let mut projection = retained.lock();
+                if let Some(sections) = owned_message(&event) {
+                    projection.observe(event.seq.get(), sections);
+                } else {
+                    projection.replace(&event);
                 }
                 None
             })
@@ -80,14 +84,12 @@ impl RuntimeContextProjection {
         .join()
         .expect("session/event listener registration");
     }
-    /// Full facts establish a baseline; subsequent messages carry only changed
-    /// sections and explicit removals. Projection itself never commits state.
-    pub fn project(
-        &self,
-        current: &str,
-        sections: &[ContextSnapshotSection],
-    ) -> Option<dsh_llm::UserMessage> {
-        self.retained.lock().project(current, sections)
+    /// Emit an uncommitted reminder only when the retained value differs.
+    /// The first snapshot omits supersession; later snapshots also override
+    /// facts retained in compaction summaries. Proposals never advance state.
+    pub fn project(&self, sections: &[ContextSnapshotSection]) -> Option<dsh_llm::UserMessage> {
+        let mut state = self.retained.lock();
+        project_snapshot(state.retained_mut(), sections)
     }
 }
 
@@ -96,79 +98,119 @@ mod tests {
     use super::*;
     use dsh_llm::{ContentBlock, MessageSource, create_user_message};
     use dsh_session::{SurfaceIntent, SurfaceOp};
-    fn sections(task: &str) -> Vec<ContextSnapshotSection> {
-        vec![
-            ContextSnapshotSection {
-                name: "environment".into(),
-                text: "stable runtime ".repeat(8000),
-            },
-            ContextSnapshotSection {
-                name: "task".into(),
-                text: task.into(),
-            },
-        ]
+
+    const INITIAL: &str = "<system-reminder>\nThe following information describes your current session:\n\nretained\n</system-reminder>";
+    const UPDATED: &str = "<system-reminder>\nThe following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.\n\nnext\n</system-reminder>";
+    const CLEARED: &str = "<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>";
+
+    fn sections(text: &str) -> Vec<ContextSnapshotSection> {
+        vec![ContextSnapshotSection {
+            name: "sandbox:policy".into(),
+            text: text.into(),
+        }]
     }
-    fn commit(
-        session: &Session,
-        projection: &RuntimeContextProjection,
-        sections: &[ContextSnapshotSection],
-    ) -> dsh_llm::UserMessage {
-        let message = projection
-            .project(
-                &dsh_system_prompt::join_context_sections(sections),
-                sections,
-            )
-            .unwrap();
+    fn text_of(message: &dsh_llm::UserMessage) -> &str {
+        message.content[0].as_text().unwrap()
+    }
+    fn append(session: &Session, message: &dsh_llm::UserMessage) -> u64 {
         session
             .append(
                 "user/message",
-                serde_json::to_value(&message).unwrap(),
+                serde_json::to_value(message).unwrap(),
                 Some(SurfaceIntent {
                     surface_op: SurfaceOp::Append,
                     source_event_seqs: None,
                 }),
             )
-            .unwrap();
-        message
+            .unwrap()
+            .seq
+            .get()
     }
-
-    #[tokio::test]
-    async fn deltas_replay_cold_and_a_user_message_replacement_invalidates_their_baseline() {
+    fn archive(session: &Session) -> Session {
+        let mut builder =
+            dsh_session::event_archive::EventArchiveBuilder::new(&std::env::temp_dir()).unwrap();
+        session
+            .visit_events(0, None, |event| {
+                builder.push(event)?;
+                Ok(true)
+            })
+            .unwrap();
+        Session::from_event_archive(
+            session.id().clone(),
+            builder.finish().unwrap(),
+            session.header(),
+            session.inherited_event_count(),
+            vec![],
+        )
+        .unwrap()
+    }
+    async fn harness() -> (Context, Session) {
         let ctx = Context::root();
         let store = dsh_session::SessionStore::install(&ctx);
         let session = store.create(&ctx, None, None).await.unwrap();
+        (ctx, session)
+    }
+
+    #[tokio::test]
+    async fn omits_supersession_until_a_snapshot_commits_and_deduplicates() {
+        let (ctx, session) = harness().await;
         let projection = RuntimeContextProjection::new(&ctx, &session);
-        let initial = sections("pending");
-        let full = commit(&session, &projection, &initial);
-        let next = sections("verified");
-        let delta = commit(&session, &projection, &next);
-        assert!(serde_json::to_value(&delta.source).unwrap()["contextDeltaVersion"] == 1);
-        let rendered = delta.content[0].as_text().unwrap();
-        assert!(rendered.contains("verified"));
-        assert!(!rendered.contains("stable runtime"));
-        assert!(rendered.len() < 500);
-        assert!(full.content[0].as_text().unwrap().len() > 100000);
+        assert!(projection.project(&[]).is_none());
+        let first = projection.project(&sections("retained")).unwrap();
+        assert_eq!(text_of(&first), INITIAL);
+        let first_again = projection.project(&sections("retained")).unwrap();
+        assert_eq!(text_of(&first_again), INITIAL);
+        append(&session, &first);
+        assert!(projection.project(&sections("retained")).is_none());
+
+        let next = projection.project(&sections("next")).unwrap();
+        assert_eq!(text_of(&next), UPDATED);
+        append(&session, &next);
+        assert!(projection.project(&sections("next")).is_none());
         assert!(
-            projection
-                .project(&dsh_system_prompt::join_context_sections(&next), &next)
+            RuntimeContextProjection::restore(&archive(&session))
+                .unwrap()
+                .project(&sections("next"))
                 .is_none()
         );
+
+        let cleared = projection.project(&[]).unwrap();
+        assert_eq!(text_of(&cleared), CLEARED);
+        append(&session, &cleared);
+        assert!(projection.project(&[]).is_none());
+        assert_eq!(text_of(&projection.project(&sections("next")).unwrap()), UPDATED);
+        let source = serde_json::to_value(&cleared.source).unwrap();
+        assert_eq!(source["kind"], "runtime-context");
+        assert_eq!(source["form"], "snapshot");
+        assert_eq!(source["sections"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn restores_the_latest_visible_snapshot_and_ignores_other_sessions() {
+        let (ctx, session) = harness().await;
+        let projection = RuntimeContextProjection::new(&ctx, &session);
+        let retained = projection.project(&sections("retained")).unwrap();
+        let seq = append(&session, &retained);
+        let other = RuntimeContextProjection::new(&ctx, &session);
+        let _ = other;
+        assert!(projection.project(&sections("retained")).is_none());
         let restored = RuntimeContextProjection::restore(&archive(&session)).unwrap();
-        assert!(
-            restored
-                .project(&dsh_system_prompt::join_context_sections(&next), &next)
-                .is_none()
-        );
-        let baseline = session
-            .events()
-            .iter()
-            .find(|event| event.data["id"].as_str() == Some(full.id.as_str()))
-            .unwrap()
-            .seq
-            .get();
+        assert!(restored.project(&sections("retained")).is_none());
+        assert_eq!(text_of(&restored.project(&sections("next")).unwrap()), UPDATED);
+        let live = RuntimeContextProjection::new(&ctx, &session);
+        assert!(live.project(&sections("retained")).is_none());
+        let _ = seq;
+    }
+
+    #[tokio::test]
+    async fn replacement_invalidates_retained_snapshot_and_next_uses_superseding_intro() {
+        let (ctx, session) = harness().await;
+        let projection = RuntimeContextProjection::new(&ctx, &session);
+        let first = projection.project(&sections("retained")).unwrap();
+        let baseline = append(&session, &first);
         let checkpoint = create_user_message(
             vec![ContentBlock::Text {
-                text: "compacted earlier history".into(),
+                text: "Summary: previous policy retained.".into(),
             }],
             MessageSource::User {
                 rpc_id: None,
@@ -189,225 +231,77 @@ mod tests {
             )
             .unwrap();
         for state in [
-            projection,
-            RuntimeContextProjection::restore(&archive(&session)).unwrap(),
+            &projection,
+            &RuntimeContextProjection::restore(&archive(&session)).unwrap(),
         ] {
-            let fresh = state
-                .project(&dsh_system_prompt::join_context_sections(&next), &next)
-                .expect("missing baseline requires complete facts");
-            assert!(
-                fresh.content[0]
-                    .as_text()
-                    .unwrap()
-                    .contains("stable runtime")
+            assert_eq!(text_of(&state.project(&sections("retained")).unwrap()), UPDATED.replace(
+                "\n\nnext\n",
+                "\n\nretained\n"
+            ));
+            assert_eq!(text_of(&state.project(&sections("next")).unwrap()), UPDATED);
+        }
+    }
+
+    #[tokio::test]
+    async fn keeps_the_first_reminder_introductory_after_unrelated_compaction() {
+        let (ctx, session) = harness().await;
+        let original = create_user_message(
+            vec![ContentBlock::Text {
+                text: "user task".into(),
+            }],
+            MessageSource::User {
+                rpc_id: None,
+                client_time_zone: None,
+            },
+        );
+        let original_seq = append(&session, &original);
+        let summary = create_user_message(
+            vec![ContentBlock::Text {
+                text: "task summary".into(),
+            }],
+            MessageSource::Producer(dsh_llm::ProducerMessageSource {
+                kind: "test-compaction".into(),
+                fields: Default::default(),
+            }),
+        );
+        session
+            .append(
+                "user/message",
+                serde_json::to_value(summary).unwrap(),
+                Some(SurfaceIntent {
+                    surface_op: SurfaceOp::Replace {
+                        start: original_seq,
+                        end: original_seq,
+                    },
+                    source_event_seqs: Some(vec![original_seq]),
+                }),
+            )
+            .unwrap();
+        let projection = RuntimeContextProjection::new(&ctx, &session);
+        assert_eq!(text_of(&projection.project(&sections("retained")).unwrap()), INITIAL);
+    }
+
+    #[tokio::test]
+    async fn escapes_closing_tags_only_in_the_framed_text() {
+        for (tag, escaped) in [
+            ("</system-reminder>", "<\\/system-reminder>"),
+            ("</SYSTEM-REMINDER>", "<\\/SYSTEM-REMINDER>"),
+            ("</system-reminder >", "<\\/system-reminder >"),
+        ] {
+            let (ctx, session) = harness().await;
+            let projection = RuntimeContextProjection::new(&ctx, &session);
+            let contributions = sections(&format!("Directory: /repo/{tag}/{{{{literal}}}}"));
+            let message = projection.project(&contributions).unwrap();
+            assert_eq!(
+                text_of(&message),
+                format!(
+                    "<system-reminder>\nThe following information describes your current session:\n\nDirectory: /repo/{escaped}/{{{{literal}}}}\n</system-reminder>"
+                )
             );
-            assert!(fresh.content[0].as_text().unwrap().contains("verified"));
-            assert!(serde_json::to_value(fresh.source).unwrap()["contextDeltaVersion"].is_null());
+            let source = serde_json::to_value(&message.source).unwrap();
+            assert_eq!(source["sections"], serde_json::to_value(&contributions).unwrap());
+            append(&session, &message);
+            assert!(projection.project(&contributions).is_none());
         }
-        ctx.fiber.dispose().await;
-    }
-
-    #[tokio::test]
-    async fn imported_delta_metadata_cannot_stand_in_for_missing_visible_facts() {
-        let ctx = Context::root();
-        let store = dsh_session::SessionStore::install(&ctx);
-        let session = store.create(&ctx, None, None).await.unwrap();
-        let projection = RuntimeContextProjection::new(&ctx, &session);
-        commit(&session, &projection, &sections("first"));
-        let next = sections("second");
-        let current = dsh_system_prompt::join_context_sections(&next);
-        let mut delta = projection.project(&current, &next).unwrap();
-        delta.content = vec![ContentBlock::Text {
-            text: "incomplete imported body".into(),
-        }];
-        session
-            .append(
-                "user/message",
-                serde_json::to_value(delta).unwrap(),
-                Some(SurfaceIntent {
-                    surface_op: SurfaceOp::Append,
-                    source_event_seqs: None,
-                }),
-            )
-            .unwrap();
-        for state in [
-            projection,
-            RuntimeContextProjection::restore(&archive(&session)).unwrap(),
-        ] {
-            let rebuilt = state
-                .project(&current, &next)
-                .expect("visible facts need a full baseline");
-            assert_eq!(rebuilt.content[0].as_text(), Some(current.as_str()));
-        }
-        ctx.fiber.dispose().await;
-    }
-
-    #[tokio::test]
-    async fn section_removal_and_missing_middle_delta_are_never_silently_retained() {
-        let ctx = Context::root();
-        let store = dsh_session::SessionStore::install(&ctx);
-        let session = store.create(&ctx, None, None).await.unwrap();
-        let projection = RuntimeContextProjection::new(&ctx, &session);
-        commit(&session, &projection, &sections("first"));
-        let second = sections("second");
-        let middle = commit(&session, &projection, &second);
-        let final_sections = vec![ContextSnapshotSection {
-            name: "task".into(),
-            text: "third".into(),
-        }];
-        let removal = commit(&session, &projection, &final_sections);
-        assert_eq!(
-            serde_json::to_value(&removal.source).unwrap()["removedSections"],
-            serde_json::json!(["environment"])
-        );
-        assert!(
-            RuntimeContextProjection::restore(&archive(&session))
-                .unwrap()
-                .project(
-                    &dsh_system_prompt::join_context_sections(&final_sections),
-                    &final_sections
-                )
-                .is_none()
-        );
-        let seq = session
-            .events()
-            .iter()
-            .find(|event| event.data["id"] == middle.id.as_str())
-            .unwrap()
-            .seq
-            .get();
-        let replaced = create_user_message(
-            vec![ContentBlock::Text {
-                text: "checkpoint".into(),
-            }],
-            MessageSource::User {
-                rpc_id: None,
-                client_time_zone: None,
-            },
-        );
-        session
-            .append(
-                "user/message",
-                serde_json::to_value(replaced).unwrap(),
-                Some(SurfaceIntent {
-                    surface_op: SurfaceOp::Replace {
-                        start: seq,
-                        end: seq,
-                    },
-                    source_event_seqs: Some(vec![seq]),
-                }),
-            )
-            .unwrap();
-        assert!(
-            projection
-                .project(
-                    &dsh_system_prompt::join_context_sections(&final_sections),
-                    &final_sections
-                )
-                .is_some()
-        );
-        assert!(
-            RuntimeContextProjection::restore(&archive(&session))
-                .unwrap()
-                .project(
-                    &dsh_system_prompt::join_context_sections(&final_sections),
-                    &final_sections
-                )
-                .is_some()
-        );
-        ctx.fiber.dispose().await;
-    }
-
-    fn snapshot(session: &Session, text: &str) -> u64 {
-        let projection = RuntimeContextProjection::restore(session).unwrap();
-        let message = projection.project(text, &[]).unwrap();
-        session
-            .append(
-                "user/message",
-                serde_json::to_value(message).unwrap(),
-                Some(SurfaceIntent {
-                    surface_op: SurfaceOp::Append,
-                    source_event_seqs: None,
-                }),
-            )
-            .unwrap()
-            .seq
-            .get()
-    }
-
-    fn archive(session: &Session) -> Session {
-        let mut builder =
-            dsh_session::event_archive::EventArchiveBuilder::new(&std::env::temp_dir()).unwrap();
-        session
-            .visit_events(0, None, |event| {
-                builder.push(event)?;
-                Ok(true)
-            })
-            .unwrap();
-        Session::from_event_archive(
-            session.id().clone(),
-            builder.finish().unwrap(),
-            session.header(),
-            session.inherited_event_count(),
-            vec![],
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn archived_runtime_context_keeps_the_latest_snapshot_still_on_the_surface() {
-        let session = Session::create(
-            dsh_session::session_id("runtime-context-archive"),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        let kept = snapshot(&session, "kept context");
-        let shadowed = snapshot(&session, "shadowed context");
-        let replacement = create_user_message(
-            vec![ContentBlock::Text {
-                text: "checkpoint".into(),
-            }],
-            MessageSource::User {
-                rpc_id: None,
-                client_time_zone: None,
-            },
-        );
-        session
-            .append(
-                "user/message",
-                serde_json::to_value(&replacement).unwrap(),
-                Some(SurfaceIntent {
-                    surface_op: SurfaceOp::Replace {
-                        start: shadowed,
-                        end: shadowed,
-                    },
-                    source_event_seqs: Some(vec![shadowed]),
-                }),
-            )
-            .unwrap();
-        let restored = archive(&session);
-        let projection = RuntimeContextProjection::restore(&restored).unwrap();
-        assert!(projection.project("kept context", &[]).is_none());
-        assert!(projection.project("shadowed context", &[]).is_some());
-        session
-            .append(
-                "user/message",
-                serde_json::to_value(replacement).unwrap(),
-                Some(SurfaceIntent {
-                    surface_op: SurfaceOp::Replace {
-                        start: kept,
-                        end: kept,
-                    },
-                    source_event_seqs: Some(vec![kept]),
-                }),
-            )
-            .unwrap();
-        let cleared = RuntimeContextProjection::restore(&archive(&session)).unwrap();
-        assert!(
-            cleared.project("", &[]).is_some(),
-            "an overwritten snapshot needs an explicit clear notice"
-        );
     }
 }

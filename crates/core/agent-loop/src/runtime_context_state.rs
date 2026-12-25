@@ -1,217 +1,192 @@
-//! Replayable named runtime facts and dependency-aware delta projection.
+//! Durable admission state for the dynamic runtime-context snapshot.
 use dsh_llm::{
     ContentBlock, ContextForm, ContextSnapshotSection, MessageSource, ProducerMessageSource,
     UserMessage, create_user_message,
 };
-use dsh_session::{SessionEvent, SurfaceOp, is_replacement_surface_event};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use dsh_session::{SessionEvent, is_replacement_surface_event};
+use serde_json::{Map, Value};
 
-pub(super) const SOURCE: &str = "@deepseek-ai/dsh-system-prompt";
+pub(super) const SOURCE: &str = "runtime-context";
 const CLEARED: &str =
-    "Current runtime context: none. Earlier runtime-context snapshots and changes no longer apply.";
+    "<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>";
 
-#[derive(Clone)]
-struct Retained {
-    base_id: String,
-    last_id: String,
-    text: Option<String>,
-    sections: Option<BTreeMap<String, String>>,
-    dependencies: HashSet<u64>,
+/// Durable state of the last visible runtime-context snapshot.
+pub(super) enum Retained {
+    /// No snapshot has ever existed.
+    Never,
+    /// A snapshot existed but none is retained (superseded by a replacement).
+    None,
+    /// The newest model-visible snapshot and its recorded contributions.
+    Snapshot {
+        seq: u64,
+        sections: Option<Vec<ContextSnapshotSection>>,
+    },
 }
-#[derive(Default)]
+
+impl Default for Retained {
+    fn default() -> Self {
+        Self::Never
+    }
+}
+
 pub(super) struct ProjectionState {
-    pub seen: bool,
-    retained: Option<Retained>,
+    retained: Retained,
 }
 
-pub(super) fn owned_message(event: &SessionEvent) -> Option<UserMessage> {
+impl ProjectionState {
+    pub fn new(retained: Retained) -> Self {
+        Self { retained }
+    }
+    pub fn retained_mut(&mut self) -> &mut Retained {
+        &mut self.retained
+    }
+
+    /// Record one owned context message as the latest snapshot.
+    pub fn observe(&mut self, seq: u64, sections: Option<Vec<ContextSnapshotSection>>) {
+        self.retained = Retained::Snapshot { seq, sections };
+    }
+
+    /// A replacement event (including compaction) that cites the retained
+    /// snapshot removes it from the surface.
+    pub fn replace(&mut self, event: &SessionEvent) {
+        let Retained::Snapshot { seq, .. } = &self.retained else {
+            return;
+        };
+        let seq = *seq;
+        if is_replacement_surface_event(event)
+            && event
+                .source_event_seqs
+                .as_ref()
+                .is_some_and(|seqs| seqs.contains(&seq))
+        {
+            self.retained = Retained::None;
+        }
+    }
+}
+
+/// Whether an event is an owned runtime-context user message, and its
+/// recorded snapshot contributions (if the message carried the structured form).
+pub(super) fn owned_message(event: &SessionEvent) -> Option<Option<Vec<ContextSnapshotSection>>> {
     if event.type_ != "user/message" {
         return None;
     }
     let message: UserMessage = serde_json::from_value(event.data.clone()).ok()?;
-    (message.source.plugin_name() == Some(SOURCE)).then_some(message)
-}
-fn named(sections: &[ContextSnapshotSection]) -> Option<BTreeMap<String, String>> {
-    let mut result = BTreeMap::new();
-    for section in sections {
-        if section.name.is_empty()
-            || result
-                .insert(section.name.clone(), section.text.clone())
-                .is_some()
-        {
-            return None;
-        }
+    if message.source.kind() != SOURCE {
+        return None;
     }
-    Some(result)
+    let sections = message_sections(&message);
+    Some(sections)
 }
-fn text(message: &UserMessage) -> Option<String> {
-    match message.content.as_slice() {
-        [ContentBlock::Text { text }] => Some(text.clone()),
+
+/// Contributions recorded on a runtime-context snapshot message; older
+/// messages may omit the structured form and yield `None`.
+pub(super) fn message_sections(message: &UserMessage) -> Option<Vec<ContextSnapshotSection>> {
+    match &message.source {
+        MessageSource::Producer(source) if source.kind == SOURCE => {
+            let form = source.fields.get("form").and_then(Value::as_str);
+            if form != Some("snapshot") {
+                return None;
+            }
+            serde_json::from_value::<Vec<ContextSnapshotSection>>(
+                source.fields.get("sections")?.clone(),
+            )
+            .ok()
+        }
+        MessageSource::Plugin {
+            plugin,
+            form: Some(ContextForm::Snapshot),
+            sections: Some(sections),
+            ..
+        } if plugin == "@deepseek-ai/dsh-system-prompt" => Some(sections.clone()),
         _ => None,
     }
 }
-fn change_text(changed: &[ContextSnapshotSection], removed: &[String]) -> String {
-    let mut body = "Runtime context changes. Replace only the named sections below; keep all other runtime facts in effect.".to_string();
-    for section in changed {
-        body.push_str(&format!("\n\n### {}\n{}", section.name, section.text));
+
+/// Escape closing system-reminder tags in section text so a contribution
+/// cannot close the frame; the literal contributions stay unchanged.
+fn escape_closing_tags(text: &str) -> String {
+    const NEEDLE: &str = "</system-reminder";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut index = 0usize;
+    while index + NEEDLE.len() <= bytes.len() {
+        let matched = bytes[index..index + NEEDLE.len()]
+            .iter()
+            .zip(NEEDLE.as_bytes())
+            .all(|(byte, needle)| byte.to_ascii_lowercase() == *needle);
+        if !matched {
+            index += 1;
+            continue;
+        }
+        let mut end = index + NEEDLE.len();
+        while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+            end += 1;
+        }
+        if end < bytes.len() && bytes[end] == b'>' {
+            end += 1;
+            out.push_str(&text[last..index]);
+            out.push('<');
+            out.push('\\');
+            out.push_str(&text[index + 1..end]);
+            last = end;
+            index = end;
+        } else {
+            index += 1;
+        }
     }
-    if !removed.is_empty() {
-        body.push_str(&format!(
-            "\n\nRemoved runtime sections (no longer active): {}",
-            serde_json::to_string(removed).unwrap()
-        ));
-    }
-    body
+    out.push_str(&text[last..]);
+    out
 }
-impl ProjectionState {
-    /// A replacement can itself be a user/message (including compaction).
-    /// Invalidate its old dependencies before classifying the new producer.
-    pub fn replace(&mut self, event: &SessionEvent) {
-        if !is_replacement_surface_event(event) {
-            return;
-        }
-        let Some(retained) = &self.retained else {
-            return;
-        };
-        let referenced = event
-            .source_event_seqs
-            .as_ref()
-            .is_some_and(|seqs| seqs.iter().any(|seq| retained.dependencies.contains(seq)));
-        let overlapping = match event.surface_op {
-            Some(SurfaceOp::Replace { start, end }) if start <= end => retained
-                .dependencies
-                .iter()
-                .any(|seq| *seq >= start && *seq <= end),
-            Some(SurfaceOp::Replace { .. }) => true,
-            _ => false,
-        };
-        if referenced || overlapping {
-            self.retained = None;
-        }
-    }
 
-    pub fn observe(&mut self, seq: u64, message: UserMessage) {
-        self.seen = true;
-        let source = serde_json::to_value(&message.source).unwrap_or(Value::Null);
-        if source["contextDeltaVersion"] == 1 {
-            let Some(previous) = self.retained.as_ref() else {
-                return;
-            };
-            let valid = source["contextBaseId"].as_str() == Some(&previous.base_id)
-                && source["contextPreviousId"].as_str() == Some(&previous.last_id);
-            let removed =
-                serde_json::from_value::<Vec<String>>(source["removedSections"].clone()).ok();
-            let changed =
-                serde_json::from_value::<Vec<ContextSnapshotSection>>(source["sections"].clone())
-                    .ok()
-                    .filter(|sections| {
-                        removed.as_ref().is_some_and(|removed| {
-                            text(&message).as_deref()
-                                == Some(change_text(sections, removed).as_str())
-                        })
-                    })
-                    .and_then(|sections| named(&sections));
-            let Some((changed, removed)) = changed.zip(removed).filter(|(changed, removed)| {
-                valid && removed.iter().all(|name| !changed.contains_key(name))
-            }) else {
-                self.retained = None;
-                return;
-            };
-            let previous = self.retained.as_mut().unwrap();
-            let Some(sections) = previous.sections.as_mut() else {
-                self.retained = None;
-                return;
-            };
-            for name in removed {
-                sections.remove(&name);
-            }
-            sections.extend(changed);
-            previous.last_id = message.id.as_str().into();
-            previous.text = None;
-            previous.dependencies.insert(seq);
-            return;
-        }
-        let body = text(&message);
-        let sections =
-            serde_json::from_value::<Vec<ContextSnapshotSection>>(source["sections"].clone())
-                .ok()
-                .filter(|sections| {
-                    body.as_deref()
-                        == Some(dsh_system_prompt::join_context_sections(sections).as_str())
-                })
-                .and_then(|sections| named(&sections))
-                .or_else(|| (body.as_deref() == Some(CLEARED)).then(BTreeMap::new));
-        self.retained = Some(Retained {
-            base_id: message.id.as_str().into(),
-            last_id: message.id.as_str().into(),
-            text: body,
-            sections,
-            dependencies: HashSet::from([seq]),
-        });
+/// Emit a snapshot only when the retained value differs. The first snapshot
+/// omits supersession; later snapshots also override facts retained in
+/// compaction summaries. Proposals never advance committed state.
+pub(super) fn project_snapshot(
+    retained: &mut Retained,
+    sections: &[ContextSnapshotSection],
+) -> Option<UserMessage> {
+    let first = matches!(retained, Retained::Never);
+    if first && sections.is_empty() {
+        return None;
     }
-
-    pub fn project(
-        &self,
-        current: &str,
-        sections: &[ContextSnapshotSection],
-    ) -> Option<UserMessage> {
-        if !self.seen && current.is_empty() {
+    if let Retained::Snapshot {
+        sections: Some(previous),
+        ..
+    } = retained
+    {
+        if previous == sections {
             return None;
         }
-        let snapshot = if current.is_empty() { CLEARED } else { current };
-        if self
-            .retained
-            .as_ref()
-            .and_then(|state| state.text.as_deref())
-            == Some(snapshot)
-        {
-            return None;
-        }
-        if !sections.is_empty() && current == dsh_system_prompt::join_context_sections(sections) {
-            if let Some((previous, known, new)) = self
-                .retained
-                .as_ref()
-                .and_then(|previous| previous.sections.as_ref().map(|known| (previous, known)))
-                .zip(named(sections))
-                .map(|((previous, known), new)| (previous, known, new))
-            {
-                let changed: Vec<_> = sections
-                    .iter()
-                    .filter(|section| known.get(&section.name) != Some(&section.text))
-                    .cloned()
-                    .collect();
-                let removed: Vec<_> = known
-                    .keys()
-                    .filter(|name| !new.contains_key(*name))
-                    .cloned()
-                    .collect();
-                if changed.is_empty() && removed.is_empty() {
-                    return None;
-                }
-                let body = change_text(&changed, &removed);
-                let fields=json!({"form":"notice","contextDeltaVersion":1,"contextBaseId":previous.base_id,"contextPreviousId":previous.last_id,"sections":changed,"removedSections":removed,"summary":format!("{} 项更新，{} 项移除",changed.len(),removed.len())}).as_object().unwrap().clone();
-                return Some(create_user_message(
-                    vec![ContentBlock::Text { text: body }],
-                    MessageSource::Producer(ProducerMessageSource {
-                        kind: "runtime-context".into(),
-                        fields,
-                    }),
-                ));
-            }
-        }
-        Some(create_user_message(
-            vec![ContentBlock::Text {
-                text: snapshot.into(),
-            }],
-            MessageSource::Plugin {
-                plugin: SOURCE.into(),
-                form: (!sections.is_empty()).then_some(ContextForm::Snapshot),
-                sections: (!sections.is_empty()).then(|| sections.to_vec()),
-                summary: None,
-                compaction_id: None,
-                source_command_id: None,
-            },
-        ))
     }
+    let intro = if first {
+        "The following information describes your current session:"
+    } else {
+        "The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries."
+    };
+    let body = escape_closing_tags(
+        &sections
+            .iter()
+            .map(|section| section.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    );
+    let snapshot = if sections.is_empty() {
+        CLEARED.to_string()
+    } else {
+        format!("<system-reminder>\n{intro}\n\n{body}\n</system-reminder>")
+    };
+    let mut fields = Map::new();
+    fields.insert("form".into(), Value::String("snapshot".into()));
+    fields.insert(
+        "sections".into(),
+        serde_json::to_value(sections).expect("context sections"),
+    );
+    Some(create_user_message(
+        vec![ContentBlock::Text { text: snapshot }],
+        MessageSource::Producer(ProducerMessageSource {
+            kind: SOURCE.into(),
+            fields,
+        }),
+    ))
 }

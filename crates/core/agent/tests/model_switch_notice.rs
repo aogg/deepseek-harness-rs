@@ -16,7 +16,7 @@ fn switch_notice_ignores_effort_and_initial_selection() {
     assert!(
         serde_json::to_string(&notice)
             .unwrap()
-            .contains("one/model-a to one/model-b")
+            .contains("by model-a; the session continues with model-b]")
     );
     assert!(model_switch_notice(Some(&selected), &selected).is_none());
 }

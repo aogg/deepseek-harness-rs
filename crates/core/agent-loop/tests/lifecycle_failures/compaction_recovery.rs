@@ -36,6 +36,7 @@ impl LlmAdapter for Adapter {
             id: model.into(),
             name: model.into(),
             system_prompt_update: None,
+            tool_update: None,
             execution_modes: vec![],
             description: None,
             input_modalities: None,

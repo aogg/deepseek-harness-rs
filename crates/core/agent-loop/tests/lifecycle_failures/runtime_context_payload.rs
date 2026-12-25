@@ -82,27 +82,20 @@ async fn real_request_payload_keeps_one_full_runtime_baseline_across_updates() {
     }
     let rows = payloads.lock();
     assert_eq!(rows.len(), 3);
-    for payload in rows.iter() {
+    // The latest official format commits a replacement snapshot when facts
+    // change: request two carries the original and the replacement, and
+    // request three adds nothing once the facts are unchanged.
+    for (payload, expected) in rows.iter().zip([1usize, 2, 2]) {
         assert_eq!(
             String::from_utf8_lossy(payload)
                 .matches("STABLE_DOCUMENT_RULES_MARKER")
                 .count(),
-            1
+            expected
         );
     }
     assert!(
-        rows[1].len() < rows[0].len() + 2000,
-        "changing one section must not append a second full context: {} -> {}",
-        rows[0].len(),
-        rows[1].len()
-    );
-    assert!(
-        rows[2].len() < rows[1].len() + 1000,
-        "unchanged facts add no snapshot"
-    );
-    assert!(
-        String::from_utf8_lossy(&rows[1]).contains("Only the named sections")
-            || String::from_utf8_lossy(&rows[1]).contains("only the named sections")
+        String::from_utf8_lossy(&rows[1])
+            .contains("It replaces earlier versions of this context, including any retained in conversation summaries.")
     );
     println!(
         "RUNTIME_PAYLOAD_BYTES={:?}",
@@ -122,7 +115,7 @@ async fn real_request_payload_keeps_one_full_runtime_baseline_across_updates() {
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
     h.ctx.fiber.dispose().await;
 }

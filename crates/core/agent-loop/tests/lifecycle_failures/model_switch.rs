@@ -105,3 +105,80 @@ async fn model_notice_is_persisted_once_and_reaches_first_switched_request() {
         1
     );
 }
+
+#[tokio::test]
+async fn a_prepended_pre_step_listener_injects_text_before_the_user_prompt() {
+    use cordis::{NextFn, arc, downcast_arc};
+    use dsh_agent::{AgentPreStepPayload, PreStepDecision};
+    let harness = harness().await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    register_adapter(&harness, Arc::new(RecordingAdapter(calls.clone())));
+    let _listener = harness
+        .ctx
+        .on(
+            "agent/pre-step",
+            Arc::new(|_, args| {
+                Box::pin(async move {
+                    let _payload = downcast_arc::<AgentPreStepPayload>(&args[0])?;
+                    let next = downcast_arc::<NextFn>(&args[1])?;
+                    let decision_value = next.call().await;
+                    let decision = downcast_arc::<PreStepDecision>(&decision_value)?
+                        .as_ref()
+                        .clone();
+                    let PreStepDecision::Enter {
+                        mut messages,
+                        starts_request_series,
+                    } = decision
+                    else {
+                        return None;
+                    };
+                    let injected = dsh_llm::create_user_message(
+                        vec![dsh_llm::ContentBlock::Text {
+                            text: "INJECTED BEFORE THE USER PROMPT".into(),
+                        }],
+                        dsh_llm::MessageSource::Plugin {
+                            plugin: "test-injection".into(),
+                            form: None,
+                            sections: None,
+                            summary: None,
+                            compaction_id: None,
+                            source_command_id: None,
+                        },
+                    );
+                    messages.insert(0, injected);
+                    Some(arc(PreStepDecision::Enter {
+                        messages,
+                        starts_request_series,
+                    }))
+                })
+            }),
+            cordis::EventOptions::default().prepend(true),
+        )
+        .await;
+    harness.agent.followup(message("THE USER PROMPT"));
+    tokio::time::timeout(Duration::from_secs(3), harness.agent.when_idle())
+        .await
+        .unwrap();
+    let calls = calls.lock();
+    assert_eq!(calls.len(), 1);
+    let texts: Vec<_> = calls[0]
+        .messages
+        .iter()
+        .filter_map(|message| match message.content.first() {
+            Some(ContentBlock::Text { text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let injected = texts
+        .iter()
+        .position(|text| *text == "INJECTED BEFORE THE USER PROMPT")
+        .expect("injected message reached the request");
+    let prompt = texts
+        .iter()
+        .position(|text| *text == "THE USER PROMPT")
+        .expect("user prompt reached the request");
+    assert!(
+        injected < prompt,
+        "pre-step listeners can place context before the user prompt: {texts:?}"
+    );
+}

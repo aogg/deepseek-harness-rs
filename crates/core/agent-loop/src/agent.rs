@@ -42,7 +42,7 @@ use dsh_session::{
     TurnEndReason, UserMessage, canonical_header, header_equals,
 };
 use dsh_system_prompt::{
-    PromptAssembly, join_context_sections, render_context_sections, render_prompt,
+    PromptAssembly, render_context_sections, render_prompt,
 };
 use futures::{FutureExt, StreamExt};
 use parking_lot::{Mutex, ReentrantMutex, ReentrantMutexGuard};
@@ -850,9 +850,15 @@ impl ReactLoopAgent {
             .expect("prompt assembly");
         throw_if_aborted(&signal)?;
         let sections = render_context_sections(&assembly).expect("context sections");
-        let context = self
-            .runtime_context
-            .project(&join_context_sections(&sections), &sections);
+        let context = self.runtime_context.project(&sections);
+        let selection_name = dsh_agent::model_selection_service_name(&self.ctx);
+        let model_selection = self
+            .ctx
+            .get_typed::<Arc<parking_lot::Mutex<dsh_agent::ModelSelectionRef>>>(&selection_name, false)
+            .and_then(|selection| {
+                let state = selection.lock();
+                state.assembled.clone().or_else(|| state.resolved_current())
+            });
         let claimed_for_payload = claimed.clone();
         let claimed_for_fallback = claimed.clone();
         let fallback: BoxFuture<'static, ArcValue> = Box::pin(async move {
@@ -879,6 +885,7 @@ impl ReactLoopAgent {
                         turn,
                         step,
                         signal: Arc::clone(&signal),
+                        model_selection: model_selection.clone(),
                     })
                 },
                 fallback,
@@ -1240,17 +1247,11 @@ impl ReactLoopAgent {
                 .replace_generation;
             let starts_series =
                 explicit_series || previous_generation != Some(generation) || route_changed;
-            let has_boundary_messages = !self
-                .session
-                .derive_messages()
-                .map_err(LoopCancelled::hook)?
-                .is_empty();
             let mut request = self.build_request(
                 &assembly.tools,
                 config,
                 prepared_call.as_ref(),
                 starts_series,
-                has_boundary_messages,
                 &signal,
             )?;
             *self.request_surface_generation.lock() = Some(generation);
@@ -1834,7 +1835,6 @@ impl ReactLoopAgent {
         config: LlmCallConfig,
         prepared_call: Option<&dsh_llm::PreparedLlmCall>,
         starts_series: bool,
-        has_boundary_messages: bool,
         signal: &Arc<CancellationSignal>,
     ) -> Result<GenerateOptions, LoopCancelled> {
         let header = canonical_header(&EpochHeader {
@@ -1852,26 +1852,6 @@ impl ReactLoopAgent {
         let baseline = self.session.request_header();
         let mut persisted_header = header.clone();
         persisted_header.system = None;
-        let notice = if !has_boundary_messages {
-            None
-        } else {
-            dsh_agent::model_selection::model_switch_notice(
-                baseline.as_ref().map(|header| &header.config),
-                &config,
-            )
-        };
-        if let Some(message) = &notice {
-            self.session
-                .append(
-                    "user/message",
-                    serde_json::to_value(message).expect("model switch notice"),
-                    Some(SurfaceIntent {
-                        surface_op: SurfaceOp::Append,
-                        source_event_seqs: None,
-                    }),
-                )
-                .expect("model switch notice");
-        }
         if !self.request_header_logged.load(Ordering::SeqCst) {
             self.session
                 .append(

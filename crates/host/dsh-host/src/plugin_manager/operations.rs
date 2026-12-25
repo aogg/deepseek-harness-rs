@@ -463,22 +463,7 @@ impl Manager {
             return Err("插件来源或包名无效".into());
         }
         if action == "add" {
-            let source = spec
-                .strip_prefix("github:")
-                .ok_or("安装来源须为 github:owner/repo#完整提交 SHA")?;
-            let (repo, commit) = source.split_once('#').ok_or("必须指定完整提交 SHA")?;
-            if commit.len() != 40
-                || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-                || repo.split('/').count() != 2
-                || repo.split('/').any(|part| {
-                    part.is_empty()
-                        || !part.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                        })
-                })
-            {
-                return Err("GitHub 插件来源或提交 SHA 无效".into());
-            }
+            dsh_app_boot::plugin_source::PluginSource::parse(&spec)?;
         } else if action == "remove" {
             dsh_app_boot::plugin_profile::package_path(&self.profile, &spec)?;
         }

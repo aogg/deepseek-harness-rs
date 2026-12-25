@@ -444,6 +444,7 @@ mod tests {
                 turn: 2,
                 step: 1,
                 signal: dsh_agent::CancellationSignal::new(),
+                model_selection: None,
             })],
         )
         .await;
@@ -471,6 +472,7 @@ mod tests {
                 turn: 2,
                 step: 2,
                 signal: dsh_agent::CancellationSignal::new(),
+                model_selection: None,
             })],
         )
         .await;
