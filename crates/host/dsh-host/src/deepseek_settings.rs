@@ -309,7 +309,7 @@ mod tests {
         let adapter =
             dsh_llm_deepseek::DeepSeekAdapter::new(dsh_llm_deepseek::DeepSeekAdapterOptions {
                 options: std::sync::Arc::new(move || Ok(options.clone())),
-                resolve_api_key: std::sync::Arc::new(|_| Box::pin(async { Ok(None) })),
+                resolve_api_key: std::sync::Arc::new(|_| Box::pin(async { Ok(Some("test-key".into())) })),
                 resolve_attachments: None,
                 provider_name: None,
                 reasoning_wire_format: dsh_llm_deepseek::ReasoningWireFormat::DeepSeek,

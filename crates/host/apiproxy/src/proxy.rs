@@ -5763,10 +5763,13 @@ impl ApiProxyService {
                 .unwrap_or_else(|| (self.defaults.default_model_selection)())
         };
         let catalog = Self::build_model_catalog(&runtime).await;
-        let routable = runtime
-            .list_providers()
-            .iter()
-            .any(|provider| provider.id == current.provider);
+        // Official semantics: the saved selection is routable only while it is
+        // listed in the available catalog (an unconfigured provider's models
+        // are absent from `groups`).
+        let routable = catalog.groups.iter().any(|group| {
+            group.id == current.provider
+                && group.models.iter().any(|model| model.id == current.model)
+        });
         let current_hidden = runtime.model_is_hidden(&current.provider, &current.model);
         ok(
             request.rpc_id,

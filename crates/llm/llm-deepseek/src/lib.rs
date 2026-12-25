@@ -1316,7 +1316,7 @@ mod image_pricing_tests {
         let resolved = resolve_adapter_options(&DeepSeekConfig::default()).expect("options");
         let adapter = DeepSeekAdapter::new(DeepSeekAdapterOptions {
             options: Arc::new(move || Ok(resolved.clone())),
-            resolve_api_key: Arc::new(|_| Box::pin(async { Ok(None) })),
+            resolve_api_key: Arc::new(|_| Box::pin(async { Ok(Some("test-key".into())) })),
             resolve_attachments: None,
             provider_name: None,
             reasoning_wire_format: ReasoningWireFormat::DeepSeek,
@@ -1346,6 +1346,54 @@ mod image_pricing_tests {
         assert_eq!(uncatalogued.input_modalities, Some(vec![ModelModality::Text]));
     }
 
+    fn adapter_with_key(
+        config: DeepSeekConfig,
+        resolver: impl Fn(&ResolvedDeepSeekOptions) -> Result<Option<String>, LlmError>
+            + Send
+            + Sync
+            + 'static,
+    ) -> DeepSeekAdapter {
+        let resolved = resolve_adapter_options(&config).expect("options");
+        DeepSeekAdapter::new(DeepSeekAdapterOptions {
+            options: Arc::new(move || Ok(resolved.clone())),
+            resolve_api_key: Arc::new(move |options| {
+                let resolved = resolver(options);
+                Box::pin(async move { resolved })
+            }),
+            resolve_attachments: None,
+            provider_name: None,
+            reasoning_wire_format: ReasoningWireFormat::DeepSeek,
+        })
+    }
+
+    #[tokio::test]
+    async fn unconfigured_route_advertises_no_models() {
+        // Missing key: official `listModels` returns [] until a credential resolves.
+        let missing = adapter_with_key(DeepSeekConfig::default(), |_| Ok(None));
+        assert!(missing.list_models(PROVIDER).await.is_empty());
+        // Credential lookup failure (for example an expired account token).
+        let failed = adapter_with_key(DeepSeekConfig::default(), |_| {
+            Err(LlmError::new(
+                "AUTH_REQUIRED: sign in again",
+                "AUTH_REQUIRED",
+                LlmErrorOptions::default(),
+            ))
+        });
+        assert!(failed.list_models(PROVIDER).await.is_empty());
+        // A resolved but unusable key cannot serve a request either.
+        let blank = adapter_with_key(DeepSeekConfig::default(), |_| Ok(Some("   ".into())));
+        assert!(blank.list_models(PROVIDER).await.is_empty());
+        // Keyless routes need no credential.
+        let keyless = adapter_with_key(
+            DeepSeekConfig {
+                keyless: true,
+                ..Default::default()
+            },
+            |_| Ok(None),
+        );
+        assert!(!keyless.list_models(PROVIDER).await.is_empty());
+    }
+
     #[tokio::test]
     async fn explicit_hidden_model_is_distinct_from_missing_catalog_metadata() {
         let mut resolved = resolve_adapter_options(&DeepSeekConfig::default()).expect("options");
@@ -1357,7 +1405,7 @@ mod image_pricing_tests {
                 let configured = configured.clone();
                 move || Ok(configured.read().expect("config").clone())
             }),
-            resolve_api_key: Arc::new(|_| Box::pin(async { Ok(None) })),
+            resolve_api_key: Arc::new(|_| Box::pin(async { Ok(Some("test-key".into())) })),
             resolve_attachments: None,
             provider_name: None,
             reasoning_wire_format: ReasoningWireFormat::DeepSeek,
@@ -2804,10 +2852,23 @@ impl LlmAdapter for DeepSeekAdapter {
         })
     }
 
+    /// Advertise catalog models only while this route has a usable credential.
+    /// Official `listModels` offers no models until the route's API key (or
+    /// account token) resolves, so an unconfigured provider stays out of the
+    /// model selector.
     async fn list_models(&self, provider: &str) -> Vec<LlmModelInfo> {
         let Ok(options) = (self.config.options)() else {
             return Vec::new();
         };
+        if !options.keyless {
+            let key = match (self.config.resolve_api_key)(&options).await {
+                Ok(Some(key)) => key,
+                Ok(None) | Err(_) => return Vec::new(),
+            };
+            if assert_usable_api_key(&key, "llm-deepseek", &options.api_key_env).is_err() {
+                return Vec::new();
+            }
+        }
         options
             .models
             .into_iter()

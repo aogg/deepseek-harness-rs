@@ -6508,6 +6508,13 @@ mod image_capability_tests {
             },
         )
         .expect("install credentials");
+        dsh_credentials::CredentialProvider::set(
+            &*credentials,
+            &dsh_credentials::credential_ref("ACME_API_KEY"),
+            "test-key",
+        )
+        .await
+        .expect("store test api key");
         let adapter = OpenAiCompatibleAdapter {
             auth: None,
             profiles: Arc::new(parking_lot::Mutex::new(parsed.providers)),
