@@ -2,8 +2,10 @@
 //! root, the model tools and runtime-context note, and the
 //! `/__dsh-knowledge/*` management route for the Web and desktop clients.
 
+use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use dsh_knowledge_base::{KnowledgeError, KnowledgeStore};
@@ -12,20 +14,72 @@ use serde_json::{Value, json};
 /// Largest request body: one base64-encoded document at the extractor limit.
 const MAX_UPLOAD_BODY: usize = 90 * 1024 * 1024;
 
-/// Open the store and register the model tools.
-pub fn install(ctx: &cordis::Context, data_root: &Path) -> Option<Arc<KnowledgeStore>> {
-    match KnowledgeStore::open(data_root.join("knowledge").join("knowledge.sqlite")) {
-        Ok(store) => {
-            if let Err(error) = dsh_knowledge_base::register(ctx, store.clone()) {
-                eprintln!("knowledge base tools were not registered: {error}");
-            }
-            Some(store)
-        }
+/// Whether the knowledge-base plugin switch (settings namespace `knowledge`) is on.
+fn plugin_enabled(value: &dsh_schemastery::Data) -> bool {
+    !matches!(value, dsh_schemastery::Data::Object(object)
+        if matches!(object.get("enabled"), Some(dsh_schemastery::Data::Bool(false))))
+}
+
+/// Open the store and follow the plugin switch: while enabled, register the
+/// model tools and runtime-context note; while disabled, remove them and keep
+/// the stored bases untouched.
+pub fn install(
+    ctx: &cordis::Context,
+    data_root: &Path,
+    scope: &dsh_settings::SettingsScope,
+) -> Option<Arc<KnowledgeStore>> {
+    let store = match KnowledgeStore::open(data_root.join("knowledge").join("knowledge.sqlite")) {
+        Ok(store) => store,
         Err(error) => {
             eprintln!("knowledge base storage is unavailable: {error}");
-            None
+            return None;
         }
-    }
+    };
+    let registered: Arc<Mutex<Vec<cordis::Disposer>>> = Arc::new(Mutex::new(Vec::new()));
+    let switch: Arc<
+        dyn Fn(bool) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+    > = {
+        let ctx = ctx.clone();
+        let store = Arc::clone(&store);
+        let registered = Arc::clone(&registered);
+        Arc::new(move |enabled: bool| {
+            let ctx = ctx.clone();
+            let store = Arc::clone(&store);
+            let registered = Arc::clone(&registered);
+            let future: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+                let current = !registered.lock().unwrap().is_empty();
+                if enabled && !current {
+                    match dsh_knowledge_base::register_controlled(&ctx, store) {
+                        Ok(disposers) => *registered.lock().unwrap() = disposers,
+                        Err(error) => {
+                            eprintln!("knowledge base tools were not registered: {error}")
+                        }
+                    }
+                } else if !enabled && current {
+                    let disposers = std::mem::take(&mut *registered.lock().unwrap());
+                    for disposer in disposers {
+                        disposer().await;
+                    }
+                }
+            });
+            future
+        })
+    };
+    futures::executor::block_on(switch(plugin_enabled(&(scope.get)())));
+    let watcher: Arc<
+        dyn Fn(&dsh_schemastery::Data, &dsh_schemastery::Data) -> futures::future::BoxFuture<'static, ()>
+            + Send
+            + Sync,
+    > = {
+        let switch = Arc::clone(&switch);
+        Arc::new(move |next, _previous| {
+            let switch = Arc::clone(&switch);
+            let enabled = plugin_enabled(next);
+            Box::pin(async move { switch(enabled).await })
+        })
+    };
+    let _watch = (scope.watch)(watcher);
+    Some(store)
 }
 
 fn text<'a>(args: &'a Value, key: &str) -> &'a str {
@@ -99,24 +153,31 @@ fn status_of(error: &KnowledgeError) -> u16 {
 
 pub fn attach(
     store: Option<Arc<KnowledgeStore>>,
+    scope: &dsh_settings::SettingsScope,
     server: &Arc<dsh_host_webserver::WebServer>,
     policy: crate::WebTrustPolicy,
 ) -> dsh_host_webserver::RouteDisposer {
+    let scope = scope.clone();
     server.register(dsh_host_webserver::WebRoute {
         kind: dsh_host_webserver::WebRouteKind::Prefix,
         path: "/__dsh-knowledge".into(),
         handler: Arc::new(move |request| {
             let store = store.clone();
             let policy = policy.clone();
+            let scope = scope.clone();
             Box::pin(async move {
-                let allowed = request.method() == http::Method::POST
+                let enabled = plugin_enabled(&(scope.get)());
+                let allowed = enabled
+                    && request.method() == http::Method::POST
                     && super::trusted_web_request(&request, &policy);
                 let name = request
                     .uri()
                     .path()
                     .trim_start_matches("/__dsh-knowledge/")
                     .to_string();
-                let (status, body) = if !allowed {
+                let (status, body) = if !enabled {
+                    (403, json!({"error": "知识库插件已停用", "code": "disabled"}))
+                } else if !allowed {
                     (403, json!({"error": "forbidden", "code": "forbidden"}))
                 } else if let Some(store) = store {
                     match axum::body::to_bytes(

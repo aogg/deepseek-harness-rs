@@ -11,7 +11,7 @@ pub mod tools;
 pub use store::{
     BaseView, DocumentView, ImportReport, KnowledgeError, KnowledgeStore, SearchHit, SkippedFile,
 };
-pub use tools::{LIST_TOOL, SEARCH_TOOL, context_note, register};
+pub use tools::{LIST_TOOL, SEARCH_TOOL, context_note, register, register_controlled};
 
 #[cfg(test)]
 mod tests {

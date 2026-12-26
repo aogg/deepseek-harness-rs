@@ -101,6 +101,9 @@ impl BasicCompactionEngine {
                         .get("autoCompact")
                         .and_then(serde_json::Value::as_bool)
                 });
+                if value.get("pluginEnabled").and_then(serde_json::Value::as_bool) == Some(false) {
+                    config.auto = Some(false);
+                }
                 config.threshold_ratio = config.threshold_ratio.or_else(|| {
                     value
                         .get("compactThreshold")

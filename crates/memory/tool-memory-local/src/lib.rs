@@ -329,7 +329,20 @@ fn path_for(root: &Path, name: &str) -> Result<PathBuf, ToolBodyError> {
     Ok(root.join(format!("{name}.md")))
 }
 
+/// Callback that adds or removes the model-facing `memory` tool at runtime.
+pub type ToolSwitch = Arc<
+    dyn Fn(bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub fn install(ctx: &Context, root: PathBuf) -> Result<(), String> {
+    install_controlled(ctx, root).map(|_| ())
+}
+
+/// Install the memory store, learning runtime and model tool; the returned
+/// switch removes or restores the model tool when the plugin is toggled.
+pub fn install_controlled(ctx: &Context, root: PathBuf) -> Result<ToolSwitch, String> {
     std::fs::create_dir_all(&root).map_err(|error| format!("memory directory: {error}"))?;
     let store = Arc::new(futures::executor::block_on(MemoryStore::open(
         root.clone(),
@@ -378,9 +391,13 @@ pub fn install(ctx: &Context, root: PathBuf) -> Result<(), String> {
         EventOptions::default().global(true),
     ));
 
-    tools.register(
-        ctx,
-        ToolDefinition {
+    let make_definition = Arc::new({
+        let root = root.clone();
+        let store = store.clone();
+        move || {
+            let root = root.clone();
+            let store = store.clone();
+            ToolDefinition {
             name: "memory".to_string(),
             description: "List, search, read, write, or remove persistent memories shared across tasks and models. Search known-error lessons before repeating a failed approach. A useful lesson states its trigger, wrong approach, verified correction and verification step. Use write/remove only when the user asks to remember or forget durable information; never store credentials.".to_string(),
             parameters: serde_json::json!({
@@ -482,9 +499,49 @@ pub fn install(ctx: &Context, root: PathBuf) -> Result<(), String> {
             finalize_content: None,
             present_call: None,
             present_result: None,
-        },
-    )?;
-    Ok(())
+            }
+        }
+    });
+    let registered = Arc::new(std::sync::Mutex::new(Some(tools.register(
+        ctx,
+        (make_definition.as_ref())(),
+    )?)));
+    let set_enabled: ToolSwitch = {
+        let ctx = ctx.clone();
+        let tools = tools.clone();
+        let registered = registered.clone();
+        let make_definition = make_definition.clone();
+        Arc::new(move |enabled: bool| {
+            let ctx = ctx.clone();
+            let tools = tools.clone();
+            let registered = registered.clone();
+            let make_definition = make_definition.clone();
+            let future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                Box::pin(async move {
+                    let removed = {
+                        let mut slot = registered.lock().unwrap();
+                        if enabled {
+                            if slot.is_none() {
+                                match tools.register(&ctx, (make_definition.as_ref())()) {
+                                    Ok(disposer) => *slot = Some(disposer),
+                                    Err(error) => {
+                                        eprintln!("memory tool was not re-registered: {error}")
+                                    }
+                                }
+                            }
+                            None
+                        } else {
+                            slot.take()
+                        }
+                    };
+                    if let Some(disposer) = removed {
+                        disposer().await;
+                    }
+                });
+            future
+        })
+    };
+    Ok(set_enabled)
 }
 
 #[cfg(test)]

@@ -3359,6 +3359,10 @@ fn compose_host_in_fiber(
                     dsh_schemastery::Schema::boolean().default(dsh_schemastery::Data::Bool(true)),
                 ),
                 (
+                    "pluginEnabled".to_string(),
+                    dsh_schemastery::Schema::boolean().default(dsh_schemastery::Data::Bool(true)),
+                ),
+                (
                     "userProfileEnabled".to_string(),
                     dsh_schemastery::Schema::boolean().default(dsh_schemastery::Data::Bool(true)),
                 ),
@@ -4558,8 +4562,29 @@ fn compose_host_in_fiber(
     __boot_mark!("workers:done");
     {
         let memory_root = data_root.join("memory");
-        dsh_tool_memory_local::install(ctx, memory_root.clone())
+        let set_memory_tool = dsh_tool_memory_local::install_controlled(ctx, memory_root.clone())
             .map_err(|error| format!("memory: {error}"))?;
+        // `memory.pluginEnabled` is the 记忆与上下文 plugin switch: it toggles the
+        // model tool, the prompt injection below and the learning policy.
+        let memory_plugin_enabled = {
+            let scope = memory_scope.clone();
+            move || {
+                matches!((scope.get)(), dsh_schemastery::Data::Object(ref object)
+                    if !matches!(object.get("pluginEnabled"), Some(dsh_schemastery::Data::Bool(false))))
+            }
+        };
+        futures::executor::block_on(set_memory_tool(memory_plugin_enabled()));
+        let _memory_plugin_watch = (memory_scope.watch)(Arc::new({
+            let set_tool = set_memory_tool.clone();
+            move |next, _previous| {
+                let on = matches!(next, dsh_schemastery::Data::Object(object)
+                    if !matches!(object.get("pluginEnabled"), Some(dsh_schemastery::Data::Bool(false))));
+                let set_tool = set_tool.clone();
+                Box::pin(async move {
+                    set_tool(on).await;
+                })
+            }
+        }));
         learning_bridge::install(ctx, &memory_scope)
             .map_err(|error| format!("learning: {error}"))?;
         let sessions_for_memory = Arc::clone(&sessions);
@@ -4571,7 +4596,8 @@ fn compose_host_in_fiber(
                 order: 105.0,
                 text: PromptText::Provider(Arc::new(move |assembly| {
                     if !matches!((memory_scope_for_context.get)(), dsh_schemastery::Data::Object(ref object)
-                        if matches!(object.get("enabled"), Some(dsh_schemastery::Data::Bool(true)))) {
+                        if matches!(object.get("enabled"), Some(dsh_schemastery::Data::Bool(true)))
+                            && !matches!(object.get("pluginEnabled"), Some(dsh_schemastery::Data::Bool(false)))) {
                         return String::new();
                     }
                     let preset = assembly
@@ -5060,7 +5086,20 @@ fn compose_host_in_fiber(
     futures::executor::block_on(permission_presets.ready())
         .map_err(|error| format!("permission-presets ready: {error}"))?;
     let schedule_service = schedule_tasks::install(ctx, &data_root);
-    let knowledge_store = knowledge_base::install(ctx, &data_root);
+    // Settings namespace `knowledge.enabled` is the 知识库 plugin switch.
+    let knowledge_scope = settings
+        .register(
+            ctx,
+            dsh_settings::settings_namespace("knowledge")
+                .map_err(|error| format!("settings namespace: {error}"))?,
+            dsh_schemastery::Schema::object(indexmap::IndexMap::from([(
+                "enabled".to_string(),
+                dsh_schemastery::Schema::boolean().default(dsh_schemastery::Data::Bool(true)),
+            )])),
+            dsh_settings::SettingsRegisterOptions::default(),
+        )
+        .map_err(|error| format!("settings knowledge: {error}"))?;
+    let knowledge_store = knowledge_base::install(ctx, &data_root, &knowledge_scope);
     // ---- M6 shell: the web face over the spine ----
     // The loader service anchors the plugin inventory and profile
     // composition (the Rust static registry serves empty for now).
@@ -5875,7 +5914,12 @@ fn compose_host_in_fiber(
         trust.clone(),
     )?;
     open_in_app::register(&web_server, ctx, trust.clone());
-    let _knowledge_route = knowledge_base::attach(knowledge_store, &web_server, trust.clone());
+    let _knowledge_route = knowledge_base::attach(
+        knowledge_store,
+        &knowledge_scope,
+        &web_server,
+        trust.clone(),
+    );
     let _schedule_route = schedule_tasks::attach(
         ctx,
         schedule_service,

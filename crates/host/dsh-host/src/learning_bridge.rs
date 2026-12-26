@@ -47,7 +47,8 @@ pub fn install(ctx: &Context, memory_scope: &dsh_settings::SettingsScope) -> Res
         .ok_or("learning store is unavailable")?;
     fn enabled(value: &dsh_schemastery::Data) -> bool {
         matches!(value, dsh_schemastery::Data::Object(object)
-            if matches!(object.get("enabled"), Some(dsh_schemastery::Data::Bool(true))))
+            if matches!(object.get("enabled"), Some(dsh_schemastery::Data::Bool(true)))
+                && !matches!(object.get("pluginEnabled"), Some(dsh_schemastery::Data::Bool(false))))
     }
     store.set_policy_enabled(enabled(&(memory_scope.get)()));
     let policy_store = store.clone();

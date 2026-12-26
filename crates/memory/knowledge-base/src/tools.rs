@@ -173,11 +173,21 @@ pub fn context_note(store: &KnowledgeStore) -> String {
 
 /// Register the knowledge tools and the runtime-context note.
 pub fn register(ctx: &cordis::Context, store: Arc<KnowledgeStore>) -> Result<(), String> {
+    register_controlled(ctx, store).map(|_| ())
+}
+
+/// Register the knowledge tools and the runtime-context note, returning the
+/// disposers that remove each contribution when the plugin is switched off.
+pub fn register_controlled(
+    ctx: &cordis::Context,
+    store: Arc<KnowledgeStore>,
+) -> Result<Vec<cordis::Disposer>, String> {
     let tools = ctx
         .get_typed::<Arc<ToolRuntime>>("tools", false)
         .ok_or("缺少工具运行时")?;
+    let mut disposers = Vec::new();
     let search_store = store.clone();
-    tools.register(
+    disposers.push(tools.register(
         ctx,
         ToolDefinition {
             name: SEARCH_TOOL.into(),
@@ -195,9 +205,9 @@ pub fn register(ctx: &cordis::Context, store: Arc<KnowledgeStore>) -> Result<(),
                 Box::pin(async move { blocking(move || run_search(&store, &args)).await })
             }),
         },
-    )?;
+    )?);
     let list_store = store.clone();
-    tools.register(
+    disposers.push(tools.register(
         ctx,
         ToolDefinition {
             name: LIST_TOOL.into(),
@@ -215,16 +225,16 @@ pub fn register(ctx: &cordis::Context, store: Arc<KnowledgeStore>) -> Result<(),
                 Box::pin(async move { blocking(move || run_list(&store, &args)).await })
             }),
         },
-    )?;
+    )?);
     if let Some(prompt) = ctx.get_typed::<Arc<SystemPrompt>>("systemPrompt", false) {
-        prompt.context(
+        disposers.push(prompt.context(
             ctx,
             PromptContext {
                 name: "knowledge:bases".into(),
                 order: 86.0,
                 text: PromptText::Provider(Arc::new(move |_| context_note(&store))),
             },
-        );
+        ));
     }
-    Ok(())
+    Ok(disposers)
 }
