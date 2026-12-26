@@ -216,4 +216,4 @@ dsh plugin --profile web recover
 | Linux 受限命令直接失败 | 便携包未安装 `bubblewrap`，或 Ubuntu 用户命名空间被 AppArmor 限制，见第 1 节 |
 | 文件搜索不可用 | 源码方式运行且 `PATH` 中没有 `rg`，安装 ripgrep；发布包自带搜索运行时 |
 | `--js-url` 下载失败 | 只允许 `https://`（本机回环 `http://` 除外）；确认 `--js-sha256` 与响应体字节一致 |
-| `dsh web --host 0.0.0.0` 报 unspecified (wildcard) address | 与官方一致，CLI 只接受具体本地 IPv4/IPv6 地址；需要监听所有网卡时通过 Profile 的 Host 配置层设置，并配合 `--tls-cert/--tls-key` 或可信网络限制 |
+| `dsh web --host 0.0.0.0` 报 unspecified (wildcard) address | 0.0.0.0 当前已支持（容器场景）；仍报错时确认二进制是最新构建。`::` / `[::]` 仍拒绝，请改用具体 IPv6 地址 |

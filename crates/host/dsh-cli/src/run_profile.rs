@@ -275,9 +275,9 @@ Usage: dsh --profile web [options]
 Serve the DeepSeek Harness browser UI.
 
 Options:
-  --host <host>                  bind address: one concrete IPv4 or IPv6 literal
-                                 of a local interface; wildcard addresses are
-                                 rejected
+  --host <host>                  bind address: 127.0.0.1, 0.0.0.0, or one
+                                 concrete IPv4 or IPv6 literal of a local
+                                 interface
   --no-open                      do not open the Web UI in the default browser
   --port <port>                  listen port; pass 0 to let the OS pick a free
                                  one
@@ -393,19 +393,28 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
                     return Err("dsh: --host may be specified only once".to_string());
                 }
                 let (value, next) = take_value("--host", attached)?;
-                if value == "0.0.0.0" || value == "::" || value == "[::]" {
+                if value == "0.0.0.0" {
+                    // Container images (aogg/dockerfiles) start the web surface with
+                    // `--host 0.0.0.0`; keep all-interface binding available through
+                    // the CLI (the non-loopback plain-HTTP warning still fires).
+                    launch.host = dsh_host::BindHost::AllInterfaces;
+                    saw_host = true;
+                    index = next;
+                    continue;
+                }
+                if value == "::" || value == "[::]" {
                     return Err(format!(
-                        "error: --host {value} is an unspecified (wildcard) address, which is not supported: binding every interface would expose remote code execution to the network; bind one concrete IPv4 or IPv6 address instead"
+                        "error: --host {value} is an unspecified (wildcard) address, which is not supported: bind 0.0.0.0 to listen on all IPv4 interfaces, or one concrete IPv4 or IPv6 address instead"
                     ));
                 }
                 let ip: std::net::IpAddr = value.parse().map_err(|_| {
                     format!(
-                        "error: --host must be one concrete IPv4 or IPv6 literal of a local interface, got {value:?}"
+                        "error: --host must be 0.0.0.0 or one concrete IPv4 or IPv6 literal of a local interface, got {value:?}"
                     )
                 })?;
                 if ip.is_unspecified() {
                     return Err(format!(
-                        "error: --host {value} is an unspecified (wildcard) address, which is not supported: binding every interface would expose remote code execution to the network; bind one concrete IPv4 or IPv6 address instead"
+                        "error: --host {value} is an unspecified (wildcard) address, which is not supported: bind 0.0.0.0 to listen on all IPv4 interfaces, or one concrete IPv4 or IPv6 address instead"
                     ));
                 }
                 launch.host = if ip.is_loopback() {
@@ -931,16 +940,23 @@ mod web_bind_tests {
     #[test]
     fn web_port_parser_matches_official_host_rules() {
         use super::parse_web_launch;
-        // Official `dsh web` rejects wildcard hosts: every-interface binding is
-        // configured through a profile config layer, not `--host`.
-        for wildcard in ["0.0.0.0", "::", "[::]"] {
+        // 0.0.0.0 stays accepted for container images; IPv6 wildcards remain rejected.
+        let all = parse_web_launch(&[
+            "--host".to_string(),
+            "0.0.0.0".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+        ])
+        .expect("0.0.0.0 host parses");
+        assert_eq!(all.host, dsh_host::BindHost::AllInterfaces);
+        for wildcard in ["::", "[::]"] {
             let error = parse_web_launch(&[
                 "--host".to_string(),
                 wildcard.to_string(),
                 "--port".to_string(),
                 "0".to_string(),
             ])
-            .expect_err("wildcard host must be rejected");
+            .expect_err("IPv6 wildcard host must be rejected");
             assert!(error.contains("unspecified (wildcard) address"), "{error}");
         }
         assert_eq!(

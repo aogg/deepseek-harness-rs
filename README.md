@@ -140,7 +140,7 @@ cargo test -p dsh-host-cli --lib -- --test-threads=1
 
 ## 安全边界
 
-- Web 入口 URL 默认带一次性 `?token=` 登录参数；`--host` 只接受具体本地 IPv4/IPv6 地址（拒绝 `0.0.0.0`/`::` 通配），非回环明文 HTTP 会提示限制可信网络，或使用 `--tls-cert/--tls-key` 启用 HTTPS；
+- Web 入口 URL 默认带一次性 `?token=` 登录参数；`--host` 接受 `127.0.0.1`、`0.0.0.0`（容器场景）或具体本地 IPv4/IPv6 地址（拒绝 `::`/`[::]` 通配），非回环明文 HTTP 会提示限制可信网络，或使用 `--tls-cert/--tls-key` 启用 HTTPS；
 - 凭据只通过 credential service 按需解析，不写入源码、测试录制或 Release；
 - 插件入口、包名、符号链接、大小和路径越界均 fail-closed；
 - Windows 工具通过原生沙箱后端和批准策略运行；

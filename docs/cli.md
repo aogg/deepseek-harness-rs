@@ -82,7 +82,7 @@ dsh plugin --profile rescue add ./plugin   # 首次使用 plugin 时自动创建
 dsh web
 dsh web --port 58080
 dsh web --host 192.168.1.10 --port 3080 --trusted-host 192.168.1.10:3080
-dsh web --host 0.0.0.0 --port 3080        # 与官方一致：CLI 拒绝通配地址
+dsh web --host 0.0.0.0 --port 3080        # 监听所有 IPv4 网卡（容器场景）
 dsh web --port 3080 --trusted-host "*.example.com" "**.internal.example:3080"
 dsh web --port 3080 --tls-cert cert.pem --tls-key key.pem --no-open
 dsh web --port 58080 --js-dir /absolute/path/to/deepseek-harness-rs-js
@@ -93,7 +93,7 @@ dsh web --port 58080 --js-url https://example.com/dsh-js-bundle-v0.1.3-alpha.38.
 
 | 参数 | 取值 | 默认 | 说明 |
 |---|---|---|---|
-| `--host <addr>` | 具体 IPv4 或 IPv6 字面量，如 `127.0.0.1`、`::1`、`192.168.1.10` | `127.0.0.1` | 监听地址；只能指定一次。**拒绝通配地址**（`0.0.0.0`、`::`、`[::]`），报官方错误 `--host <host> is an unspecified (wildcard) address, which is not supported: ... bind one concrete IPv4 or IPv6 address instead`；非 IP 文本报 `--host must be one concrete IPv4 or IPv6 literal of a local interface, got ...` 错误。需要监听所有网卡时，官方做法是通过 Profile 的 Host 配置层设置，而不是命令行 `--host` |
+| `--host <addr>` | `127.0.0.1`、`0.0.0.0`，或具体 IPv4/IPv6 字面量，如 `::1`、`192.168.1.10` | `127.0.0.1` | 监听地址；只能指定一次。`0.0.0.0` 表示监听所有 IPv4 网卡（容器镜像入口使用，会打印非回环明文 HTTP 警告）；`::` / `[::]` 报 unspecified (wildcard) address 错误；非 IP 文本报 `--host must be 0.0.0.0 or one concrete IPv4 or IPv6 literal of a local interface, got ...` 错误 |
 | `--port <port>` | `0`–`65535` | `3080` | 监听端口；只能指定一次。`0` 表示由系统分配可用端口，就绪后打印实际地址；非数字报 `--port must be a number, got "<x>"` |
 | `--public-url <url>` | 绝对 `http(s)` URL | — | 对远程连接/登录链接与二维码宣告的公开地址；不改变实际监听地址 |
 | `--trusted-host <host[:port]>` | 可信主机；可重复，也可在一个 `--trusted-host` 后连续写多个值（直到下一个 `--` 开头参数） | 无 | 为 `/api` 的 Host/Origin 栅栏追加可信 authority。host 支持通配：`*` 匹配单个 label 内任意字符（不跨 `.`），`**` 作为完整 label 匹配 0 个或多个 label（如 `*.example.com`、`**.example.com`、`*.example.com:3080`）；`host:port` 精确匹配端口，不带端口匹配任意端口；端口不支持通配；回环地址始终可信。带路径、用户信息、前导零端口、纯通配（`*`/`**`）等非法 authority 在启动时直接报错 |
