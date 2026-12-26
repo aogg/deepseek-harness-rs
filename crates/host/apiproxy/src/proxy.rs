@@ -3132,6 +3132,45 @@ impl ApiProxyService {
         ok(request.rpc_id, Self::build_model_catalog(&runtime).await)
     }
 
+    /// Official `models/catalog` RPC: deployment default, provider groups,
+    /// failures, active auxiliary slots and the Automatic preview.
+    async fn models_catalog(
+        &self,
+        request: RpcRequest<serde_json::Value>,
+    ) -> RpcResponse<serde_json::Value> {
+        if let Some(service) = self
+            .ctx
+            .get_typed::<Arc<dsh_auxiliary_model::AuxiliaryModel>>("auxiliaryModel", false)
+        {
+            return ok(request.rpc_id, service.catalog().await);
+        }
+        let Some(runtime) = self.llm_runtime() else {
+            return err(
+                request.rpc_id,
+                RpcError::Internal(RpcErrorBody {
+                    message: "models.catalog: the llm service is not composed".to_string(),
+                    details: EmptyDetails {},
+                }),
+            );
+        };
+        let base = Self::build_model_catalog(&runtime).await;
+        let mut value = serde_json::to_value(base).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(object) = value.as_object_mut() {
+            object.entry("default".to_string()).or_insert_with(
+                || serde_json::json!({"provider":"deepseek-official","model":"deepseek-flash"}),
+            );
+            object
+                .entry("routableProviders".to_string())
+                .or_insert_with(|| serde_json::json!([]));
+            object.insert("auxiliarySlots".to_string(), serde_json::json!([]));
+            object.insert(
+                "auxiliaryAutomatic".to_string(),
+                serde_json::json!({"provider":"deepseek-official","model":"deepseek-flash"}),
+            );
+        }
+        ok(request.rpc_id, value)
+    }
+
     async fn llm_discover_models(
         &self,
         request: RpcRequest<crate::api::llm::LlmDiscoverModelsRequest>,
@@ -3806,6 +3845,7 @@ impl ApiProxyService {
             workspace_id: crate::api::workspace::WorkspaceId::new(workspace.id().to_string()),
             path: workspace.path(),
             title: workspace.title(),
+            directories: workspace.directories(),
             session_ids: workspace
                 .session_ids()
                 .into_iter()
@@ -3826,6 +3866,21 @@ impl ApiProxyService {
             workspace_id: crate::api::workspace::WorkspaceId::new(key.to_string()),
             path: record.get("path")?.as_str()?.to_string(),
             title: record.get("title")?.as_str()?.to_string(),
+            directories: {
+                let main = record.get("path")?.as_str()?.to_string();
+                let mut directories = vec![main];
+                if let Some(extra) = record.get("directories").and_then(|value| value.as_array()) {
+                    for item in extra {
+                        if let Some(path) = item.as_str()
+                            && !path.is_empty()
+                            && !directories.iter().any(|existing| existing == path)
+                        {
+                            directories.push(path.to_string());
+                        }
+                    }
+                }
+                directories
+            },
             session_ids: record
                 .get("sessionIds")?
                 .as_array()?
@@ -4048,6 +4103,51 @@ impl ApiProxyService {
                     details: EmptyDetails {},
                 }),
             ),
+        }
+    }
+
+    async fn workspace_set_directories(
+        &self,
+        request: RpcRequest<crate::api::workspace::WorkspaceSetDirectoriesRequest>,
+    ) -> RpcResponse<serde_json::Value> {
+        let Some(registry) = self.workspace_registry() else {
+            return err(request.rpc_id, Self::workspace_absent());
+        };
+        let workspace_id = dsh_workspace::workspace_id(request.payload.workspace_id.to_string());
+        let Some(workspace) = registry.get(&workspace_id) else {
+            return err(
+                request.rpc_id,
+                RpcError::WorkspaceNotFound(RpcErrorBody {
+                    message: format!("workspace \"{workspace_id}\" not found"),
+                    details: crate::api::rpc::WorkspaceIdDetails {
+                        workspace_id: workspace_id.to_string(),
+                    },
+                }),
+            );
+        };
+        let directories = request.payload.directories.clone();
+        match workspace.set_directories(&directories).await {
+            Ok(()) => ok(
+                request.rpc_id,
+                crate::api::workspace::WorkspaceSetDirectoriesResult {
+                    workspace: Self::workspace_view(&workspace),
+                },
+            ),
+            Err(error) => {
+                let path = directories
+                    .iter()
+                    .find(|directory| !std::path::Path::new(directory).is_dir())
+                    .cloned()
+                    .or_else(|| directories.first().cloned())
+                    .unwrap_or_default();
+                err(
+                    request.rpc_id,
+                    RpcError::WorkspaceInvalidPath(RpcErrorBody {
+                        message: format!("workspace.setDirectories: {error}"),
+                        details: crate::api::rpc::PathDetails { path },
+                    }),
+                )
+            }
         }
     }
 
@@ -8101,9 +8201,7 @@ impl ApiProxyService {
             return err(
                 request.rpc_id,
                 RpcError::SubagentUnauthorized(RpcErrorBody {
-                    message: format!(
-                        "session \"{child_session_id}\" is not a subagent child"
-                    ),
+                    message: format!("session \"{child_session_id}\" is not a subagent child"),
                     details: child_details(),
                 }),
             );
@@ -8132,9 +8230,7 @@ impl ApiProxyService {
             );
         };
         let listed = match runtime.list_models(&request.payload.provider).await {
-            Ok(models) => models
-                .iter()
-                .any(|model| model.id == request.payload.model),
+            Ok(models) => models.iter().any(|model| model.id == request.payload.model),
             Err(error) => {
                 return err(
                     request.rpc_id,
@@ -8641,9 +8737,7 @@ fn not_wired<T>(rpc_id: RpcId, method: &str) -> RpcResponse<T> {
 
 #[async_trait]
 impl ApiProxyCarrier for ApiProxyService {
-    fn typert_registry(
-        &self,
-    ) -> Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
+    fn typert_registry(&self) -> Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
         self.typert.lock().clone()
     }
 
@@ -8954,6 +9048,13 @@ impl ApiProxyCarrier for ApiProxyService {
             }
             "llm.models" => {
                 self.llm_models(RpcRequest {
+                    rpc_id,
+                    payload: request.payload,
+                })
+                .await
+            }
+            "models.catalog" => {
+                self.models_catalog(RpcRequest {
                     rpc_id,
                     payload: request.payload,
                 })
@@ -9322,6 +9423,17 @@ impl ApiProxyCarrier for ApiProxyService {
                     };
                 self.workspace_create(RpcRequest { rpc_id, payload }).await
             }
+            "workspace.setDirectories" => {
+                let payload: crate::api::workspace::WorkspaceSetDirectoriesRequest =
+                    match serde_json::from_value(request.payload) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            return err(rpc_id, bad_request("workspace.setDirectories", error));
+                        }
+                    };
+                self.workspace_set_directories(RpcRequest { rpc_id, payload })
+                    .await
+            }
             "workspace.rename" => {
                 let payload: crate::api::workspace::WorkspaceRenameRequest =
                     match serde_json::from_value(request.payload) {
@@ -9553,10 +9665,7 @@ impl ApiProxyCarrier for ApiProxyService {
                     match serde_json::from_value(request.payload) {
                         Ok(payload) => payload,
                         Err(error) => {
-                            return err(
-                                rpc_id,
-                                bad_request("subagent.selectModelByUser", error),
-                            );
+                            return err(rpc_id, bad_request("subagent.selectModelByUser", error));
                         }
                     };
                 self.subagent_select_model(RpcRequest { rpc_id, payload }, signal)

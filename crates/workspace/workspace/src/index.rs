@@ -732,6 +732,7 @@ impl WorkspaceRegistry {
             session_ids: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
+            directories: Vec::new(),
         };
         let entity = Arc::new(WorkspaceEntity::new(
             self.host.clone(),
@@ -941,6 +942,7 @@ impl WorkspaceRegistry {
                     session_ids: session_ids.clone(),
                     created_at: created_at.clone(),
                     updated_at: created_at,
+                    directories: Vec::new(),
                 };
                 self.table
                     .put(id.as_str(), serde_json::to_value(&record).expect("record"))

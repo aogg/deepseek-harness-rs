@@ -66,6 +66,17 @@ impl Workspace {
         self.entity.title()
     }
 
+    /// Ordered workspace directories (primary path first, then attachments).
+    pub fn directories(&self) -> Vec<String> {
+        self.entity.directories()
+    }
+
+    /// Replace attached workspace directories (first entry must be the
+    /// workspace path).
+    pub async fn set_directories(&self, directories: &[String]) -> Result<(), String> {
+        self.entity.set_directories(directories).await
+    }
+
     /// ISO-8601 creation instant.
     pub fn created_at(&self) -> String {
         self.entity.created_at()

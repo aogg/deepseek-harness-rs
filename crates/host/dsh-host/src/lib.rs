@@ -3731,9 +3731,8 @@ fn compose_host_in_fiber(
                 }
             }
             Some(_) => {
-                invalid.get_or_insert_with(|| {
-                    "allowedModels must be an array of routes".to_string()
-                });
+                invalid
+                    .get_or_insert_with(|| "allowedModels must be an array of routes".to_string());
             }
         }
         let default_model = match object.get("defaultModel") {
@@ -3750,14 +3749,12 @@ fn compose_host_in_fiber(
     };
     let (enabled, allowed_models, default_model, invalid) =
         decode_subagent_model_selection(&subagent_model_selection_scope);
-    let subagent_model_selection = Arc::new(
-        dsh_subagent::SubagentModelSelectionConfig::new(
-            enabled,
-            allowed_models,
-            default_model,
-            invalid,
-        ),
-    );
+    let subagent_model_selection = Arc::new(dsh_subagent::SubagentModelSelectionConfig::new(
+        enabled,
+        allowed_models,
+        default_model,
+        invalid,
+    ));
     ctx.register_service(subagent_model_selection.clone());
     {
         use futures::FutureExt;
@@ -4344,6 +4341,7 @@ fn compose_host_in_fiber(
     );
     let sandbox_policy_for_context = Arc::clone(&_sandbox_policy);
     let sessions_for_context = Arc::clone(&sessions);
+    let ctx_for_workspace_context = ctx.clone();
     let _sandbox_context = system_prompt.context(
         ctx,
         dsh_system_prompt::PromptContext {
@@ -4353,11 +4351,29 @@ fn compose_host_in_fiber(
                 let session = assembly
                     .field_str("sessionId")
                     .and_then(|id| sessions_for_context.get(&dsh_session::session_id(id)));
-                let workspace = workspace_context_text(
-                    session
-                        .as_ref()
-                        .and_then(|session| session.header().cwd.as_deref()),
-                );
+                let cwd = session
+                    .as_ref()
+                    .and_then(|session| session.header().cwd.as_deref());
+                let mut workspace = workspace_context_text(cwd);
+                if let Some(cwd) = cwd
+                    && let Some(registry) = ctx_for_workspace_context
+                        .get_typed::<Arc<dsh_workspace::WorkspaceRegistry>>("workspaceRegistry", false)
+                    && let Ok(workspaces) = registry.list()
+                    && let Some(found) = workspaces.iter().find(|item| item.path() == cwd)
+                {
+                    let mut directories = found.directories();
+                    directories.retain(|path| path != cwd);
+                    let extra: Vec<String> = directories
+                        .iter()
+                        .map(|path| display_workspace_path(path.as_str()))
+                        .collect();
+                    if !extra.is_empty() {
+                        workspace.push_str(&format!(
+                            "\nAdditional workspace directories attached to this workspace: {}. Use absolute paths to read or edit files there; the first directory remains the workspace root.",
+                            extra.join(", ")
+                        ));
+                    }
+                }
                 let execution =
                     sandbox_policy_for_context.resolve(&dsh_sandbox_policy::SandboxPolicyRequest {
                         session: session.map(Arc::new),
@@ -4478,6 +4494,8 @@ fn compose_host_in_fiber(
         account_auth.clone(),
         &data_root,
     )?;
+    let _auxiliary_model =
+        dsh_auxiliary_model::AuxiliaryModel::install(ctx, settings.clone(), llm.clone())?;
     let _image_generation =
         image_generation::ImageGeneration::install(ctx, task_models.clone(), account_auth.clone())?;
     video_reader::install(ctx, settings.clone())?;

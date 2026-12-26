@@ -20,6 +20,9 @@ pub struct WorkspaceView {
     pub workspace_id: WorkspaceId,
     pub path: String,
     pub title: String,
+    /// Ordered workspace directories: primary path first, then attachments.
+    #[serde(default)]
+    pub directories: Vec<String>,
     pub session_ids: Vec<String>,
     /// ISO-shaped timestamps (the domain stores epoch millis; the wire
     /// contract carries strings — the composition layer owns the render).
@@ -59,6 +62,21 @@ pub struct WorkspaceCreateRequest {
 pub struct WorkspaceCreateResult {
     pub workspace: WorkspaceView,
     pub created: bool,
+}
+
+/// `workspace.setDirectories` request payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSetDirectoriesRequest {
+    pub workspace_id: WorkspaceId,
+    pub directories: Vec<String>,
+}
+
+/// `workspace.setDirectories` response value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSetDirectoriesResult {
+    pub workspace: WorkspaceView,
 }
 
 /// `workspace.rename` request payload.

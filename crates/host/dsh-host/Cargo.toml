@@ -31,6 +31,7 @@ dsh-skill-filesystem = { path = "../../skill/skill-filesystem" }
 dsh-skill-badge = { path = "../../skill/skill-badge" }
 dsh-tool-skill = { path = "../../skill/tool-skill" }
 dsh-agent-default-model = { path = "../../core/agent-default-model" }
+dsh-auxiliary-model = { path = "../../llm/auxiliary-model" }
 dsh-agent-instructions = { path = "../../context/agent-instructions" }
 dsh-agent-loop = { path = "../../core/agent-loop" }
 dsh-agent-tool-presentation = { path = "../../core/agent-tool-presentation" }

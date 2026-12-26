@@ -29,6 +29,7 @@ dsh-cordis-loader = { path = "../../vendor/loader" }
 dsh-atomic-write = { path = "../../util/atomic-write" }
 dsh-app-boot = { path = "../../boot/app-boot" }
 dsh-llm = { path = "../../core/llm" }
+dsh-auxiliary-model = { path = "../../llm/auxiliary-model" }
 dsh-message-feedback = { path = "../../feedback/message-feedback" }
 dsh-command-feedback = { path = "../../feedback/command-feedback" }
 dsh-native-command = { path = "../../util/native-command" }

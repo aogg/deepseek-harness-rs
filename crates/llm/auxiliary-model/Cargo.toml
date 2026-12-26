@@ -1,0 +1,20 @@
+[package]
+name = "dsh-auxiliary-model"
+version = "0.1.0-rc.8"
+edition = "2024"
+license = "MIT"
+description = "Profile preferences and active declarations for background auxiliary tasks: Rust port of @deepseek-ai/dsh-auxiliary-model"
+
+[dependencies]
+cordis = { path = "../../vendor/cordis" }
+dsh-schemastery = { path = "../../vendor/schemastery" }
+dsh-llm = { path = "../../core/llm" }
+dsh-settings = { path = "../../settings/settings" }
+dsh-agent-default-model = { path = "../../core/agent-default-model" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

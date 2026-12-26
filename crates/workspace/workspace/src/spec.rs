@@ -28,6 +28,10 @@ pub struct WorkspaceRecord {
     pub created_at: String,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
+    /// Additional local directories attached to this workspace (ordered,
+    /// canonical absolute paths; the primary `path` is not repeated here).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<String>,
 }
 
 /// Recoverable two-write mutation marker (TS `workspacePendingMutation`).
@@ -93,6 +97,13 @@ pub fn workspace_record_schema() -> dsh_storage_domain::RecordSchema {
             .ok_or_else(|| "workspace record sessionIds must be an array".to_string())?;
         if !session_ids.iter().all(|id| id.is_string()) {
             return Err("workspace record sessionIds entries must be strings".to_string());
+        }
+        if let Some(directories) = object.get("directories")
+            && !directories
+                .as_array()
+                .is_some_and(|items| items.iter().all(|item| item.is_string()))
+        {
+            return Err("workspace record directories must be an array of strings".to_string());
         }
         Ok(())
     })
@@ -173,4 +184,47 @@ pub fn record_from_value(value: &JsonValue) -> Result<WorkspaceRecord, String> {
 pub fn state_from_value(value: &JsonValue) -> Result<WorkspaceDomainState, String> {
     serde_json::from_value(value.clone())
         .map_err(|error| format!("stored workspace domain state is malformed: {error}"))
+}
+
+#[cfg(test)]
+mod directory_record_tests {
+    use super::*;
+
+    #[test]
+    fn records_without_directories_parse_as_legacy_shape() {
+        let value = serde_json::json!({
+            "path": "/tmp/ws",
+            "title": "ws",
+            "sessionIds": [],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+        });
+        let record = record_from_value(&value).unwrap();
+        assert!(record.directories.is_empty());
+        assert!(workspace_record_schema()(&value).is_ok());
+    }
+
+    #[test]
+    fn record_with_extra_directories_roundtrips_and_validates() {
+        let value = serde_json::json!({
+            "path": "/tmp/ws",
+            "title": "ws",
+            "sessionIds": [],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "directories": ["/tmp/extra-a", "/tmp/extra-b"]
+        });
+        assert!(workspace_record_schema()(&value).is_ok());
+        let record = record_from_value(&value).unwrap();
+        assert_eq!(record.directories, vec!["/tmp/extra-a", "/tmp/extra-b"]);
+        let bad = serde_json::json!({
+            "path": "/tmp/ws",
+            "title": "ws",
+            "sessionIds": [],
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "directories": [1]
+        });
+        assert!(workspace_record_schema()(&bad).is_err());
+    }
 }

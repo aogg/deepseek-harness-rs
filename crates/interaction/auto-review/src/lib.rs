@@ -21,6 +21,7 @@ struct Activity {
 }
 struct State {
     llm: Arc<LlmRuntime>,
+    auxiliary: Option<Arc<dsh_auxiliary_model::AuxiliaryModel>>,
     permissions: Arc<PermissionPresetService>,
     sessions: Arc<SessionStore>,
     activity: Mutex<Activity>,
@@ -64,10 +65,21 @@ impl State {
         let state = self.clone();
         let signal: Arc<dyn Fn() -> bool + Send + Sync> =
             Arc::new(move || caller() || !state.open() || state.cancel.aborted());
+        let mut provider = frozen.provider.clone();
+        let mut model = frozen.model.clone();
+        let mut reasoning_effort = None;
+        if let Some(auxiliary) = &self.auxiliary {
+            let current = dsh_auxiliary_model::CurrentModel::new(&provider, &model);
+            if let Some(resolved) = auxiliary.resolve("auto-review", Some(&current)).await {
+                provider = resolved.provider;
+                model = resolved.model;
+                reasoning_effort = resolved.reasoning_effort.map(dsh_llm::reasoning_effort_id);
+            }
+        }
         let mut stream = self.llm.stream(GenerateOptions {
-            provider: frozen.provider,
-            model: frozen.model,
-            reasoning_effort: None,
+            provider,
+            model,
+            reasoning_effort,
             messages: vec![dsh_llm::create_user_message(
                 vec![ContentBlock::Text { text: frozen.text }],
                 dsh_llm::MessageSource::User {
@@ -184,8 +196,12 @@ impl AutoReview {
             .ok_or("Auto review requires sessions")?
             .as_ref()
             .clone();
+        let auxiliary = ctx
+            .get_typed::<Arc<dsh_auxiliary_model::AuxiliaryModel>>("auxiliaryModel", false)
+            .map(|service| service.as_ref().clone());
         let state = Arc::new(State {
             llm,
+            auxiliary,
             permissions: permissions.clone(),
             sessions,
             activity: Mutex::new(Activity {

@@ -9,6 +9,7 @@ description = "Shared LLM route, framing, timeout, assembly, and validation poli
 cordis = { path = "../../vendor/cordis" }
 dsh-schemastery = { path = "../../vendor/schemastery" }
 dsh-llm = { path = "../../core/llm" }
+dsh-auxiliary-model = { path = "../../llm/auxiliary-model" }
 dsh-session = { path = "../../core/session" }
 dsh-session-title = { path = "../session-title" }
 dsh-timeout = { path = "../../util/timeout" }

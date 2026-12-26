@@ -1745,6 +1745,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-auxiliary-model"
+version = "0.1.0-rc.8"
+dependencies = [
+ "cordis",
+ "dsh-agent-default-model",
+ "dsh-llm",
+ "dsh-schemastery",
+ "dsh-settings",
+ "indexmap",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "dsh-bash-local"
 version = "0.1.0-rc.8"
 dependencies = [
@@ -2095,6 +2111,7 @@ dependencies = [
  "cordis",
  "dsh-agent",
  "dsh-agent-loop",
+ "dsh-auxiliary-model",
  "dsh-code-runtime",
  "dsh-llm",
  "dsh-permission-presets",
@@ -2268,6 +2285,7 @@ dependencies = [
  "dsh-atomic-write",
  "dsh-attachment",
  "dsh-attachment-local",
+ "dsh-auxiliary-model",
  "dsh-code-graph",
  "dsh-code-runtime-node",
  "dsh-command-compact",
@@ -2419,6 +2437,7 @@ dependencies = [
  "dsh-atomic-write",
  "dsh-attachment",
  "dsh-attachment-local",
+ "dsh-auxiliary-model",
  "dsh-brand",
  "dsh-command-feedback",
  "dsh-commands",
@@ -3432,6 +3451,7 @@ version = "0.1.0-rc.8"
 dependencies = [
  "async-trait",
  "cordis",
+ "dsh-auxiliary-model",
  "dsh-invariants",
  "dsh-llm",
  "dsh-schemastery",

@@ -310,6 +310,19 @@ pub async fn generate_session_title_with_llm(
         )));
     }
     let route = resolve_route(config, &request)?;
+    let mut provider = route.provider.clone();
+    let mut model = route.model.clone();
+    let mut reasoning_effort = None;
+    if let Some(auxiliary) =
+        ctx.get_typed::<Arc<dsh_auxiliary_model::AuxiliaryModel>>("auxiliaryModel", false)
+    {
+        let current = dsh_auxiliary_model::CurrentModel::new(&provider, &model);
+        if let Some(resolved) = auxiliary.resolve("session-title", Some(&current)).await {
+            provider = resolved.provider;
+            model = resolved.model;
+            reasoning_effort = resolved.reasoning_effort.map(dsh_llm::reasoning_effort_id);
+        }
+    }
     let messages = vec![create_user_message(
         vec![ContentBlock::Text { text: framed_input }],
         MessageSource::Plugin {
@@ -334,9 +347,9 @@ pub async fn generate_session_title_with_llm(
         Arc::new(move || request_signal.is_aborted() || deadline.signal.is_cancelled())
     };
     let options = GenerateOptions {
-        provider: route.provider.clone(),
-        model: route.model.clone(),
-        reasoning_effort: None,
+        provider,
+        model,
+        reasoning_effort,
         messages: messages.clone(),
         system: Some(system.clone()),
         tools: None,

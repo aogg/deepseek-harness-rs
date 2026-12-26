@@ -9,6 +9,7 @@ description = "Optional session-only authorization review for native and nested 
 cordis = { path = "../../vendor/cordis" }
 dsh-agent = { path = "../../core/agent" }
 dsh-llm = { path = "../../core/llm" }
+dsh-auxiliary-model = { path = "../../llm/auxiliary-model" }
 dsh-session = { path = "../../core/session" }
 dsh-tools = { path = "../../core/tools" }
 dsh-permission-presets = { path = "../permission-presets" }

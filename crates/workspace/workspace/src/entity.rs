@@ -106,6 +106,66 @@ impl WorkspaceEntity {
         self.record.lock().created_at.clone()
     }
 
+    /// Ordered workspace directories: the primary path first, then any
+    /// attached extra directories.
+    pub fn directories(&self) -> Vec<String> {
+        let record = self.record.lock();
+        let mut directories = vec![record.path.clone()];
+        for directory in &record.directories {
+            if !directory.is_empty() && !directories.contains(directory) {
+                directories.push(directory.clone());
+            }
+        }
+        directories
+    }
+
+    /// Replace the attached workspace directories. The first entry must be
+    /// the workspace's own primary directory; every entry must be an existing
+    /// local directory and is stored canonically.
+    pub async fn set_directories(&self, directories: &[String]) -> Result<(), String> {
+        let main = self.record.lock().path.clone();
+        if directories.is_empty() {
+            return Err("workspace directories must include the workspace path".to_string());
+        }
+        let mut canonical: Vec<String> = Vec::new();
+        for raw in directories {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = realpath_normalize(trimmed).await.map_err(|error| {
+                format!("cannot attach workspace directory '{trimmed}': {error}")
+            })?;
+            if !tokio::fs::metadata(&normalized)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+            {
+                return Err(format!(
+                    "cannot attach workspace directory '{trimmed}': path is not a directory"
+                ));
+            }
+            if !canonical.contains(&normalized) {
+                canonical.push(normalized);
+            }
+        }
+        if canonical.first().map(String::as_str) != Some(main.as_str()) {
+            return Err(format!(
+                "workspace directories must start with the workspace path '{main}'"
+            ));
+        }
+        let extras: Vec<String> = canonical.into_iter().skip(1).collect();
+        self.mutate(move |record| {
+            if record.directories == extras {
+                Ok(None)
+            } else {
+                let mut next = record;
+                next.directories = extras.clone();
+                Ok(Some(next))
+            }
+        })
+        .await
+    }
+
     pub fn updated_at(&self) -> String {
         self.record.lock().updated_at.clone()
     }

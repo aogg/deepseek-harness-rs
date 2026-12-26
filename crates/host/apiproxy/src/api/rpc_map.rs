@@ -67,6 +67,7 @@ pub const CLIENT_REQUEST_METHODS: &[&str] = &[
     "messageFeedback.delete",
     "messageFeedback.list",
     "messageFeedback.put",
+    "models.catalog",
     "pluginInventory.getConfig",
     "pluginInventory.list",
     "pluginInventory.setConfig",
@@ -113,6 +114,7 @@ pub const CLIENT_REQUEST_METHODS: &[&str] = &[
     "workspace.insertSessionBefore",
     "workspace.list",
     "workspace.rename",
+    "workspace.setDirectories",
     "workspace.unarchiveSession",
 ];
 
@@ -151,5 +153,7 @@ mod tests {
         assert!(is_client_request_method("session.updateTodos"));
         assert!(is_client_request_method("capabilities.serverTest"));
         assert!(is_client_request_method("capabilities.skillToggle"));
+        assert!(is_client_request_method("models.catalog"));
+        assert!(is_client_request_method("workspace.setDirectories"));
     }
 }
