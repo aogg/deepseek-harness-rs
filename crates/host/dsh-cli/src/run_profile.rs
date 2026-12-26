@@ -217,7 +217,7 @@ pub async fn run_profile_with_interrupt(
             .await
             .map_err(|error| format!("dsh: JS 资源解析失败: {error}"))?;
             let ctx = Context::root();
-            let host = dsh_host::compose_persistent_host_at_bind_with_js(
+            let host = dsh_host::compose_persistent_host_at_bind_with_js_and_public_url(
                 &ctx,
                 request.home.clone(),
                 Some(&request.profile),
@@ -225,6 +225,7 @@ pub async fn run_profile_with_interrupt(
                 web.port,
                 js_root,
                 web.trusted_hosts,
+                web.public_url,
             )?;
             let companions = dsh_host::mount_companions(&host);
             let (host, ()) = own_host_result(host, companions).await?;
@@ -245,6 +246,7 @@ struct WebLaunchOptions {
     port: u16,
     js: dsh_host::js_bundle::JsSourceRequest,
     trusted_hosts: Vec<dsh_host::TrustedHostAuthority>,
+    public_url: Option<String>,
 }
 
 fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
@@ -253,12 +255,14 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
         port: 3080,
         js: dsh_host::js_bundle::JsSourceRequest::default(),
         trusted_hosts: Vec::new(),
+        public_url: None,
     };
     let mut saw_host = false;
     let mut saw_port = false;
     let mut saw_js_dir = false;
     let mut saw_js_url = false;
     let mut saw_js_sha256 = false;
+    let mut saw_public_url = false;
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -305,6 +309,13 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
                 })?;
                 saw_port = true;
             }
+            "--public-url" => {
+                if saw_public_url {
+                    return Err("dsh: --public-url may be specified only once".to_string());
+                }
+                launch.public_url = Some(dsh_host::normalize_public_url(value)?);
+                saw_public_url = true;
+            }
             "--js-dir" => {
                 if saw_js_dir {
                     return Err("dsh: --js-dir may be specified only once".to_string());
@@ -334,7 +345,7 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
             }
             _ => {
                 return Err(format!(
-                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0>, --port <port>, --trusted-host <host[:port]> (repeatable; host supports * and **), --js-dir <dir>, --js-url <url> and --js-sha256 <hex>, got {args:?}"
+                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0>, --port <port>, --trusted-host <host[:port]> (repeatable; host supports * and **), --public-url <url>, --js-dir <dir>, --js-url <url> and --js-sha256 <hex>, got {args:?}"
                 ));
             }
         }

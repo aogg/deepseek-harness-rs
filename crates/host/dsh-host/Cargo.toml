@@ -154,6 +154,7 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 chrono = { workspace = true }
 sha2 = { workspace = true }
+qrcode = { version = "0.15", default-features = false, features = ["svg", "std"] }
 base64 = "0.22"
 tokio = { workspace = true }
 uuid = { workspace = true }

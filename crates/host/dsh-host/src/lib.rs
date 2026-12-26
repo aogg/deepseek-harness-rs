@@ -62,6 +62,7 @@ mod provider_auth;
 mod provider_auth_catalog;
 mod provider_compatibility;
 mod pruned_arguments;
+mod remote_connection;
 mod remote_execution_http;
 #[cfg(test)]
 mod retired_task_contract_tests;
@@ -2288,6 +2289,12 @@ impl TrustedHostAuthority {
     }
 }
 
+/// Validate and normalize a `--public-url` value (absolute http(s) URL with
+/// a directory root trailing slash).
+pub fn normalize_public_url(raw: &str) -> Result<String, String> {
+    remote_connection::normalize_public_url(raw)
+}
+
 /// Source-policy for the Web Host/Origin fence. Loopback is always accepted;
 /// `--trusted-host` authorities are accepted in addition to the listener's
 /// existing bind policy.
@@ -2554,6 +2561,7 @@ pub struct HostSpine {
     discovery_settings_route: RouteDisposer,
     plugin_manager_route: RouteDisposer,
     remote_execution_route: RouteDisposer,
+    remote_connection_route: RouteDisposer,
     pub runtime_paths: Arc<runtime_paths::RuntimePaths>,
     data_root: std::path::PathBuf,
     owns_data_root: bool,
@@ -2633,6 +2641,7 @@ impl HostSpine {
                 (self.windows_sandbox_route)();
                 (self.plugin_manager_route)();
                 (self.remote_execution_route)();
+                (self.remote_connection_route)();
                 (self.discovery_settings_route)();
                 (self.api_route)();
 
@@ -2691,6 +2700,7 @@ impl Drop for HostSpine {
             (self.provider_auth_route)();
             (self.free_catalog_route)();
             (self.api_route)();
+            (self.remote_connection_route)();
             eprintln!(
                 "dsh-host dropped without shutdown().await; stop requested and data root preserved at {}",
                 self.data_root.display()
@@ -2707,6 +2717,7 @@ struct HostCompositionPlugin {
     port: u16,
     js_root: Option<std::path::PathBuf>,
     trusted_hosts: Vec<TrustedHostAuthority>,
+    public_url: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -2722,6 +2733,7 @@ impl Plugin for HostCompositionPlugin {
         let (bind_host, port) = (self.bind_host, self.port);
         let js_root = self.js_root.clone();
         let trusted_hosts = self.trusted_hosts.clone();
+        let public_url = self.public_url.clone();
         // The synchronous composition bridges loader/plugin futures with
         // block_on. Running it on a Tokio worker can strand newly spawned
         // plugin work in that worker's non-stealable LIFO slot.
@@ -2734,6 +2746,7 @@ impl Plugin for HostCompositionPlugin {
                 port,
                 js_root,
                 trusted_hosts,
+                public_url,
             )
         })
         .await
@@ -2746,7 +2759,7 @@ impl Plugin for HostCompositionPlugin {
 /// Compose the M6 host spine synchronously (the async service bindings
 /// settle through their own fibers).
 pub fn compose_host(ctx: &Context) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, None, None, BindHost::Loopback, 0, None, Vec::new())
+    compose_host_with_root(ctx, None, None, BindHost::Loopback, 0, None, Vec::new(), None)
 }
 
 /// Compose the long-running application Host against the stable DSH home.
@@ -2772,6 +2785,7 @@ pub fn compose_persistent_host_with_js(
         0,
         js_root,
         Vec::new(),
+        None,
     )
 }
 
@@ -2807,6 +2821,7 @@ pub fn compose_persistent_host_at(
         0,
         None,
         Vec::new(),
+        None,
     )
 }
 
@@ -2838,6 +2853,7 @@ pub fn compose_persistent_host_at_bind(
         port,
         None,
         Vec::new(),
+        None,
     )
 }
 
@@ -2853,6 +2869,31 @@ pub fn compose_persistent_host_at_bind_with_js(
     js_root: impl Into<std::path::PathBuf>,
     trusted_hosts: Vec<TrustedHostAuthority>,
 ) -> Result<HostSpine, String> {
+    compose_persistent_host_at_bind_with_js_and_public_url(
+        ctx,
+        root,
+        profile,
+        bind_host,
+        port,
+        js_root,
+        trusted_hosts,
+        None,
+    )
+}
+
+/// Same as [`compose_persistent_host_at_bind_with_js`], plus the advertised
+/// public URL (`--public-url`) used by 设置 → 远程连接 for login links and QR
+/// codes. `None` advertises the listener's own bound URL.
+pub fn compose_persistent_host_at_bind_with_js_and_public_url(
+    ctx: &Context,
+    root: impl Into<std::path::PathBuf>,
+    profile: Option<&str>,
+    bind_host: BindHost,
+    port: u16,
+    js_root: impl Into<std::path::PathBuf>,
+    trusted_hosts: Vec<TrustedHostAuthority>,
+    public_url: Option<String>,
+) -> Result<HostSpine, String> {
     compose_host_with_root(
         ctx,
         Some(root.into()),
@@ -2861,9 +2902,11 @@ pub fn compose_persistent_host_at_bind_with_js(
         port,
         Some(js_root.into()),
         trusted_hosts,
+        public_url,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose_host_with_root(
     ctx: &Context,
     data_root: Option<std::path::PathBuf>,
@@ -2872,6 +2915,7 @@ fn compose_host_with_root(
     port: u16,
     js_root: Option<std::path::PathBuf>,
     trusted_hosts: Vec<TrustedHostAuthority>,
+    public_url: Option<String>,
 ) -> Result<HostSpine, String> {
     let output = Arc::new(parking_lot::Mutex::new(None));
     let fiber = ctx.plugin(
@@ -2883,6 +2927,7 @@ fn compose_host_with_root(
             port,
             js_root,
             trusted_hosts,
+            public_url,
         }),
         arc(()),
     );
@@ -2917,6 +2962,7 @@ pub fn compose_host_handle(ctx: &Context) -> Result<HostHandle, String> {
 // boxing it here would make the Host adapter closure incompatible with the
 // shared runtime contract.
 #[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
 fn compose_host_in_fiber(
     ctx: &Context,
     configured_root: Option<std::path::PathBuf>,
@@ -2925,6 +2971,7 @@ fn compose_host_in_fiber(
     bind_port: u16,
     js_root: Option<std::path::PathBuf>,
     trusted_hosts: Vec<TrustedHostAuthority>,
+    public_url: Option<String>,
 ) -> Result<HostSpine, String> {
     // A missing JS asset root no longer blocks Host composition: backend
     // surfaces (HTTP API, sessions, LLM, Rust tools, headless/ACP/SDK) stay
@@ -5901,6 +5948,12 @@ fn compose_host_in_fiber(
         trust.clone(),
     );
     let remote_execution_route = remote_execution_http::register(&web_server, remote_execution);
+    let remote_connection_route = remote_connection::register(
+        &web_server,
+        &data_root,
+        trust.clone(),
+        public_url,
+    );
     let environment_route = execution_profiles.register(&web_server, trust.clone());
     let windows_sandbox_route =
         windows_sandbox_http::register(&web_server, data_root.clone(), trust.clone());
@@ -5993,6 +6046,7 @@ fn compose_host_in_fiber(
         discovery_settings_route,
         plugin_manager_route,
         remote_execution_route,
+        remote_connection_route,
         runtime_paths,
         data_root,
         owns_data_root,

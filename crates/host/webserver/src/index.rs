@@ -249,12 +249,22 @@ pub type WebUpgradeHandler = Arc<
 /// Synchronous route disposer (the TS register methods return `() => void`).
 pub type RouteDisposer = Arc<dyn Fn() + Send + Sync>;
 
+/// Global request gate: runs before route matching for HTTP and upgrade
+/// requests; returning `Some` short-circuits with that response.
+pub type RequestFilter = Arc<dyn Fn(&WebRequest) -> Option<WebResponse> + Send + Sync>;
+
 /// Admission check for a connected peer before any HTTP or upgrade is served.
 pub type ConnectionFilter = Arc<dyn Fn(SocketAddr, SocketAddr) -> bool + Send + Sync>;
+
+/// Peer address attached to every dispatched request so route/filter code can
+/// distinguish same-machine loopback callers from remote browsers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerAddr(pub SocketAddr);
 
 /// The browser HTTP carrier service.
 pub struct WebServer {
     connection_filter: Option<ConnectionFilter>,
+    request_filter: Arc<Mutex<Option<RequestFilter>>>,
     config: Config,
     exact: Arc<Mutex<HashMap<String, WebRoute>>>,
     prefixes: Arc<Mutex<HashMap<String, WebRoute>>>,
@@ -292,6 +302,7 @@ impl WebServer {
     ) -> Arc<Self> {
         Arc::new(Self {
             connection_filter,
+            request_filter: Arc::new(Mutex::new(None)),
             config,
             exact: Arc::new(Mutex::new(HashMap::new())),
             prefixes: Arc::new(Mutex::new(HashMap::new())),
@@ -412,6 +423,17 @@ impl WebServer {
     /// The configured remote-stream WebSocket compression mode.
     pub fn websocket_compression(&self) -> WebsocketCompression {
         self.config.websocket_compression
+    }
+
+    /// Install (or replace) the global request filter. The filter runs before
+    /// route matching for both HTTP and upgrade requests.
+    pub fn set_request_filter(&self, filter: RequestFilter) {
+        *self.request_filter.lock() = Some(filter);
+    }
+
+    /// Remove the global request filter, restoring direct route/fallback dispatch.
+    pub fn clear_request_filter(&self) {
+        *self.request_filter.lock() = None;
     }
 
     /// Register a named route. Duplicate `(kind, path)` throws (route patterns
@@ -590,7 +612,7 @@ impl WebServer {
                         }
                         let io = TokioIo::new(stream);
                         let weak_conn = weak.clone();
-                        let service = service_fn(move |request| {
+                        let service = service_fn(move |mut request: WebRequest| {
                             let weak = weak_conn.clone();
                             async move {
                                 let Some(server) = weak.upgrade() else {
@@ -601,6 +623,7 @@ impl WebServer {
                                             .expect("static response"),
                                     );
                                 };
+                                request.extensions_mut().insert(PeerAddr(peer));
                                 Ok::<_, Infallible>(server.dispatch(request).await)
                             }
                         });
@@ -646,6 +669,11 @@ impl WebServer {
     }
 
     async fn dispatch_http(&self, request: WebRequest) -> WebResponse {
+        if let Some(filter) = self.request_filter.lock().clone()
+            && let Some(response) = filter(&request)
+        {
+            return response;
+        }
         let path = request.uri().path().to_string();
         let handler = self
             .match_route(&path)
@@ -674,6 +702,11 @@ impl WebServer {
     }
 
     async fn dispatch_upgrade(self: &Arc<Self>, mut request: WebRequest) -> WebResponse {
+        if let Some(filter) = self.request_filter.lock().clone()
+            && let Some(response) = filter(&request)
+        {
+            return response;
+        }
         let path = request.uri().path().to_string();
         let route = self.upgrades.lock().get(&path).cloned();
         let Some(route) = route else {
