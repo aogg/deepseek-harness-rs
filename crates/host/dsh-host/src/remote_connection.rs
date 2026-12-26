@@ -360,6 +360,43 @@ struct Inner {
     next_pairing_creation_at: u64,
 }
 
+/// Browser-facing launch authentication published by the remote-connection
+/// plugin: the advertised application root and this process's one-use launch
+/// token. The web launcher turns these into the printed/opened entry URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAuth {
+    base_url: String,
+    process_token: String,
+}
+
+impl RemoteAuth {
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Add this process's launch token to the clean application URL, keeping
+    /// any configured public prefix (official `authenticatedUrl`).
+    pub fn authenticated_url(&self) -> String {
+        let end = self
+            .base_url
+            .find(['?', '#'])
+            .unwrap_or(self.base_url.len());
+        let base = &self.base_url[..end];
+        let base = if let Some(scheme_end) = base.find("://") {
+            let after = &base[scheme_end + 3..];
+            if after.contains('/') {
+                base.to_string()
+            } else {
+                format!("{base}/")
+            }
+        } else {
+            base.to_string()
+        };
+        let separator = if base.contains('?') { '&' } else { '?' };
+        format!("{base}{separator}token={}", self.process_token)
+    }
+}
+
 struct RemoteConnection {
     inner: Mutex<Inner>,
     path: PathBuf,
@@ -1679,16 +1716,16 @@ pub(super) fn register(
     data_root: &Path,
     policy: crate::WebTrustPolicy,
     public_url: Option<String>,
-) -> RouteDisposer {
+) -> (RouteDisposer, RemoteAuth) {
     let advertised_url = match public_url.as_deref() {
         Some(raw) => match normalize_public_url(raw) {
             Ok(url) => url,
             Err(error) => {
                 eprintln!("dsh-remote-connection: {error}; falling back to listener URL");
-                format!("http://{}:{}/", web.host(), web.port())
+                format!("{}//{}:{}/", web.url_scheme(), web.url_host(), web.port())
             }
         },
-        None => format!("http://{}:{}/", web.host(), web.port()),
+        None => format!("{}//{}:{}/", web.url_scheme(), web.url_host(), web.port()),
     };
     let deployment = deployment_for(&advertised_url, &policy);
     let path = data_root.join("remote-connection").join("sessions.json");
@@ -1707,6 +1744,10 @@ pub(super) fn register(
         trust: policy,
     });
     let disposers: Arc<Mutex<Vec<RouteDisposer>>> = Arc::new(Mutex::new(Vec::new()));
+    let auth = RemoteAuth {
+        base_url: advertised_url.clone(),
+        process_token: state.process_token.clone(),
+    };
     {
         let state = state.clone();
         let disposer = web.register(WebRoute {
@@ -1748,14 +1789,15 @@ pub(super) fn register(
         web.set_request_filter(Arc::new(move |request| state.gate(request)));
     }
     let web_weak = Arc::downgrade(web);
-    Arc::new(move || {
+    let disposer: RouteDisposer = Arc::new(move || {
         for disposer in disposers.lock().drain(..) {
             disposer();
         }
         if let Some(web) = web_weak.upgrade() {
             web.clear_request_filter();
         }
-    })
+    });
+    (disposer, auth)
 }
 
 #[cfg(test)]

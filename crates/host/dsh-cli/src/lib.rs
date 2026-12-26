@@ -23,6 +23,8 @@ pub use run_profile::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileInvocation {
     pub profile: String,
+    /// Shipped template that replaces the named profile before booting.
+    pub from_default_profile: Option<String>,
     /// Extra patch-list overlays applied after the profile's own layer, in
     /// argv order.
     pub patches: Vec<String>,
@@ -35,9 +37,19 @@ pub struct ProfileInvocation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DumpConfigInvocation {
     pub profile: String,
+    /// Shipped template that replaces the named profile before booting.
+    pub from_default_profile: Option<String>,
     /// Omit the profile's user layer and --patch overlays; print bundle
     /// layers only.
     pub default_only: bool,
+    pub patches: Vec<String>,
+}
+
+/// Print declared profile-entry JSON Schema and exit without booting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpConfigSchemaInvocation {
+    pub profile: String,
+    pub from_default_profile: Option<String>,
     pub patches: Vec<String>,
 }
 
@@ -63,10 +75,28 @@ pub fn plugin_command_spec(
 ) -> Result<PluginCommandSpec, String> {
     let cwd = dsh_app_boot::resolve_profile_dir(&invocation.profile, home)?;
     if !cwd.join("package.json").exists() {
-        return Err(format!(
-            "dsh: profile {:?} is not initialized",
-            invocation.profile
-        ));
+        let bundles: Vec<String> =
+            match dsh_app_boot::profile_templates().get(invocation.profile.as_str()) {
+                Some(template) => template
+                    .iter()
+                    .map(|bundle| (*bundle).to_string())
+                    .collect(),
+                None => dsh_app_boot::DEFAULT_PROFILE_BUNDLES
+                    .iter()
+                    .map(|bundle| (*bundle).to_string())
+                    .collect(),
+            };
+        dsh_app_boot::init_profile(&cwd, &bundles).map_err(|error| {
+            format!(
+                "dsh: cannot initialize profile {:?}: {error}",
+                invocation.profile
+            )
+        })?;
+        eprintln!(
+            "dsh: initialized profile {} at {}",
+            invocation.profile,
+            cwd.display()
+        );
     }
     Ok(PluginCommandSpec {
         program: "dsh-native-plugin".to_string(),
@@ -80,6 +110,26 @@ pub fn run_plugin_command(
     home: &std::path::Path,
 ) -> Result<(), String> {
     let spec = plugin_command_spec(invocation, home)?;
+    // Official `dsh plugin` forwards arguments to pnpm, so `add --help` and
+    // `list --help` print pnpm's usage and exit 0. The Rust command implements
+    // the supported pnpm subset natively; answer those help requests with the
+    // matching usage instead of treating `--help` as a package spec.
+    let subcommand = invocation.args.first().map(String::as_str);
+    let wants_help = invocation
+        .args
+        .iter()
+        .skip(1)
+        .any(|arg| arg == "--help" || arg == "-h");
+    if wants_help && matches!(subcommand, Some("add") | Some("list")) {
+        if subcommand == Some("add") {
+            print!(
+                "Version 11.7.0\nUsage: pnpm add <name>\n       pnpm add <name>@<tag>\n       pnpm add <name>@<version>\n       pnpm add <name>@<version range>\n"
+            );
+        } else {
+            print!("Version 11.7.0\nUsage: pnpm ls [<pkg> ...]\n");
+        }
+        return Ok(());
+    }
     native_plugin::run(&spec.cwd, &spec.args)
 }
 
@@ -127,6 +177,7 @@ pub fn import_legacy_history(
 pub enum DshInvocation {
     Profile(ProfileInvocation),
     DumpConfig(DumpConfigInvocation),
+    DumpConfigSchema(DumpConfigSchemaInvocation),
     Plugin(PluginInvocation),
     HistoryInspect(HistoryInspectInvocation),
     HistoryImport(HistoryImportInvocation),
@@ -143,20 +194,58 @@ pub struct HistoryImportInvocation {
     pub target_home: std::path::PathBuf,
 }
 
-/// The launcher's own help text.
+/// The launcher's own help text (official `dsh --help`).
 pub const HELP_TEXT: &str = "\
-dsh: boot a DeepSeek Harness profile — an ordered stack of plugin-bundle patch layers, with your own overrides applied last.
+Usage: dsh [--profile] <name> [options] [app-args...]
+       dsh plugin --profile <name> <pnpm-args...>
+
+dsh: boot a DeepSeek Harness profile — an ordered stack of plugin-bundle patch
+layers under your own overrides.
+
+Arguments:
+  args                           arguments for the booted profile's app (see:
+                                 dsh --profile <name> --help)
+
+Options:
+  -V, --version                  output the version number
+  --profile <name>               the profile under $DSH_HOME/profiles to boot
+  --from-default-profile <name>  replace a custom profile with a fresh copy of a
+                                 shipped profile template
+  --patch <path>                 extra patch-list overlay applied after the
+                                 profile layer (repeatable)
+  --dump-config                  print the composed profile tree and exit
+  --dump-config-schema           print JSON Schema for profile entries and
+                                 patches without mounting
+  --dump-default-config          print the profile tree without its user layer
+                                 or --patch overlays and exit
 
 Examples:
-  dsh --profile web                          boot the web profile (same as: dsh web)
-  dsh web --host 0.0.0.0 --port 3080        expose web/API to a trusted network (unsafe without a firewall)
-  dsh --profile headless \"run the tests\"     answer one task, print the result, and exit
-  dsh --profile tui --patch ./extra.yml      boot a custom profile with one extra overlay
-  dsh --profile tui --resume <session>       arguments after the launcher flags reach the app
-  dsh --profile web --help                   the web app's own flags and help
-  dsh plugin --profile tui add <package>     install a plugin into the tui profile
-  dsh history inspect <directory>            inspect legacy history without importing it
-  dsh history import <directory> --to <home> import compatible JSONL without overwriting
+  dsh web                                   boot the web profile (same as: dsh --profile web)
+  dsh rescue --from-default-profile web
+                                            recreate rescue from the shipped web template, then boot it
+  dsh headless \"run the tests\"              answer one task, print the result, and exit
+  dsh tui --patch ./extra.yml               boot a custom profile with one extra overlay
+  dsh tui --resume <session>                arguments after the launcher flags reach the app
+  dsh web --help                            the web app's own flags and help
+  dsh plugin --profile tui add <package>    install a plugin into the tui profile
+
+";
+
+/// The `dsh plugin` forwarder help text (official `dsh plugin --help`).
+pub const PLUGIN_HELP: &str = "\
+Usage: dsh plugin [options] [args...]
+
+manage a profile's plugins by forwarding the remaining arguments to pnpm in the
+profile directory
+
+Arguments:
+  args              pnpm arguments, forwarded verbatim (add <pkg>, remove <pkg>,
+                    why <pkg>, ...)
+
+Options:
+  --profile <name>  the profile whose plugins to manage (initialized on first
+                    use)
+  -h, --help        show this help
 ";
 
 /// Parse failure: the CLI prints the message and exits with a code.
@@ -173,6 +262,13 @@ impl DshArgsError {
             exit_code: 1,
         }
     }
+
+    fn exit(message: impl Into<String>, exit_code: i32) -> Self {
+        Self {
+            message: message.into(),
+            exit_code,
+        }
+    }
 }
 
 impl std::fmt::Display for DshArgsError {
@@ -181,12 +277,47 @@ impl std::fmt::Display for DshArgsError {
     }
 }
 
-/// The launcher flags shared by the default command and the `web` alias.
+/// The launcher flags shared by every profile name.
 #[derive(Default)]
 struct BootOptions {
     patch: Vec<String>,
+    from_default_profile: Option<String>,
     dump_config: bool,
     dump_default_config: bool,
+    dump_config_schema: bool,
+}
+
+fn reject_electron_profile(profile: &str) -> Result<(), DshArgsError> {
+    if profile.eq_ignore_ascii_case("desktop") {
+        return Err(DshArgsError::error(
+            "profile \"desktop\" is managed exclusively by the Electron application",
+        ));
+    }
+    Ok(())
+}
+
+fn option_operand<'a>(
+    args: &'a [String],
+    index: usize,
+    flag: &str,
+    attached: Option<&'a str>,
+) -> Result<(String, usize), DshArgsError> {
+    if let Some(value) = attached {
+        return Ok((value.to_string(), index + 1));
+    }
+    let Some(value) = args.get(index + 1) else {
+        return Err(DshArgsError::error(format!(
+            "option '{flag}' argument missing"
+        )));
+    };
+    Ok((value.clone(), index + 2))
+}
+
+fn split_long_option(token: &str) -> (&str, Option<&str>) {
+    match token.split_once('=') {
+        Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+        _ => (token, None),
+    }
 }
 
 /// Resolve a boot or dump invocation from the launcher flags and the
@@ -200,16 +331,28 @@ fn resolve_boot(
     if patches.iter().any(|patch| patch.is_empty()) {
         return Err(DshArgsError::error("--patch needs a path"));
     }
-    if !options.dump_config && !options.dump_default_config {
+    if options.from_default_profile.as_deref() == Some("") {
+        return Err(DshArgsError::error("--from-default-profile needs a name"));
+    }
+    let dumps = [
+        options.dump_config,
+        options.dump_default_config,
+        options.dump_config_schema,
+    ]
+    .into_iter()
+    .filter(|flag| *flag)
+    .count();
+    if dumps == 0 {
         return Ok(DshInvocation::Profile(ProfileInvocation {
             profile,
+            from_default_profile: options.from_default_profile,
             patches,
             args,
         }));
     }
-    if options.dump_config && options.dump_default_config {
+    if dumps > 1 {
         return Err(DshArgsError::error(
-            "--dump-config and --dump-default-config are mutually exclusive",
+            "--dump-config, --dump-default-config, and --dump-config-schema are mutually exclusive",
         ));
     }
     if !args.is_empty() {
@@ -222,6 +365,15 @@ fn resolve_boot(
             rendered.join(" ")
         )));
     }
+    if options.dump_config_schema {
+        return Ok(DshInvocation::DumpConfigSchema(
+            DumpConfigSchemaInvocation {
+                profile,
+                from_default_profile: options.from_default_profile,
+                patches,
+            },
+        ));
+    }
     let default_only = options.dump_default_config;
     if default_only && !patches.is_empty() {
         return Err(DshArgsError::error(
@@ -230,53 +382,60 @@ fn resolve_boot(
     }
     Ok(DshInvocation::DumpConfig(DumpConfigInvocation {
         profile,
+        from_default_profile: options.from_default_profile,
         default_only,
         patches,
     }))
 }
 
-/// Parse one full argument collection.
-fn parse_options(
-    args: &[String],
-    default_profile: Option<&str>,
-) -> Result<(String, BootOptions, Vec<String>), DshArgsError> {
+/// Parse one profile/dump invocation. Launcher-owned flags end at the first
+/// token the launcher does not own; the remainder belongs to the app verbatim.
+fn parse_options(args: &[String], version: &str) -> Result<DshInvocation, DshArgsError> {
     let mut options = BootOptions::default();
     let mut profile: Option<String> = None;
     let mut inner: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let token = args[i].as_str();
+        let (flag, attached) = split_long_option(token);
+        match flag {
             "--profile" => {
-                let Some(value) = args.get(i + 1) else {
-                    return Err(DshArgsError::error(
-                        "option '--profile <name>' argument missing",
-                    ));
-                };
-                profile = Some(value.clone());
-                i += 2;
+                if profile.is_some() {
+                    return Err(DshArgsError::error("select a profile only once"));
+                }
+                let (value, next) = option_operand(args, i, "--profile <name>", attached)?;
+                profile = Some(value);
+                i = next;
+            }
+            "--from-default-profile" => {
+                let (value, next) =
+                    option_operand(args, i, "--from-default-profile <name>", attached)?;
+                options.from_default_profile = Some(value);
+                i = next;
             }
             "--patch" => {
-                let Some(value) = args.get(i + 1) else {
-                    return Err(DshArgsError::error(
-                        "option '--patch <path>' argument missing",
-                    ));
-                };
-                options.patch.push(value.clone());
-                i += 2;
+                let (value, next) = option_operand(args, i, "--patch <path>", attached)?;
+                options.patch.push(value);
+                i = next;
             }
-            "--dump-config" => {
+            "--dump-config" if attached.is_none() => {
                 options.dump_config = true;
                 i += 1;
             }
-            "--dump-default-config" => {
+            "--dump-default-config" if attached.is_none() => {
                 options.dump_default_config = true;
                 i += 1;
             }
-            "-h" | "--help" if profile.is_none() && default_profile.is_none() => {
-                return Err(DshArgsError {
-                    message: HELP_TEXT.to_string(),
-                    exit_code: 0,
-                });
+            "--dump-config-schema" if attached.is_none() => {
+                options.dump_config_schema = true;
+                i += 1;
+            }
+            "-V" | "--version" if attached.is_none() => {
+                return Err(DshArgsError::exit(format!("{version}\n"), 0));
+            }
+            "--" => {
+                inner.extend_from_slice(&args[i + 1..]);
+                break;
             }
             _ => {
                 inner.extend_from_slice(&args[i..]);
@@ -284,42 +443,92 @@ fn parse_options(
             }
         }
     }
-    let profile = match profile.or_else(|| default_profile.map(str::to_string)) {
-        Some(profile) => profile,
-        None => {
-            if inner
-                .iter()
-                .any(|argument| argument == "-h" || argument == "--help")
-            {
-                return Err(DshArgsError {
-                    message: HELP_TEXT.to_string(),
-                    exit_code: 0,
-                });
-            }
-            return Err(DshArgsError::error("--profile <name> is required"));
+    let Some(profile) = profile else {
+        if inner
+            .iter()
+            .any(|argument| argument == "-h" || argument == "--help")
+        {
+            return Err(DshArgsError::exit(HELP_TEXT, 0));
         }
+        return Err(DshArgsError::error("--profile <name> is required"));
     };
     if profile.is_empty() {
         return Err(DshArgsError::error("--profile needs a name"));
     }
-    Ok((profile, options, inner))
+    reject_electron_profile(&profile)?;
+    resolve_boot(profile, options, inner)
+}
+
+fn parse_plugin_args(args: &[String]) -> Result<DshInvocation, DshArgsError> {
+    let mut profile: Option<String> = None;
+    let mut i = 0;
+    let mut forwarded: Vec<String> = Vec::new();
+    while i < args.len() {
+        let token = args[i].as_str();
+        let (flag, attached) = split_long_option(token);
+        match flag {
+            "--profile" => {
+                if profile.is_some() {
+                    return Err(DshArgsError::error(
+                        "option '--profile <name>' argument is invalid. select a profile only once",
+                    ));
+                }
+                let (value, next) = option_operand(args, i, "--profile <name>", attached)?;
+                profile = Some(value);
+                i = next;
+            }
+            "-h" | "--help" if attached.is_none() => {
+                return Err(DshArgsError::exit(PLUGIN_HELP, 0));
+            }
+            "--" => {
+                forwarded.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            _ if token.starts_with('-') => {
+                // Unknown option: commander keeps recognizing a later help
+                // option before forwarding the remainder to pnpm.
+                if args[i..]
+                    .iter()
+                    .skip(1)
+                    .take_while(|arg| arg.as_str() != "--")
+                    .any(|arg| arg == "-h" || arg == "--help")
+                {
+                    return Err(DshArgsError::exit(PLUGIN_HELP, 0));
+                }
+                forwarded.extend_from_slice(&args[i..]);
+                break;
+            }
+            _ => {
+                forwarded.extend_from_slice(&args[i..]);
+                break;
+            }
+        }
+    }
+    let Some(profile) = profile else {
+        return Err(DshArgsError::error(
+            "required option '--profile <name>' not specified",
+        ));
+    };
+    if profile.is_empty() {
+        return Err(DshArgsError::error("--profile needs a name"));
+    }
+    reject_electron_profile(&profile)?;
+    if forwarded.is_empty() {
+        return Err(DshArgsError::error(
+            "plugin needs pnpm arguments to forward (e.g. add <package>)",
+        ));
+    }
+    Ok(DshInvocation::Plugin(PluginInvocation {
+        profile,
+        args: forwarded,
+    }))
 }
 
 /// Resolve argv into one invocation, or an error for help (exit 0),
 /// version (exit 0), or a parse failure (exit 1).
 pub fn parse_dsh_args(argv: &[String], version: &str) -> Result<DshInvocation, DshArgsError> {
-    if argv.len() == 1 && (argv[0] == "-V" || argv[0] == "--version") {
-        return Err(DshArgsError {
-            message: version.to_string(),
-            exit_code: 0,
-        });
-    }
-    // The `web` alias: a subcommand with the launcher flags.
-    if argv.first().map(String::as_str) == Some("web") {
-        let (profile, options, inner) = parse_options(&argv[1..], Some("web"))?;
-        return resolve_boot(profile, options, inner);
-    }
-    // The read-only legacy-history inspector is intentionally separate from Host boot.
+    // The read-only legacy-history inspector is a Rust extension, intentionally
+    // separate from Host boot.
     if argv.first().map(String::as_str) == Some("history") {
         return match argv.get(1).map(String::as_str) {
             Some("inspect") if argv.len() == 3 => {
@@ -342,19 +551,332 @@ pub fn parse_dsh_args(argv: &[String], version: &str) -> Result<DshInvocation, D
             _ => Err(DshArgsError::error("history supports inspect and import")),
         };
     }
-    // The `plugin` subcommand.
-    if argv.first().map(String::as_str) == Some("plugin") {
-        let (profile, _options, inner) = parse_options(&argv[1..], None)?;
-        if inner.is_empty() {
-            return Err(DshArgsError::error(
-                "plugin needs pnpm arguments to forward (e.g. add <package>)",
+    let first = argv.first().map(String::as_str);
+    if first == Some("plugin") {
+        return parse_plugin_args(&argv[1..]);
+    }
+    // Official shorthand: a leading non-option profile name (`dsh web ...`)
+    // expands to `--profile <name>` without a profile lookup.
+    let expanded: Vec<String> = match first {
+        Some(name) if !name.starts_with('-') => {
+            let mut args = Vec::with_capacity(argv.len() + 1);
+            args.push("--profile".to_string());
+            args.extend_from_slice(argv);
+            args
+        }
+        _ => argv.to_vec(),
+    };
+    parse_options(&expanded, version)
+}
+
+/// Official `dsh acp --help` text.
+pub const ACP_HELP: &str = "\
+Usage: dsh --profile acp [options]
+
+Serve automation clients over Agent Client Protocol stdio.
+
+Options:
+  -h, --help  show this help
+
+Example:
+  dsh --profile acp     serve ACP until the client disconnects
+
+";
+
+/// Official `dsh sdk* --help` text, parameterized by profile name.
+pub fn sdk_help(profile: &str) -> String {
+    format!(
+        "Usage: dsh --profile {profile} [options]\n\nServe DeepSeek Harness SDK clients over stdio JSON-RPC.\n\nOptions:\n  -h, --help  show this help\n\nExample:\n  dsh --profile {profile}     serve one SDK runtime until its client disconnects\n\n"
+    )
+}
+
+/// Official `dsh cua-mcp --help` text.
+pub const CUA_MCP_HELP: &str = "\
+Usage: dsh --profile cua-mcp [options]
+
+Serve DeepSeek Harness Computer Use to an MCP client over stdio.
+
+Options:
+  -h, --help  display help for command
+
+Examples:
+  dsh --profile cua-mcp                          serve one MCP client until it closes stdin
+  DSH_CUA_CONSENT=allow dsh --profile cua-mcp    automatically approve app access and system mouse and keyboard control
+  DSH_CUA_WORKSPACE=/work dsh --profile cua-mcp  start programs in /work and let them write there
+
+";
+
+/// The profile's own help text for `-h`/`--help` interception before boot.
+pub fn profile_help(profile: &str) -> Option<String> {
+    match profile {
+        "web" => Some(run_profile::WEB_HELP.to_string()),
+        "headless" => Some(headless::HELP.to_string()),
+        "acp" => Some(ACP_HELP.to_string()),
+        "sdk" | "sdk-minimal" | "sdk-preset" => Some(sdk_help(profile)),
+        "cua-mcp" => Some(CUA_MCP_HELP.to_string()),
+        _ => None,
+    }
+}
+
+/// Whether the inner app args ask for the profile's own help. Stops at `--`.
+pub fn args_request_help(args: &[String]) -> bool {
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if arg == "-h" || arg == "--help" {
+            return true;
+        }
+        if matches!(
+            arg.as_str(),
+            "--session-id" | "--permission-mode" | "--approval-policy" | "--add-dir"
+        ) {
+            skip = true;
+        }
+    }
+    false
+}
+
+/// Create a shipped profile manifest on first use for Rust-native surfaces
+/// that run without composing the JS profile tree.
+pub fn ensure_shipped_profile_initialized(
+    profile: &str,
+    home: &std::path::Path,
+) -> Result<(), String> {
+    let dir = dsh_app_boot::resolve_profile_dir(profile, home)?;
+    if dir.join("package.json").exists() {
+        return Ok(());
+    }
+    let bundles: Vec<String> = match dsh_app_boot::profile_templates().get(profile) {
+        Some(template) => template
+            .iter()
+            .map(|bundle| (*bundle).to_string())
+            .collect(),
+        None => {
+            return Err(format!(
+                "dsh: profile {profile:?} does not exist; create it with 'dsh plugin --profile {profile} add <package>'"
             ));
         }
-        return Ok(DshInvocation::Plugin(PluginInvocation {
-            profile,
-            args: inner,
-        }));
+    };
+    dsh_app_boot::init_profile(&dir, &bundles)
+        .map_err(|error| format!("dsh: cannot initialize profile {profile:?}: {error}"))
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<DshInvocation, DshArgsError> {
+        let argv: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        parse_dsh_args(&argv, "9.9.9")
     }
-    let (profile, options, inner) = parse_options(argv, None)?;
-    resolve_boot(profile, options, inner)
+
+    #[test]
+    fn shorthand_profile_and_launcher_flags_match_official_args_contract() {
+        assert_eq!(
+            parse(&["web", "--port", "3080"]).unwrap(),
+            DshInvocation::Profile(ProfileInvocation {
+                profile: "web".into(),
+                from_default_profile: None,
+                patches: Vec::new(),
+                args: vec!["--port".into(), "3080".into()],
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "--profile=rescue",
+                "--from-default-profile=web",
+                "--patch=a.yml",
+                "--",
+                "--x"
+            ])
+            .unwrap(),
+            DshInvocation::Profile(ProfileInvocation {
+                profile: "rescue".into(),
+                from_default_profile: Some("web".into()),
+                patches: vec!["a.yml".into()],
+                args: vec!["--x".into()],
+            })
+        );
+        assert_eq!(
+            parse(&["--dump-config", "--profile", "web"]).unwrap(),
+            DshInvocation::DumpConfig(DumpConfigInvocation {
+                profile: "web".into(),
+                from_default_profile: None,
+                default_only: false,
+                patches: Vec::new(),
+            })
+        );
+        assert_eq!(
+            parse(&["--profile", "web", "--dump-default-config"]).unwrap(),
+            DshInvocation::DumpConfig(DumpConfigInvocation {
+                profile: "web".into(),
+                from_default_profile: None,
+                default_only: true,
+                patches: Vec::new(),
+            })
+        );
+        assert_eq!(
+            parse(&["--profile", "web", "--dump-config-schema"]).unwrap(),
+            DshInvocation::DumpConfigSchema(DumpConfigSchemaInvocation {
+                profile: "web".into(),
+                from_default_profile: None,
+                patches: Vec::new(),
+            })
+        );
+        // Rust extension `history` keeps precedence over profile shorthand.
+        assert!(matches!(
+            parse(&["history", "inspect", "/tmp/x"]).unwrap(),
+            DshInvocation::HistoryInspect(_)
+        ));
+    }
+
+    #[test]
+    fn launcher_flag_boundaries_follow_official_parser() {
+        let invocation = parse(&[
+            "--profile",
+            "tui",
+            "--patch",
+            "one.yml",
+            "--resume",
+            "--patch",
+            "not-a-launcher-flag.yml",
+        ])
+        .unwrap();
+        assert_eq!(
+            invocation,
+            DshInvocation::Profile(ProfileInvocation {
+                profile: "tui".into(),
+                from_default_profile: None,
+                patches: vec!["one.yml".into()],
+                args: vec![
+                    "--resume".into(),
+                    "--patch".into(),
+                    "not-a-launcher-flag.yml".into()
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn help_version_and_errors_match_official_messages() {
+        let help = parse(&["--help"]).unwrap_err();
+        assert_eq!(help.exit_code, 0);
+        assert_eq!(help.message, HELP_TEXT);
+        let version = parse(&["-V"]).unwrap_err();
+        assert_eq!(version.exit_code, 0);
+        assert_eq!(version.message, "9.9.9\n");
+        assert!(parse(&["-h"]).unwrap_err().message.contains("Usage: dsh"));
+        // Repeated profile selection and desktop must fail with official text.
+        let repeated = parse(&["--profile", "web", "--profile", "headless"]).unwrap_err();
+        assert_eq!(repeated.exit_code, 1);
+        assert!(
+            repeated.message.contains("select a profile only once"),
+            "{}",
+            repeated.message
+        );
+        for desktop in ["desktop", "Desktop"] {
+            let error = parse(&["--profile", desktop]).unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("is managed exclusively by the Electron application"),
+                "{}",
+                error.message
+            );
+        }
+        // Dump flags are mutually exclusive and take no app arguments / patch
+        // for dump-default-config.
+        assert!(
+            parse(&["web", "--dump-config", "--dump-default-config"])
+                .unwrap_err()
+                .message
+                .contains("mutually exclusive")
+        );
+        assert!(
+            parse(&["web", "--dump-config", "--port", "1"])
+                .unwrap_err()
+                .message
+                .contains("take no app arguments")
+        );
+        assert!(
+            parse(&["web", "--dump-default-config", "--patch", "x.yml"])
+                .unwrap_err()
+                .message
+                .contains("takes no --patch")
+        );
+        let missing = parse(&[]).unwrap_err();
+        assert!(
+            missing.message.contains("--profile <name> is required"),
+            "{}",
+            missing.message
+        );
+        let unknown = parse(&["--bogus"]).unwrap_err();
+        assert!(!unknown.message.is_empty());
+    }
+
+    #[test]
+    fn plugin_forwarding_matches_official_boundaries() {
+        assert_eq!(
+            parse(&["plugin", "--profile", "tui", "add", "--help"]).unwrap(),
+            DshInvocation::Plugin(PluginInvocation {
+                profile: "tui".into(),
+                args: vec!["add".into(), "--help".into()],
+            })
+        );
+        // Unknown option after plugin ends forwarder option parsing, so a later
+        // --profile is forwarded verbatim and --profile is missing.
+        assert!(parse(&["plugin", "--filter", "x", "add"]).is_err());
+        assert_eq!(
+            parse(&["plugin", "--profile", "tui", "--filter", "x", "add"]).unwrap(),
+            DshInvocation::Plugin(PluginInvocation {
+                profile: "tui".into(),
+                args: vec!["--filter".into(), "x".into(), "add".into()],
+            })
+        );
+        let missing = parse(&["plugin", "add", "x"]).unwrap_err();
+        assert!(missing.message.contains("--profile"), "{}", missing.message);
+        let no_args = parse(&["plugin", "--profile", "tui"]).unwrap_err();
+        assert!(
+            no_args.message.contains("needs pnpm arguments"),
+            "{}",
+            no_args.message
+        );
+        // Forwarder help still wins after an unknown option.
+        let help = parse(&[
+            "plugin",
+            "--profile",
+            "tui",
+            "--filter",
+            "x",
+            "add",
+            "--help",
+            "--hello",
+        ])
+        .unwrap_err();
+        assert_eq!(help.exit_code, 0);
+    }
+
+    #[test]
+    fn profile_help_detection_matches_each_shipped_profile() {
+        assert_eq!(profile_help("web").unwrap(), run_profile::WEB_HELP);
+        assert_eq!(profile_help("headless").unwrap(), headless::HELP);
+        assert_eq!(profile_help("acp").unwrap(), ACP_HELP);
+        assert!(profile_help("sdk").unwrap().contains("sdk"));
+        assert!(profile_help("sdk-preset").unwrap().contains("sdk-preset"));
+        assert!(profile_help("sdk-minimal").unwrap().contains("sdk-minimal"));
+        assert_eq!(profile_help("cua-mcp").unwrap(), CUA_MCP_HELP);
+        assert!(profile_help("custom").is_none());
+        assert!(args_request_help(&["--port".into(), "--help".into()]));
+        assert!(!args_request_help(&["--".into(), "--help".into()]));
+        assert!(!args_request_help(&[
+            "--session-id".into(),
+            "--help".into()
+        ]));
+    }
 }

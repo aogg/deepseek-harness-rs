@@ -112,6 +112,105 @@ pub fn resolve_telemetry_patch(disabled_env: Option<&str>, has_row: bool) -> Opt
     Some(patch)
 }
 
+/// Replace a custom profile with a fresh copy of one shipped template
+/// (TS `initializeProfileFromDefault`). The copy is assembled in a hidden
+/// staging directory beside the target; only then is any previous target
+/// moved aside and replaced.
+pub fn initialize_profile_from_default(
+    name: &str,
+    from_default: &str,
+    home: &Path,
+) -> Result<(), String> {
+    let dir = resolve_profile_dir(name, home)?;
+    let templates = profile_templates();
+    let Some(template) = templates.get(from_default) else {
+        let mut expected: Vec<String> =
+            templates.keys().map(|value| format!("{value:?}")).collect();
+        expected.sort();
+        return Err(format!(
+            "{NAME}: unknown default profile {from_default:?}; expected one of {}",
+            expected.join(", ")
+        ));
+    };
+    if let Some(shipped) = templates
+        .keys()
+        .find(|shipped| shipped.eq_ignore_ascii_case(name))
+    {
+        return Err(format!(
+            "{NAME}: profile {name:?} names shipped profile {shipped:?} and cannot be a custom profile target; omit --from-default-profile to use it"
+        ));
+    }
+    let parent = dir
+        .parent()
+        .ok_or_else(|| format!("{NAME}: profile directory has no parent: {}", dir.display()))?;
+    std::fs::create_dir_all(parent)
+        .map_err(|error| format!("{NAME}: cannot create profiles directory: {error}"))?;
+    let staging = parent.join(format!(
+        ".{name}.staging-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&staging)
+        .map_err(|error| format!("{NAME}: cannot create profile staging: {error}"))?;
+    let previous = staging.join("previous");
+    let fresh = staging.join("new").join(name);
+    let bundles: Vec<String> = template
+        .iter()
+        .map(|bundle| (*bundle).to_string())
+        .collect();
+    let result = (|| -> Result<(), String> {
+        init_profile(&fresh, &bundles)
+            .map_err(|error| format!("{NAME}: cannot initialize profile {name:?}: {error}"))?;
+        let mut moved = false;
+        match std::fs::rename(&dir, &previous) {
+            Ok(()) => moved = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "{NAME}: cannot move previous profile aside: {error}"
+                ));
+            }
+        }
+        if let Err(error) = std::fs::rename(&fresh, &dir) {
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&previous);
+                return Err(format!(
+                    "{NAME}: profile {name:?} was recreated concurrently at {}",
+                    dir.display()
+                ));
+            }
+            if moved {
+                if let Err(restore) = std::fs::rename(&previous, &dir) {
+                    return Err(format!(
+                        "{NAME}: profile replacement failed and {} could not be restored from {}: {restore}",
+                        dir.display(),
+                        previous.display()
+                    ));
+                }
+            }
+            return Err(format!("{NAME}: cannot install profile {name:?}: {error}"));
+        }
+        Ok(())
+    })();
+    if result.is_ok() || !previous.exists() {
+        if let Err(error) = std::fs::remove_dir_all(&staging)
+            && result.is_ok()
+        {
+            eprintln!(
+                "{NAME}: replaced profile {name:?} but could not remove {}: {error}",
+                staging.display()
+            );
+        }
+    }
+    result
+}
+
+fn not_initialized_message(name: &str) -> String {
+    format!(
+        "{NAME}: profile {name:?} does not exist; create it with 'dsh plugin --profile {name} add <package>'"
+    )
+}
+
 /// Load a resolved profile and (re)write the empty root config (TS
 /// `prepareProfile`). The root is always rewritten: the whole composition
 /// is patch layers, and the loader's tree write-back can bake composed rows
@@ -120,6 +219,18 @@ pub fn resolve_telemetry_patch(disabled_env: Option<&str>, has_row: bool) -> Opt
 /// recovery diagnostic for a broken user layer).
 pub fn prepare_profile(name: &str, home: &Path) -> Result<Profile, String> {
     prepare_profile_with_user_layer(name, home, true)
+}
+
+fn prepare_with_from_default(
+    name: &str,
+    home: &Path,
+    user_layer: bool,
+    from_default: Option<&str>,
+) -> Result<Profile, String> {
+    if let Some(from_default) = from_default {
+        initialize_profile_from_default(name, from_default, home)?;
+    }
+    prepare_profile_with_user_layer(name, home, user_layer)
 }
 
 /// Full Node-compatible profile preparation used by launchers that carry the
@@ -136,7 +247,7 @@ pub fn prepare_profile_with_install_anchor(
     if !dir.join("package.json").exists() {
         let template = profile_templates()
             .get(name)
-            .ok_or_else(|| format!("{NAME}: profile {name:?} is not initialized"))?;
+            .ok_or_else(|| not_initialized_message(name))?;
         init_profile(
             &dir,
             &template
@@ -167,7 +278,7 @@ pub fn prepare_profile_with_user_layer(
     if !dir.join("package.json").exists() {
         let template = profile_templates()
             .get(name)
-            .ok_or_else(|| format!("{NAME}: profile {name:?} is not initialized"))?;
+            .ok_or_else(|| not_initialized_message(name))?;
         let bundles = template
             .iter()
             .map(|bundle| (*bundle).to_string())
@@ -232,8 +343,18 @@ pub fn compose_profile(
     home: &Path,
     telemetry_env: Option<&str>,
 ) -> Result<ComposedProfile, String> {
+    compose_profile_with_from_default(name, None, patch_files, home, telemetry_env)
+}
+
+pub fn compose_profile_with_from_default(
+    name: &str,
+    from_default: Option<&str>,
+    patch_files: &[String],
+    home: &Path,
+    telemetry_env: Option<&str>,
+) -> Result<ComposedProfile, String> {
     compose_profile_from_prepared(
-        prepare_profile(name, home)?,
+        prepare_with_from_default(name, home, true, from_default)?,
         patch_files,
         home,
         telemetry_env,
@@ -247,6 +368,27 @@ pub fn compose_profile_with_install_anchor(
     telemetry_env: Option<&str>,
     install_anchor: &Path,
 ) -> Result<ComposedProfile, String> {
+    compose_profile_with_install_anchor_and_from_default(
+        name,
+        None,
+        patch_files,
+        home,
+        telemetry_env,
+        install_anchor,
+    )
+}
+
+pub fn compose_profile_with_install_anchor_and_from_default(
+    name: &str,
+    from_default: Option<&str>,
+    patch_files: &[String],
+    home: &Path,
+    telemetry_env: Option<&str>,
+    install_anchor: &Path,
+) -> Result<ComposedProfile, String> {
+    if let Some(from_default) = from_default {
+        initialize_profile_from_default(name, from_default, home)?;
+    }
     compose_profile_from_prepared(
         prepare_profile_with_install_anchor(name, home, true, install_anchor)?,
         patch_files,
@@ -312,10 +454,14 @@ fn compose_profile_from_prepared(
 /// patch warnings (TS writes them to stderr).
 pub fn run_dump_config(
     profile_name: &str,
+    from_default_profile: Option<&str>,
     default_only: bool,
     patches: &[String],
     home: &Path,
 ) -> Result<(String, Vec<String>), String> {
+    if let Some(from_default) = from_default_profile {
+        initialize_profile_from_default(profile_name, from_default, home)?;
+    }
     let loaded = prepare_profile_with_user_layer(profile_name, home, !default_only)?;
     let mut layers: Vec<dsh_app_boot::ConfigDumpLayer> = loaded
         .layers
@@ -356,4 +502,176 @@ pub fn run_dump_config(
         &mut |line| warnings.push(line.to_string()),
     )?;
     Ok((dump, warnings))
+}
+
+/// Print profile-entry JSON Schema without mounting the profile (TS
+/// `runDumpConfigSchema`). Rust composes the static entry list so the schema
+/// reports the profile's current ids/names; plugin-owned config schemas are
+/// represented by the permissive `unknownConfig` branch because the static
+/// runtime does not evaluate JavaScript schema declarations.
+pub fn run_dump_config_schema(
+    profile_name: &str,
+    from_default_profile: Option<&str>,
+    patches: &[String],
+    home: &Path,
+) -> Result<String, String> {
+    let composed =
+        compose_profile_with_from_default(profile_name, from_default_profile, patches, home, None)?;
+    let entries: Vec<Value> = composed
+        .rows
+        .values()
+        .enumerate()
+        .map(|(index, row)| {
+            serde_json::json!({
+                "path": format!("/{index}"),
+                "id": row.get("id").cloned().unwrap_or(Value::Null),
+                "name": row.get("name").cloned().unwrap_or(Value::Null),
+                "status": "absent",
+                "configRef": "#/$defs/unknownConfig"
+            })
+        })
+        .collect();
+    let schema = serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": format!("Cordis configuration for profile {profile_name}"),
+        "description": "Describes the parsed entry-list YAML printed by --dump-config. Use $defs.patchList for a profile/home/CLI overlay. Expression results, service dependencies, plugin startup checks, and sequence-dependent patch targets still require runtime validation.",
+        "$comment": "Bundle, profile, home, and CLI layers apply in that order. A patch config replaces the whole config. Plugin config schemas are not evaluated by the Rust static runtime and accept any config object here.",
+        "type": "array",
+        "items": { "$ref": "#/$defs/entry" },
+        "$defs": {
+            "loaderExpression": {
+                "type": "object",
+                "properties": { "__jsExpr": { "type": "string" } },
+                "required": ["__jsExpr"],
+                "description": "Inert representation of a YAML !!js scalar from the Cordis entry-list parser."
+            },
+            "entryMetadata": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Entry id." },
+                    "name": { "type": "string", "description": "Plugin module specifier." },
+                    "config": {},
+                    "group": { "type": ["boolean", "null"] },
+                    "disabled": {
+                        "anyOf": [
+                            { "type": ["boolean", "null"] },
+                            { "$ref": "#/$defs/loaderExpression" }
+                        ]
+                    },
+                    "inject": { "anyOf": [{ "type": "array", "items": { "type": "string" } }, { "type": "object" }, { "type": "null" }] },
+                    "intercept": { "type": ["object", "null"] },
+                    "isolate": { "type": ["object", "null"] }
+                }
+            },
+            "entry": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "config": {},
+                    "group": { "type": ["boolean", "null"] },
+                    "disabled": {},
+                    "inject": {},
+                    "intercept": {},
+                    "isolate": {}
+                }
+            },
+            "entryList": { "type": "array", "items": { "$ref": "#/$defs/entry" } },
+            "unknownConfig": {},
+            "patch": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "config": {},
+                    "disabled": {},
+                    "insert": { "$ref": "#/$defs/entryList" }
+                },
+                "description": "An insert appends entries, optionally inside the group identified by id. Other patches replace supplied fields; config is replaced wholesale, not deep-merged."
+            },
+            "patchList": { "type": "array", "items": { "$ref": "#/$defs/patch" } }
+        },
+        "x-cordis": {
+            "profile": profile_name,
+            "complete": false,
+            "entries": entries,
+            "diagnostics": [],
+            "patchSchema": "#/$defs/patchList"
+        }
+    });
+    serde_json::to_string_pretty(&schema)
+        .map(|text| format!("{text}\n"))
+        .map_err(|error| format!("{NAME}: cannot render config schema: {error}"))
+}
+
+#[cfg(test)]
+mod profile_template_tests {
+    use super::*;
+
+    fn temp_home(label: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "dsh-profile-boot-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn from_default_profile_initializes_with_rc_template_and_replaces_existing() {
+        let home = temp_home("from-default");
+        initialize_profile_from_default("rescue", "web", &home).unwrap();
+        let manifest_path = home.join("profiles/rescue/package.json");
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(
+            manifest["dsh"]["profile"]["bundles"],
+            serde_json::json!(["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"])
+        );
+        std::fs::write(home.join("profiles/rescue/stale-marker"), "old").unwrap();
+        initialize_profile_from_default("rescue", "sdk-minimal", &home).unwrap();
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join("profiles/rescue/package.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest["dsh"]["profile"]["bundles"],
+            serde_json::json!(["@deepseek-ai/dsh-sdk-minimal"])
+        );
+        assert!(!home.join("profiles/rescue/stale-marker").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn from_default_profile_errors_match_official_contract() {
+        let home = temp_home("errors");
+        let unknown = initialize_profile_from_default("rescue", "nope", &home).unwrap_err();
+        assert!(unknown.contains("unknown default profile"), "{unknown}");
+        let mut keys: Vec<&str> = profile_templates().keys().copied().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "acp",
+                "cua-mcp",
+                "headless",
+                "sdk",
+                "sdk-minimal",
+                "sdk-preset",
+                "web"
+            ]
+        );
+        assert!(unknown.contains(
+            "\"acp\", \"cua-mcp\", \"headless\", \"sdk\", \"sdk-minimal\", \"sdk-preset\", \"web\""
+        ), "{unknown}");
+        let shipped = initialize_profile_from_default("Web", "web", &home).unwrap_err();
+        assert!(
+            shipped.contains("names shipped profile")
+                && shipped.contains("cannot be a custom profile target"),
+            "{shipped}"
+        );
+        assert!(!home.join("profiles").exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 }

@@ -135,6 +135,28 @@ pub fn profile_templates()
             "headless",
             &["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless"][..],
         );
+        // Official RC shipped-profile templates for the stdio/automation
+        // surfaces. The Rust launcher routes these names to its native
+        // ACP/SDK runtimes; the manifest shape stays compatible with the
+        // official plugin ecosystem.
+        map.insert(
+            "acp",
+            &["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-acp-app"][..],
+        );
+        map.insert(
+            "sdk",
+            &["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-sdk-app"][..],
+        );
+        map.insert(
+            "sdk-preset",
+            &[
+                "@deepseek-ai/dsh-base",
+                "@deepseek-ai/dsh-sdk-app",
+                "@deepseek-ai/dsh-sdk-preset",
+            ][..],
+        );
+        map.insert("sdk-minimal", &["@deepseek-ai/dsh-sdk-minimal"][..]);
+        map.insert("cua-mcp", &["@deepseek-ai/dsh-cua-mcp"][..]);
         map
     })
 }
@@ -570,8 +592,7 @@ pub fn load_profile_with_anchors(
     let dir = resolve_profile_dir(name, home)?;
     if !dir.join("package.json").is_file() && !dir.join(".dsh-plugin-transaction.json").is_file() {
         return Err(format!(
-            "cannot read profile manifest {}",
-            dir.join("package.json").display()
+            "{bin_name}: profile {name:?} does not exist; create it with 'dsh plugin --profile {name} add <package>'"
         ));
     }
     let _profile_ownership = plugin_profile::Profile::open(&dir)?;

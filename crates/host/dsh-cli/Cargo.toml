@@ -32,7 +32,10 @@ dsh-llm-deepseek = { path = "../../llm/llm-deepseek" }
 dsh-session = { path = "../../core/session" }
 dsh-session-persistence = { path = "../../session/session-persistence" }
 dsh-session-persistence-jsonl = { path = "../../session/session-persistence-jsonl" }
+dsh-sandbox = { path = "../../sandbox/sandbox" }
 dsh-sandbox-local = { path = "../../sandbox/sandbox-local" }
+dsh-permission-presets = { path = "../../interaction/permission-presets" }
+dsh-user-approval = { path = "../../interaction/user-approval" }
 cordis = { path = "../../vendor/cordis" }
 indexmap = { workspace = true }
 parking_lot = { workspace = true }

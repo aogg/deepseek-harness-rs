@@ -2,77 +2,176 @@
 use serde_json::{Value, json};
 use std::io::Write;
 
-pub const HELP: &str = "Usage: dsh --profile headless [--json] [--session-id <id>] [task...]\nAnswer one task and exit. Use - or piped stdin for the task.\n--json writes NDJSON; --session-id resumes an existing session.\n";
+/// Official `dsh headless --help` / `dsh --profile headless --help` text.
+pub const HELP: &str = "\
+Usage: dsh --profile headless [options] [task...]
+
+Answer one task and exit; the answer goes to stdout and diagnostics to stderr.
+
+Arguments:
+  task                        the task text; multiple words are joined by
+                              spaces, and `-` reads stdin
+
+Options:
+  --json                      write newline-delimited run events to stdout
+                              instead of the final message
+  --session-id <id>           adopt the persisted Session with this id; an
+                              unknown id is an error
+  --permission-mode <preset>  select a configured permission preset for this
+                              task, including on resume
+  --approval-policy <policy>  set approval behavior after selecting the
+                              permission preset (choices: \"ask\", \"never\")
+  --add-dir <path>            allow an additional physical absolute directory
+                              under workspace-write (repeatable)
+  -h, --help                  show this help
+
+Examples:
+  dsh --profile headless \"run the tests\"          answer one task and exit
+  echo \"run the tests\" | dsh --profile headless   read the task from stdin
+  dsh --profile headless --json \"run the tests\"   emit machine-readable run events
+  dsh --profile headless --session-id session-… \"continue\"   resume an existing Session
+  dsh --profile headless --permission-mode workspace-write --add-dir /repo/.git \"commit the fix\"
+                                                        grant shared Git metadata for this task
+
+";
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
     pub task: Option<String>,
     pub session_id: Option<String>,
     pub json: bool,
     pub help: bool,
+    pub permission_mode: Option<String>,
+    pub approval_policy: Option<String>,
+    pub add_dirs: Vec<String>,
 }
+
 pub fn json_requested(args: &[String]) -> bool {
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         match arg.as_str() {
             "--" => break,
             "--json" => return true,
-            "--session-id" => i += 1,
+            "--session-id" | "--permission-mode" | "--approval-policy" | "--add-dir" => i += 1,
             _ => {}
         }
         i += 1;
     }
     false
 }
+
+fn value_or_attached<'a>(
+    args: &'a [String],
+    index: usize,
+    flag: &str,
+    attached: Option<&'a str>,
+) -> Result<(String, usize), String> {
+    if let Some(value) = attached {
+        return Ok((value.to_string(), index + 1));
+    }
+    let Some(value) = args.get(index + 1) else {
+        return Err(format!("error: option '{flag}' argument missing"));
+    };
+    Ok((value.clone(), index + 2))
+}
+
 pub fn parse(args: &[String], tty: bool) -> Result<Options, String> {
     let mut options = Options::default();
     let mut words = Vec::new();
     let mut flags = true;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
-        match arg.as_str() {
-            "--" if flags => flags = false,
-            "--json" if flags => options.json = true,
-            "--help" | "-h" if flags => options.help = true,
-            "--session-id" if flags => {
-                i += 1;
-                let value = args.get(i).ok_or("dsh: --session-id needs a value")?;
-                if value.trim().is_empty() {
-                    return Err("dsh: --session-id requires a non-empty session id".into());
-                }
-                if options.session_id.replace(value.clone()).is_some() {
-                    return Err("dsh: --session-id may only be specified once".into());
-                }
-            }
-            _ if flags && arg.starts_with("--session-id=") => {
-                let value = &arg[13..];
-                if value.trim().is_empty() {
-                    return Err("dsh: --session-id requires a non-empty session id".into());
-                }
-                if options.session_id.replace(value.into()).is_some() {
-                    return Err("dsh: --session-id may only be specified once".into());
-                }
-            }
-            _ if flags && arg.starts_with('-') && arg != "-" => {
-                return Err(format!("dsh: unknown headless option {arg}"));
-            }
-            _ => words.push(arg.clone()),
+        let raw = arg.as_str();
+        let (flag, attached) = match raw.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+            _ => (raw, None),
+        };
+        if flags && (flag == "--help" || flag == "-h") {
+            options.help = true;
+            i += 1;
+            continue;
         }
+        if flags && flag == "--" && attached.is_none() {
+            flags = false;
+            i += 1;
+            continue;
+        }
+        if flags && flag == "--json" && attached.is_none() {
+            options.json = true;
+            i += 1;
+            continue;
+        }
+        if flags && flag == "--session-id" {
+            let (value, next) = value_or_attached(args, i, "--session-id <id>", attached)?;
+            if value.trim().is_empty() {
+                return Err("error: --session-id requires a non-empty session id".into());
+            }
+            if options.session_id.replace(value).is_some() {
+                return Err("dsh: --session-id may only be specified once".into());
+            }
+            i = next;
+            continue;
+        }
+        if flags && flag == "--permission-mode" {
+            let (value, next) = value_or_attached(args, i, "--permission-mode <preset>", attached)?;
+            if value.trim().is_empty() {
+                return Err("error: --permission-mode requires a non-empty preset name".into());
+            }
+            options.permission_mode = Some(value.trim().to_string());
+            i = next;
+            continue;
+        }
+        if flags && flag == "--approval-policy" {
+            let (value, next) = value_or_attached(args, i, "--approval-policy <policy>", attached)?;
+            if value != "ask" && value != "never" {
+                return Err(format!(
+                    "error: option '--approval-policy <policy>' argument '{value}' is invalid. Allowed choices are ask, never."
+                ));
+            }
+            options.approval_policy = Some(value);
+            i = next;
+            continue;
+        }
+        if flags && flag == "--add-dir" {
+            let (value, next) = value_or_attached(args, i, "--add-dir <path>", attached)?;
+            if !std::path::Path::new(&value).is_absolute() || value.contains('\0') {
+                return Err(
+                    "error: --add-dir requires an absolute directory path in the execution environment"
+                        .into(),
+                );
+            }
+            if !options.add_dirs.contains(&value) {
+                options.add_dirs.push(value);
+            }
+            i = next;
+            continue;
+        }
+        if flags && raw.starts_with('-') && raw != "-" {
+            return Err(format!("error: unknown option '{raw}'"));
+        }
+        words.push(raw.to_string());
         i += 1;
     }
     if options.help {
         return Ok(options);
     }
     if words.len() > 1 && words.iter().any(|word| word == "-") {
-        return Err("dsh: `-` must be the only task argument".into());
+        return Err("error: `-` must be the only task argument".into());
     }
     if words.is_empty() || words == ["-"] {
         if words.is_empty() && tty {
-            return Err("dsh: a headless task is required".into());
+            return Err(
+                "error: a task is required, for example: dsh --profile headless \"run the tests\""
+                    .into(),
+            );
         }
     } else {
         let task = words.join(" ");
         if task.trim().is_empty() {
-            return Err("dsh: a headless task is required".into());
+            return Err(
+                "error: a task is required, for example: dsh --profile headless \"run the tests\""
+                    .into(),
+            );
         }
         options.task = Some(task);
     }

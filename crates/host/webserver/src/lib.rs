@@ -9,8 +9,8 @@ pub mod index;
 pub mod invariant;
 
 pub use index::{
-    Config, ConnectionFilter, Host, PeerAddr, RequestFilter, RouteDisposer, WebHandlerError,
-    WebIndexTap, WebRequest, WebResponse, WebRoute, WebRouteHandler, WebRouteKind, WebServer,
-    WebServerPlugin, WebUpgradeHandler, WebUpgradeRoute, WebUpgraded, WebsocketCompression,
-    accept_websocket,
+    Config, ConnectionFilter, Host, PeerAddr, RequestFilter, RouteDisposer, TlsConfig,
+    WebHandlerError, WebIndexTap, WebRequest, WebResponse, WebRoute, WebRouteHandler, WebRouteKind,
+    WebServer, WebServerPlugin, WebUpgradeHandler, WebUpgradeRoute, WebUpgraded,
+    WebsocketCompression, accept_websocket,
 };

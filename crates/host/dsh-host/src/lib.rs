@@ -1605,11 +1605,11 @@ use dsh_host_directory_picker_browse::{BrowseDirectoryPicker, Config as PickerCo
 use dsh_host_frontend_static::Config as FrontendConfig;
 use dsh_host_frontend_static::apply as apply_frontend_static;
 use dsh_host_plugin_inventory::PluginInventoryGateway;
-pub use dsh_host_webserver::Host as BindHost;
 use dsh_host_webserver::{
     Config as WebConfig, RouteDisposer, WebHandlerError, WebRequest, WebResponse, WebRoute,
     WebRouteKind, WebServer, WebUpgradeRoute, WebUpgraded, accept_websocket,
 };
+pub use dsh_host_webserver::{Host as BindHost, TlsConfig};
 use dsh_invariants::{InvariantConfig, InvariantRegistry};
 use dsh_jobs_local::LocalJobRegistry;
 use dsh_llm::LlmRuntime;
@@ -1628,6 +1628,7 @@ use dsh_tools::ToolRuntime;
 use dsh_user_approval::ApprovalService;
 use dsh_user_questions::UserQuestionService;
 use futures::{SinkExt, StreamExt};
+pub use remote_connection::RemoteAuth;
 use tokio_tungstenite::tungstenite::Message;
 
 const MAX_API_REQUEST_BODY_BYTES: usize = 300 * 1024 * 1024;
@@ -2307,7 +2308,7 @@ pub struct WebTrustPolicy {
 impl WebTrustPolicy {
     pub fn for_bind(bind_host: BindHost, trusted_hosts: Vec<TrustedHostAuthority>) -> Self {
         Self {
-            allow_remote_host: bind_host == BindHost::AllInterfaces,
+            allow_remote_host: !bind_host.is_loopback(),
             trusted_hosts: trusted_hosts.into(),
         }
     }
@@ -2562,6 +2563,7 @@ pub struct HostSpine {
     plugin_manager_route: RouteDisposer,
     remote_execution_route: RouteDisposer,
     remote_connection_route: RouteDisposer,
+    remote_auth: RemoteAuth,
     pub runtime_paths: Arc<runtime_paths::RuntimePaths>,
     data_root: std::path::PathBuf,
     owns_data_root: bool,
@@ -2619,6 +2621,18 @@ impl HostSpine {
 
     pub fn data_root(&self) -> &std::path::Path {
         &self.data_root
+    }
+
+    /// The advertised, token-free application root (configured public URL or
+    /// listener origin).
+    pub fn advertised_url(&self) -> &str {
+        self.remote_auth.base_url()
+    }
+
+    /// The browser launch URL carrying this process's one-use login token
+    /// (official `authenticatedUrl`).
+    pub fn authenticated_url(&self) -> String {
+        self.remote_auth.authenticated_url()
     }
 
     /// Stop ingress, dispose the host-owned fiber tree, drain persistence, and
@@ -2718,6 +2732,7 @@ struct HostCompositionPlugin {
     js_root: Option<std::path::PathBuf>,
     trusted_hosts: Vec<TrustedHostAuthority>,
     public_url: Option<String>,
+    tls: Option<dsh_host_webserver::TlsConfig>,
 }
 
 #[async_trait::async_trait]
@@ -2734,6 +2749,7 @@ impl Plugin for HostCompositionPlugin {
         let js_root = self.js_root.clone();
         let trusted_hosts = self.trusted_hosts.clone();
         let public_url = self.public_url.clone();
+        let tls = self.tls.clone();
         // The synchronous composition bridges loader/plugin futures with
         // block_on. Running it on a Tokio worker can strand newly spawned
         // plugin work in that worker's non-stealable LIFO slot.
@@ -2747,6 +2763,7 @@ impl Plugin for HostCompositionPlugin {
                 js_root,
                 trusted_hosts,
                 public_url,
+                tls,
             )
         })
         .await
@@ -2759,7 +2776,17 @@ impl Plugin for HostCompositionPlugin {
 /// Compose the M6 host spine synchronously (the async service bindings
 /// settle through their own fibers).
 pub fn compose_host(ctx: &Context) -> Result<HostSpine, String> {
-    compose_host_with_root(ctx, None, None, BindHost::Loopback, 0, None, Vec::new(), None)
+    compose_host_with_root(
+        ctx,
+        None,
+        None,
+        BindHost::Loopback,
+        0,
+        None,
+        Vec::new(),
+        None,
+        None,
+    )
 }
 
 /// Compose the long-running application Host against the stable DSH home.
@@ -2785,6 +2812,7 @@ pub fn compose_persistent_host_with_js(
         0,
         js_root,
         Vec::new(),
+        None,
         None,
     )
 }
@@ -2822,6 +2850,7 @@ pub fn compose_persistent_host_at(
         None,
         Vec::new(),
         None,
+        None,
     )
 }
 
@@ -2853,6 +2882,7 @@ pub fn compose_persistent_host_at_bind(
         port,
         None,
         Vec::new(),
+        None,
         None,
     )
 }
@@ -2894,6 +2924,33 @@ pub fn compose_persistent_host_at_bind_with_js_and_public_url(
     trusted_hosts: Vec<TrustedHostAuthority>,
     public_url: Option<String>,
 ) -> Result<HostSpine, String> {
+    compose_persistent_host_at_bind_with_js_public_url_and_tls(
+        ctx,
+        root,
+        profile,
+        bind_host,
+        port,
+        js_root,
+        trusted_hosts,
+        public_url,
+        None,
+    )
+}
+
+/// Same as [`compose_persistent_host_at_bind_with_js_and_public_url`], plus
+/// optional TLS certificate/key files (`dsh web --tls-cert --tls-key`).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_persistent_host_at_bind_with_js_public_url_and_tls(
+    ctx: &Context,
+    root: impl Into<std::path::PathBuf>,
+    profile: Option<&str>,
+    bind_host: BindHost,
+    port: u16,
+    js_root: impl Into<std::path::PathBuf>,
+    trusted_hosts: Vec<TrustedHostAuthority>,
+    public_url: Option<String>,
+    tls: Option<dsh_host_webserver::TlsConfig>,
+) -> Result<HostSpine, String> {
     compose_host_with_root(
         ctx,
         Some(root.into()),
@@ -2903,6 +2960,7 @@ pub fn compose_persistent_host_at_bind_with_js_and_public_url(
         Some(js_root.into()),
         trusted_hosts,
         public_url,
+        tls,
     )
 }
 
@@ -2916,6 +2974,7 @@ fn compose_host_with_root(
     js_root: Option<std::path::PathBuf>,
     trusted_hosts: Vec<TrustedHostAuthority>,
     public_url: Option<String>,
+    tls: Option<dsh_host_webserver::TlsConfig>,
 ) -> Result<HostSpine, String> {
     let output = Arc::new(parking_lot::Mutex::new(None));
     let fiber = ctx.plugin(
@@ -2928,6 +2987,7 @@ fn compose_host_with_root(
             js_root,
             trusted_hosts,
             public_url,
+            tls,
         }),
         arc(()),
     );
@@ -2972,6 +3032,7 @@ fn compose_host_in_fiber(
     js_root: Option<std::path::PathBuf>,
     trusted_hosts: Vec<TrustedHostAuthority>,
     public_url: Option<String>,
+    tls: Option<dsh_host_webserver::TlsConfig>,
 ) -> Result<HostSpine, String> {
     // A missing JS asset root no longer blocks Host composition: backend
     // surfaces (HTTP API, sessions, LLM, Rust tools, headless/ACP/SDK) stay
@@ -5560,13 +5621,13 @@ fn compose_host_in_fiber(
         if matches!(
             backend,
             "windows-native" | "windows-elevated" | "windows-unelevated" | "windows-unavailable"
-        ) && bind_host != BindHost::Loopback
+        ) && !bind_host.is_loopback()
         {
             return Err(
                 "Windows native sandbox requires a same-user loopback control interface".into(),
             );
         }
-        if bind_host == BindHost::Loopback {
+        if bind_host.is_loopback() {
             Some(windows_peer_identity::filter()?)
         } else {
             None
@@ -5582,6 +5643,7 @@ fn compose_host_in_fiber(
         WebConfig {
             host: bind_host,
             port: bind_port,
+            tls,
             websocket_compression: Default::default(),
         },
         connection_filter,
@@ -5834,7 +5896,7 @@ fn compose_host_in_fiber(
     // Local desktop users keep the OS chooser; remote and headless users use
     // the browser chooser so a dialog is never stranded on another display.
     let picker_facts = dsh_host_directory_picker_auto::DirectoryPickerHostFacts {
-        bind_host: if bind_host == BindHost::Loopback {
+        bind_host: if bind_host.is_loopback() {
             dsh_host_directory_picker_auto::BindHost::Loopback
         } else {
             dsh_host_directory_picker_auto::BindHost::AllInterfaces
@@ -5948,12 +6010,8 @@ fn compose_host_in_fiber(
         trust.clone(),
     );
     let remote_execution_route = remote_execution_http::register(&web_server, remote_execution);
-    let remote_connection_route = remote_connection::register(
-        &web_server,
-        &data_root,
-        trust.clone(),
-        public_url,
-    );
+    let (remote_connection_route, remote_auth) =
+        remote_connection::register(&web_server, &data_root, trust.clone(), public_url);
     let environment_route = execution_profiles.register(&web_server, trust.clone());
     let windows_sandbox_route =
         windows_sandbox_http::register(&web_server, data_root.clone(), trust.clone());
@@ -6047,6 +6105,7 @@ fn compose_host_in_fiber(
         plugin_manager_route,
         remote_execution_route,
         remote_connection_route,
+        remote_auth,
         runtime_paths,
         data_root,
         owns_data_root,

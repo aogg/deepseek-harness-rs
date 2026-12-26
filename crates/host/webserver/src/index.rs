@@ -35,8 +35,10 @@ use hyper::service::service_fn;
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
 
 /// Cordis plugin name (the Rust static-registry equivalent of the TS package
 /// entry name `@deepseek-ai/dsh-host-webserver`).
@@ -72,36 +74,80 @@ pub struct WebUpgradeRoute {
     pub handler: WebUpgradeHandler,
 }
 
-/// The configured bind host (loopback or all interfaces).
+/// The configured bind host: loopback, all interfaces, or one concrete local
+/// IPv4/IPv6 address (official `--host <literal>` support).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Host {
     Loopback,
     AllInterfaces,
+    Address(std::net::IpAddr),
 }
 
 impl Host {
-    pub fn as_str(self) -> &'static str {
+    /// The literal passed to the socket bind (IPv6 unbracketed).
+    pub fn as_str(self) -> String {
         match self {
-            Self::Loopback => "127.0.0.1",
-            Self::AllInterfaces => "0.0.0.0",
+            Self::Loopback => "127.0.0.1".to_string(),
+            Self::AllInterfaces => "0.0.0.0".to_string(),
+            Self::Address(ip) => ip.to_string(),
+        }
+    }
+
+    /// The literal suitable for a URL authority (IPv6 bracketed).
+    pub fn url_host(self) -> String {
+        match self {
+            Self::Address(std::net::IpAddr::V6(ip)) => format!("[{ip}]"),
+            other => other.as_str(),
+        }
+    }
+
+    pub fn is_loopback(self) -> bool {
+        match self {
+            Self::Loopback => true,
+            Self::AllInterfaces => false,
+            Self::Address(ip) => ip.is_loopback(),
+        }
+    }
+
+    pub fn is_unspecified(self) -> bool {
+        match self {
+            Self::AllInterfaces => true,
+            Self::Address(ip) => ip.is_unspecified(),
+            Self::Loopback => false,
         }
     }
 
     fn parse(value: &str) -> Option<Self> {
         match value {
             "127.0.0.1" => Some(Self::Loopback),
-            "0.0.0.0" => Some(Self::AllInterfaces),
-            _ => None,
+            "0.0.0.0" | "::" => Some(Self::AllInterfaces),
+            _ => value.parse::<std::net::IpAddr>().ok().map(|ip| {
+                if ip.is_loopback() {
+                    Self::Loopback
+                } else {
+                    Self::Address(ip)
+                }
+            }),
         }
     }
 }
 
+/// PEM certificate chain and private key for HTTPS serving
+/// (`dsh web --tls-cert <pem> --tls-key <pem>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsConfig {
+    pub cert_file: std::path::PathBuf,
+    pub key_file: std::path::PathBuf,
+}
+
 /// Gateway config: the listen address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub host: Host,
     /// Listen port; zero requests an OS-assigned port.
     pub port: u16,
+    /// Optional HTTPS certificate/key files. `None` serves plain HTTP.
+    pub tls: Option<TlsConfig>,
     /// Remote-stream WebSocket compression (the upstream api-gateway
     /// `websocketCompression`, default `none`). `deflate` records intent
     /// only: tungstenite 0.29 has no permessage-deflate (RFC 7692) support,
@@ -131,7 +177,7 @@ impl Config {
             .and_then(serde_json::Value::as_str)
             .and_then(Host::parse)
             .ok_or_else(|| {
-                "host-webserver: host must be either \"127.0.0.1\" or \"0.0.0.0\"".to_string()
+                "host-webserver: host must be \"127.0.0.1\", \"0.0.0.0\", or a concrete IPv4/IPv6 address".to_string()
             })?;
         let port = object
             .get("port")
@@ -158,6 +204,7 @@ impl Config {
         Ok(Self {
             host,
             port,
+            tls: None,
             websocket_compression,
         })
     }
@@ -272,6 +319,7 @@ pub struct WebServer {
     fallback: Arc<Mutex<Option<WebRouteHandler>>>,
     index_taps: Arc<Mutex<Vec<WebIndexTap>>>,
     bound_addr: Mutex<Option<SocketAddr>>,
+    tls_acceptor: Mutex<Option<TlsAcceptor>>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
     connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
     upgrade_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
@@ -310,6 +358,7 @@ impl WebServer {
             fallback: Arc::new(Mutex::new(None)),
             index_taps: Arc::new(Mutex::new(Vec::new())),
             bound_addr: Mutex::new(None),
+            tls_acceptor: Mutex::new(None),
             accept_task: Mutex::new(None),
             connections: Arc::new(Mutex::new(Vec::new())),
             upgrade_tasks: Arc::new(Mutex::new(Vec::new())),
@@ -332,6 +381,9 @@ impl WebServer {
         filter: Option<ConnectionFilter>,
     ) -> Result<Arc<Self>, String> {
         let server = Self::with_connection_filter(ctx, config, filter);
+        if let Err(error) = server.configure_tls() {
+            return Err(error);
+        }
         let unregister = ctx.register_service(server.clone());
         if let Err(error) = server.listen().await {
             unregister().await;
@@ -366,6 +418,9 @@ impl WebServer {
         filter: Option<ConnectionFilter>,
     ) -> Result<Arc<Self>, String> {
         let server = Self::with_connection_filter(ctx, config, filter);
+        if let Err(error) = server.configure_tls() {
+            return Err(error);
+        }
         let unregister = ctx.register_service(server.clone());
         if let Err(error) = server.listen_sync() {
             // Same failure contract as the async install: a bind failure
@@ -399,6 +454,57 @@ impl WebServer {
         Ok(server)
     }
 
+    /// Whether the listener serves HTTPS (TLS certificate/key configured).
+    pub fn is_tls(&self) -> bool {
+        self.tls_acceptor.lock().is_some()
+    }
+
+    /// URL scheme for the listener (`https:` with TLS, otherwise `http:`).
+    pub fn url_scheme(&self) -> &'static str {
+        if self.is_tls() { "https:" } else { "http:" }
+    }
+
+    fn configure_tls(&self) -> Result<(), String> {
+        let Some(tls) = &self.config.tls else {
+            return Ok(());
+        };
+        use rustls::pki_types::pem::PemObject;
+        let certs = rustls::pki_types::CertificateDer::pem_file_iter(&tls.cert_file)
+            .map_err(|error| {
+                format!(
+                    "webServer: failed to read TLS certificate {}: {error}",
+                    tls.cert_file.display()
+                )
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                format!(
+                    "webServer: invalid TLS certificate {}: {error}",
+                    tls.cert_file.display()
+                )
+            })?;
+        if certs.is_empty() {
+            return Err(format!(
+                "webServer: TLS certificate {} contains no CERTIFICATE sections",
+                tls.cert_file.display()
+            ));
+        }
+        let key =
+            rustls::pki_types::PrivateKeyDer::from_pem_file(&tls.key_file).map_err(|error| {
+                format!(
+                    "webServer: failed to read TLS private key {}: {error}",
+                    tls.key_file.display()
+                )
+            })?;
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|error| format!("webServer: invalid TLS certificate/key pair: {error}"))?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        *self.tls_acceptor.lock() = Some(TlsAcceptor::from(Arc::new(config)));
+        Ok(())
+    }
+
     /// The listening port (the OS-assigned value when `config.port` is 0).
     pub fn port(&self) -> u16 {
         self.bound_addr
@@ -416,8 +522,18 @@ impl WebServer {
     }
 
     /// The configured bind host literal.
-    pub fn host(&self) -> &'static str {
+    pub fn host(&self) -> String {
         self.config.host.as_str()
+    }
+
+    /// The configured bind host rendered for a URL authority.
+    pub fn url_host(&self) -> String {
+        self.config.host.url_host()
+    }
+
+    /// Whether the server is bound only to loopback.
+    pub fn is_loopback(&self) -> bool {
+        self.config.host.is_loopback()
     }
 
     /// The configured remote-stream WebSocket compression mode.
@@ -526,12 +642,14 @@ impl WebServer {
             return Err("webServer: already listening".to_string());
         }
         let address = (self.config.host.as_str(), self.config.port);
-        let listener = TcpListener::bind(address).await.map_err(|error| {
-            format!(
-                "webServer: failed to listen on {}:{}: {error}",
-                address.0, address.1
-            )
-        })?;
+        let listener = TcpListener::bind((address.0.as_str(), address.1))
+            .await
+            .map_err(|error| {
+                format!(
+                    "webServer: failed to listen on {}:{}: {error}",
+                    address.0, address.1
+                )
+            })?;
         self.serve_on(listener)
     }
 
@@ -543,15 +661,16 @@ impl WebServer {
             return Err("webServer: already listening".to_string());
         }
         let address = (self.config.host.as_str(), self.config.port);
-        let std_listener = std::net::TcpListener::bind(address).map_err(|error| {
-            format!(
-                "webServer: failed to listen on {}:{}: {error}",
-                address.0, address.1
-            )
+        let std_listener =
+            std::net::TcpListener::bind((address.0.as_str(), address.1)).map_err(|error| {
+                format!(
+                    "webServer: failed to listen on {}:{}: {error}",
+                    address.0, address.1
+                )
+            })?;
+        std_listener.set_nonblocking(true).map_err(|error| {
+            format!("webServer: failed to configure listener nonblocking: {error}")
         })?;
-        std_listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("webServer: failed to configure listener nonblocking: {error}"))?;
         let handle = tokio::runtime::Handle::try_current().map_err(|error| {
             format!("webServer: no Tokio runtime is available to serve the listener: {error}")
         })?;
@@ -610,34 +729,22 @@ impl WebServer {
                                 continue;
                             }
                         }
-                        let io = TokioIo::new(stream);
+                        let acceptor = server.tls_acceptor.lock().clone();
                         let weak_conn = weak.clone();
-                        let service = service_fn(move |mut request: WebRequest| {
-                            let weak = weak_conn.clone();
-                            async move {
-                                let Some(server) = weak.upgrade() else {
-                                    return Ok::<_, Infallible>(
-                                        Response::builder()
-                                            .status(StatusCode::SERVICE_UNAVAILABLE)
-                                            .body(Body::empty())
-                                            .expect("static response"),
-                                    );
-                                };
-                                request.extensions_mut().insert(PeerAddr(peer));
-                                Ok::<_, Infallible>(server.dispatch(request).await)
-                            }
-                        });
-                        let weak_track = weak.clone();
                         let connection = tokio::spawn(async move {
-                            if let Err(error) = http1::Builder::new()
-                                .serve_connection(io, service)
-                                .with_upgrades()
-                                .await
-                                && let Some(server) = weak_track.upgrade()
-                            {
-                                server.logger.warn(vec![arc(format!(
-                                    "webServer connection error: {error}"
-                                ))]);
+                            if let Some(acceptor) = acceptor {
+                                match acceptor.accept(stream).await {
+                                    Ok(tls) => Self::serve_io(tls, peer, weak_conn).await,
+                                    Err(error) => {
+                                        if let Some(server) = weak_conn.upgrade() {
+                                            server.logger.warn(vec![arc(format!(
+                                                "webServer TLS handshake error: {error}"
+                                            ))]);
+                                        }
+                                    }
+                                }
+                            } else {
+                                Self::serve_io(stream, peer, weak_conn).await;
                             }
                         });
                         let mut connections = server.connections.lock();
@@ -658,6 +765,39 @@ impl WebServer {
                     }
                 }
             }
+        }
+    }
+
+    async fn serve_io<S>(stream: S, peer: SocketAddr, weak: std::sync::Weak<Self>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(stream);
+        let weak_conn = weak.clone();
+        let service = service_fn(move |mut request: WebRequest| {
+            let weak = weak_conn.clone();
+            async move {
+                let Some(server) = weak.upgrade() else {
+                    return Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .body(Body::empty())
+                            .expect("static response"),
+                    );
+                };
+                request.extensions_mut().insert(PeerAddr(peer));
+                Ok::<_, Infallible>(server.dispatch(request).await)
+            }
+        });
+        if let Err(error) = http1::Builder::new()
+            .serve_connection(io, service)
+            .with_upgrades()
+            .await
+            && let Some(server) = weak.upgrade()
+        {
+            server
+                .logger
+                .warn(vec![arc(format!("webServer connection error: {error}"))]);
         }
     }
 

@@ -170,6 +170,81 @@ async fn async_main() {
     };
     match invocation {
         DshInvocation::Profile(invocation) => {
+            if dsh_host_cli::args_request_help(&invocation.args) {
+                if let Some(help) = dsh_host_cli::profile_help(&invocation.profile) {
+                    print!("{help}");
+                    return;
+                }
+                // Custom profiles resolve their help from the composed
+                // template (official `dsh rescue --from-default-profile web
+                // --help` initializes the profile and prints the web app's
+                // own help with exit code 0).
+                let home = selected_home();
+                let help = dsh_host_cli::profile_boot::compose_profile_with_from_default(
+                    &invocation.profile,
+                    invocation.from_default_profile.as_deref(),
+                    &invocation.patches,
+                    &home,
+                    None,
+                )
+                .and_then(|composed| dsh_host_cli::run_profile::resolve_profile_surface(&composed))
+                .map(|surface| match surface {
+                    dsh_host_cli::run_profile::ProfileSurface::Web => {
+                        dsh_host_cli::run_profile::WEB_HELP.to_string()
+                    }
+                    dsh_host_cli::run_profile::ProfileSurface::Headless => {
+                        dsh_host_cli::headless::HELP.to_string()
+                    }
+                });
+                match help {
+                    Ok(help) => {
+                        print!("{help}");
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            match invocation.profile.as_str() {
+                "acp" | "sdk" | "sdk-minimal" | "sdk-preset" => {
+                    let home = selected_home();
+                    if let Err(error) =
+                        dsh_host_cli::ensure_shipped_profile_initialized(&invocation.profile, &home)
+                    {
+                        eprintln!("{error}");
+                        std::process::exit(1);
+                    }
+                    if !invocation.args.is_empty() {
+                        eprintln!(
+                            "error: unknown arguments for profile {:?}: {:?}",
+                            invocation.profile, invocation.args
+                        );
+                        std::process::exit(1);
+                    }
+                    let result = if invocation.profile == "acp" {
+                        dsh_host_cli::acp_stdio::run().await
+                    } else {
+                        dsh_host_cli::sdk_stdio::run_for_profile(&invocation.profile).await
+                    };
+                    if let Err(error) = result {
+                        eprintln!("dsh: {error}");
+                        std::process::exit(1);
+                    }
+                    return;
+                }
+                "cua-mcp" => {
+                    eprintln!("dsh: profile \"cua-mcp\" is not supported by this Rust build");
+                    std::process::exit(1);
+                }
+                _ => {}
+            }
+            let web_no_open = invocation
+                .args
+                .iter()
+                .take_while(|arg| arg.as_str() != "--")
+                .any(|arg| arg == "--no-open");
             let interrupt = ProfileInterruptLatch::new(Box::pin(async {
                 tokio::signal::ctrl_c()
                     .await
@@ -202,6 +277,7 @@ async fn async_main() {
                 let handle = match run_profile_with_interrupt(
                     RunProfileRequest {
                         profile: invocation.profile.clone(),
+                        from_default_profile: invocation.from_default_profile.clone(),
                         patches: invocation.patches.clone(),
                         args: runtime_args.clone(),
                         home: home.clone(),
@@ -255,13 +331,25 @@ async fn async_main() {
                     {
                         runtime_args[index + 1] = port.to_string();
                     }
-                    if handle.exposes_network() {
+                    let printed_url = handle.authenticated_url().unwrap_or_else(|| url.clone());
+                    if handle.exposes_network()
+                        && let Some(host) = handle.bind_host_literal()
+                    {
                         eprintln!(
-                            "WARNING: dsh web is listening on all network interfaces without transport authentication. Any machine that can reach this port can control this Harness instance; use a trusted network and firewall."
+                            "dsh web: listening on {host} over plain HTTP; restrict this port to a trusted proxy or network"
                         );
                     }
                     if !managed_readiness {
-                        println!("dsh web: {url}");
+                        println!("dsh web: {printed_url}");
+                    }
+                    if !managed_readiness && !web_no_open && !launched_through_ssh() {
+                        println!("dsh web: opening the default browser; pass --no-open to disable");
+                        if let Err(reason) = open_browser(&printed_url) {
+                            let reason = reason.replace(&printed_url, "[login URL]");
+                            eprintln!(
+                                "web-app: could not open the default browser because {reason}; use the dsh web URL printed at startup"
+                            );
+                        }
                     }
                     tokio::select! {
                         result = interrupt.waiter() => {
@@ -289,6 +377,7 @@ async fn async_main() {
             let home = selected_home();
             match dsh_host_cli::profile_boot::run_dump_config(
                 &invocation.profile,
+                invocation.from_default_profile.as_deref(),
                 invocation.default_only,
                 &invocation.patches,
                 &home,
@@ -299,6 +388,21 @@ async fn async_main() {
                     }
                     print!("{dump}");
                 }
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        DshInvocation::DumpConfigSchema(invocation) => {
+            let home = selected_home();
+            match dsh_host_cli::profile_boot::run_dump_config_schema(
+                &invocation.profile,
+                invocation.from_default_profile.as_deref(),
+                &invocation.patches,
+                &home,
+            ) {
+                Ok(schema) => print!("{schema}"),
                 Err(error) => {
                     eprintln!("{error}");
                     std::process::exit(1);
@@ -340,6 +444,42 @@ async fn async_main() {
             }
         }
     }
+}
+
+fn launched_through_ssh() -> bool {
+    ["SSH_CONNECTION", "SSH_TTY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
+/// Open the default browser without waiting for it to exit. Mirrors the
+/// official `open` handoff; the caller redacts the login URL from any error.
+fn open_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/C", "start", "", url]);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn selected_home() -> std::path::PathBuf {

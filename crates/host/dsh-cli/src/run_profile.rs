@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use cordis::Context;
 use dsh_agent::AgentFactory;
 
-use crate::profile_boot::{ComposedProfile, compose_profile};
+use crate::profile_boot::ComposedProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileSurface {
@@ -18,6 +18,8 @@ pub enum ProfileSurface {
 
 pub struct RunProfileRequest {
     pub profile: String,
+    /// Shipped template that replaces the named profile before booting.
+    pub from_default_profile: Option<String>,
     pub patches: Vec<String>,
     pub args: Vec<String>,
     pub home: PathBuf,
@@ -115,10 +117,20 @@ impl RunProfileHandle {
         if self.surface != ProfileSurface::Web {
             return None;
         }
-        self.host.as_ref().map(|host| {
-            let address = host.readiness().bound_addr;
-            format!("http://{}:{}", host.web_server.host(), address.port())
-        })
+        self.host
+            .as_ref()
+            .map(|host| host.advertised_url().trim_end_matches('/').to_string())
+    }
+
+    /// The authenticated browser URL printed and opened by the web surface
+    /// (official `dsh web: <authenticated url>`).
+    pub fn authenticated_url(&self) -> Option<String> {
+        if self.surface != ProfileSurface::Web {
+            return None;
+        }
+        self.host
+            .as_ref()
+            .map(dsh_host::HostSpine::authenticated_url)
     }
 
     pub fn readiness_home(&self) -> Option<&std::path::Path> {
@@ -128,7 +140,16 @@ impl RunProfileHandle {
     pub fn exposes_network(&self) -> bool {
         self.host
             .as_ref()
-            .is_some_and(|host| host.web_server.host() == "0.0.0.0")
+            .is_some_and(|host| !host.web_server.is_loopback())
+    }
+
+    /// The literal bind host for the web surface (for the official plain-HTTP
+    /// non-loopback warning).
+    pub fn bind_host_literal(&self) -> Option<String> {
+        if self.surface != ProfileSurface::Web {
+            return None;
+        }
+        self.host.as_ref().map(|host| host.web_server.host())
     }
 
     pub fn output(&self) -> Option<&str> {
@@ -193,15 +214,17 @@ pub async fn run_profile_with_interrupt(
 ) -> Result<RunProfileHandle, String> {
     request.home = dsh_host::runtime_paths::resolve_redirect(&request.home)?;
     let composed = match request.install_anchor.as_deref() {
-        Some(anchor) => crate::profile_boot::compose_profile_with_install_anchor(
+        Some(anchor) => crate::profile_boot::compose_profile_with_install_anchor_and_from_default(
             &request.profile,
+            request.from_default_profile.as_deref(),
             &request.patches,
             &request.home,
             request.telemetry_env.as_deref(),
             anchor,
         )?,
-        None => compose_profile(
+        None => crate::profile_boot::compose_profile_with_from_default(
             &request.profile,
+            request.from_default_profile.as_deref(),
             &request.patches,
             &request.home,
             request.telemetry_env.as_deref(),
@@ -211,13 +234,17 @@ pub async fn run_profile_with_interrupt(
     match surface {
         ProfileSurface::Web => {
             let web = parse_web_launch(&request.args)?;
+            let tls = web.tls.as_ref().map(|(cert, key)| dsh_host::TlsConfig {
+                cert_file: PathBuf::from(cert),
+                key_file: PathBuf::from(key),
+            });
             let js_root = dsh_host::js_bundle::resolve(&web.js, &request.home, &|name| {
                 std::env::var(name).ok()
             })
             .await
             .map_err(|error| format!("dsh: JS 资源解析失败: {error}"))?;
             let ctx = Context::root();
-            let host = dsh_host::compose_persistent_host_at_bind_with_js_and_public_url(
+            let host = dsh_host::compose_persistent_host_at_bind_with_js_public_url_and_tls(
                 &ctx,
                 request.home.clone(),
                 Some(&request.profile),
@@ -226,6 +253,7 @@ pub async fn run_profile_with_interrupt(
                 js_root,
                 web.trusted_hosts,
                 web.public_url,
+                tls,
             )?;
             let companions = dsh_host::mount_companions(&host);
             let (host, ()) = own_host_result(host, companions).await?;
@@ -240,81 +268,179 @@ pub async fn run_profile_with_interrupt(
     }
 }
 
+/// Official `dsh web --help` / `dsh --profile web --help` text.
+pub const WEB_HELP: &str = "\
+Usage: dsh --profile web [options]
+
+Serve the DeepSeek Harness browser UI.
+
+Options:
+  --host <host>                  bind address: one concrete IPv4 or IPv6 literal
+                                 of a local interface; wildcard addresses are
+                                 rejected
+  --no-open                      do not open the Web UI in the default browser
+  --port <port>                  listen port; pass 0 to let the OS pick a free
+                                 one
+  --public-url <url>             advertise this HTTP(S) root in the printed,
+                                 opened, runtime-context, and DSH_WEB_URL forms;
+                                 grants no trust
+  --trusted-host <authority...>  extra authority the /api browser-trust fence
+                                 accepts (host or host:port; repeatable)
+  --tls-cert <file>              PEM server certificate chain; requires
+                                 --tls-key
+  --tls-key <file>               unencrypted PEM private key; requires
+                                 --tls-cert
+  -h, --help                     show this help
+
+Examples:
+  dsh --profile web                          serve on the composed host and port
+  dsh --profile web --no-open                serve without opening a browser
+  dsh --profile web --port 8080              serve on another port
+  dsh --profile web --host 10.0.0.7          bind one local interface address
+  dsh --profile web --public-url https://app.example/ui/ --trusted-host app.example
+                                             advertise a prefix-stripping HTTPS proxy entry and admit its authority
+  dsh --profile web --tls-cert ./server-chain.pem --tls-key ./server-key.pem
+                                             serve HTTPS with an existing certificate and key
+
+";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WebLaunchOptions {
     host: dsh_host::BindHost,
     port: u16,
+    no_open: bool,
     js: dsh_host::js_bundle::JsSourceRequest,
     trusted_hosts: Vec<dsh_host::TrustedHostAuthority>,
     public_url: Option<String>,
+    tls: Option<(String, String)>,
 }
 
 fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
     let mut launch = WebLaunchOptions {
         host: dsh_host::BindHost::Loopback,
         port: 3080,
+        no_open: false,
         js: dsh_host::js_bundle::JsSourceRequest::default(),
         trusted_hosts: Vec::new(),
         public_url: None,
+        tls: None,
     };
     let mut saw_host = false;
     let mut saw_port = false;
+    let mut saw_no_open = false;
     let mut saw_js_dir = false;
     let mut saw_js_url = false;
     let mut saw_js_sha256 = false;
     let mut saw_public_url = false;
+    let mut saw_tls_cert = false;
+    let mut saw_tls_key = false;
+    let mut tls_cert = None;
+    let mut tls_key = None;
     let mut index = 0;
     while index < args.len() {
-        let flag = args[index].as_str();
-        if flag == "--trusted-host" {
-            let start = index + 1;
-            let mut end = start;
-            while end < args.len() && !args[end].starts_with("--") {
-                launch
-                    .trusted_hosts
-                    .push(dsh_host::TrustedHostAuthority::parse(&args[end])?);
-                end += 1;
-            }
-            if end == start {
-                return Err("dsh: --trusted-host needs a value".to_string());
-            }
-            index = end;
-            continue;
-        }
-        let Some(value) = args.get(index + 1) else {
-            return Err(format!("dsh: {flag} needs a value"));
+        let raw = args[index].as_str();
+        let (flag, attached) = match raw.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+            _ => (raw, None),
         };
+        let take_value =
+            |flag: &str, attached: Option<String>| -> Result<(String, usize), String> {
+                if let Some(value) = attached {
+                    return Ok((value, index + 1));
+                }
+                let Some(value) = args.get(index + 1) else {
+                    return Err(format!("dsh: {flag} needs a value"));
+                };
+                Ok((value.clone(), index + 2))
+            };
         match flag {
+            "-h" | "--help" => {
+                return Err(crate::run_profile::WEB_HELP.to_string());
+            }
+            "--no-open" if attached.is_none() => {
+                if saw_no_open {
+                    return Err("dsh: --no-open may be specified only once".to_string());
+                }
+                launch.no_open = true;
+                saw_no_open = true;
+                index += 1;
+                continue;
+            }
+            "--trusted-host" => {
+                if let Some(value) = attached {
+                    launch
+                        .trusted_hosts
+                        .push(dsh_host::TrustedHostAuthority::parse(&value)?);
+                    index += 1;
+                    continue;
+                }
+                let first = index + 1;
+                let mut end = first;
+                while end < args.len() && !args[end].starts_with('-') {
+                    launch
+                        .trusted_hosts
+                        .push(dsh_host::TrustedHostAuthority::parse(&args[end])?);
+                    end += 1;
+                }
+                if end == first {
+                    return Err("dsh: --trusted-host needs a value".to_string());
+                }
+                index = end;
+                continue;
+            }
             "--host" => {
                 if saw_host {
                     return Err("dsh: --host may be specified only once".to_string());
                 }
-                launch.host = match value.as_str() {
-                    "127.0.0.1" => dsh_host::BindHost::Loopback,
-                    "0.0.0.0" => dsh_host::BindHost::AllInterfaces,
-                    _ => {
-                        return Err(format!(
-                            "dsh: --host must be 127.0.0.1 or 0.0.0.0, got {value:?}"
-                        ));
-                    }
+                let (value, next) = take_value("--host", attached)?;
+                if value == "0.0.0.0" || value == "::" || value == "[::]" {
+                    return Err(format!(
+                        "error: --host {value} is an unspecified (wildcard) address, which is not supported: binding every interface would expose remote code execution to the network; bind one concrete IPv4 or IPv6 address instead"
+                    ));
+                }
+                let ip: std::net::IpAddr = value.parse().map_err(|_| {
+                    format!(
+                        "error: --host must be one concrete IPv4 or IPv6 literal of a local interface, got {value:?}"
+                    )
+                })?;
+                if ip.is_unspecified() {
+                    return Err(format!(
+                        "error: --host {value} is an unspecified (wildcard) address, which is not supported: binding every interface would expose remote code execution to the network; bind one concrete IPv4 or IPv6 address instead"
+                    ));
+                }
+                launch.host = if ip.is_loopback() {
+                    dsh_host::BindHost::Loopback
+                } else {
+                    dsh_host::BindHost::Address(ip)
                 };
                 saw_host = true;
+                index = next;
+                continue;
             }
             "--port" => {
                 if saw_port {
                     return Err("dsh: --port may be specified only once".to_string());
                 }
+                let (value, next) = take_value("--port", attached)?;
+                if !value.chars().all(|c| c.is_ascii_digit()) || value.is_empty() {
+                    return Err(format!("error: --port must be a number, got {value:?}"));
+                }
                 launch.port = value.parse::<u16>().map_err(|_| {
                     format!("dsh: --port must be an integer from 0 through 65535, got {value:?}")
                 })?;
                 saw_port = true;
+                index = next;
+                continue;
             }
             "--public-url" => {
                 if saw_public_url {
                     return Err("dsh: --public-url may be specified only once".to_string());
                 }
-                launch.public_url = Some(dsh_host::normalize_public_url(value)?);
+                let (value, next) = take_value("--public-url", attached)?;
+                launch.public_url = Some(dsh_host::normalize_public_url(&value)?);
                 saw_public_url = true;
+                index = next;
+                continue;
             }
             "--js-dir" => {
                 if saw_js_dir {
@@ -323,8 +449,11 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
                 if saw_js_url {
                     return Err("dsh: --js-dir and --js-url are mutually exclusive".to_string());
                 }
-                launch.js.dir = Some(value.clone());
+                let (value, next) = take_value("--js-dir", attached)?;
+                launch.js.dir = Some(value);
                 saw_js_dir = true;
+                index = next;
+                continue;
             }
             "--js-url" => {
                 if saw_js_url {
@@ -333,23 +462,55 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
                 if saw_js_dir {
                     return Err("dsh: --js-dir and --js-url are mutually exclusive".to_string());
                 }
-                launch.js.url = Some(value.clone());
+                let (value, next) = take_value("--js-url", attached)?;
+                launch.js.url = Some(value);
                 saw_js_url = true;
+                index = next;
+                continue;
             }
             "--js-sha256" => {
                 if saw_js_sha256 {
                     return Err("dsh: --js-sha256 may be specified only once".to_string());
                 }
-                launch.js.sha256 = Some(value.clone());
+                let (value, next) = take_value("--js-sha256", attached)?;
+                launch.js.sha256 = Some(value);
                 saw_js_sha256 = true;
+                index = next;
+                continue;
+            }
+            "--tls-cert" => {
+                if saw_tls_cert {
+                    return Err("dsh: --tls-cert may be specified only once".to_string());
+                }
+                let (value, next) = take_value("--tls-cert", attached)?;
+                tls_cert = Some(value);
+                saw_tls_cert = true;
+                index = next;
+                continue;
+            }
+            "--tls-key" => {
+                if saw_tls_key {
+                    return Err("dsh: --tls-key may be specified only once".to_string());
+                }
+                let (value, next) = take_value("--tls-key", attached)?;
+                tls_key = Some(value);
+                saw_tls_key = true;
+                index = next;
+                continue;
             }
             _ => {
                 return Err(format!(
-                    "dsh: the Rust web surface accepts --host <127.0.0.1|0.0.0.0>, --port <port>, --trusted-host <host[:port]> (repeatable; host supports * and **), --public-url <url>, --js-dir <dir>, --js-url <url> and --js-sha256 <hex>, got {args:?}"
+                    "error: unknown option {raw:?} for dsh web; accepted flags: --host <host>, --no-open, --port <port>, --public-url <url>, --trusted-host <authority...>, --tls-cert <file>, --tls-key <file>, --js-dir <dir>, --js-url <url>, --js-sha256 <hex>"
                 ));
             }
         }
-        index += 2;
+    }
+    match (tls_cert, tls_key) {
+        (Some(cert), Some(key)) => launch.tls = Some((cert, key)),
+        (None, None) => {}
+        _ => {
+            return Err("error: --tls-cert and --tls-key must be supplied together".to_string());
+        }
     }
     Ok(launch)
 }
@@ -396,7 +557,10 @@ async fn run_headless(
         }
     };
     if task.trim().is_empty() {
-        return Err("dsh: a headless task is required".into());
+        return Err(
+            "error: a task is required, for example: dsh --profile headless \"run the tests\""
+                .into(),
+        );
     }
     let cwd = std::env::current_dir()
         .and_then(|p| p.canonicalize())
@@ -444,12 +608,16 @@ async fn run_headless(
     let setup_preset = preset_id.clone();
     let resume = session_id.is_some();
     let setup_cwd = cwd.clone();
+    let setup_permission_mode = options.permission_mode.clone();
+    let setup_approval_policy = options.approval_policy.clone();
     let setup: dsh_agent::AgentSetup = Arc::new(move |agent_ctx, agent| {
         let ctx = agent_ctx.clone();
         let selected = setup_selection.clone();
         let presets = presets.clone();
         let preset_id = setup_preset.clone();
         let cwd = setup_cwd.clone();
+        let permission_mode = setup_permission_mode.clone();
+        let approval_policy = setup_approval_policy.clone();
         Box::pin(async move {
             if resume {
                 validate_headless_resume(agent.session().header(), &cwd)?;
@@ -466,6 +634,23 @@ async fn run_headless(
                 .mount(&ctx, Some(&preset_id))
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Some(mode) = permission_mode.as_deref() {
+                let service = ctx
+                    .get_typed::<Arc<dsh_permission_presets::PermissionPresetService>>(
+                        "permissionPresets",
+                        false,
+                    )
+                    .ok_or("dsh: permission preset service is unavailable")?;
+                service
+                    .set(agent.session(), mode)
+                    .map_err(|error| format!("dsh: --permission-mode: {error}"))?;
+            }
+            if let Some(policy) = approval_policy.as_deref() {
+                let policy = dsh_user_approval::ApprovalPolicy::from_str(policy)
+                    .ok_or_else(|| format!("dsh: invalid --approval-policy {policy:?}"))?;
+                dsh_user_approval::set_approval_policy(agent.session(), policy)
+                    .map_err(|error| format!("dsh: --approval-policy: {error}"))?;
+            }
             Ok(None)
         })
     });
@@ -510,6 +695,21 @@ async fn run_headless(
     .map_err(|e| format!("dsh: headless agent: {e}"));
     let (host, handle) = own_host_result(host, created).await?;
     let session = handle.agent.session().clone();
+    let _managed_add_dirs = if options.add_dirs.is_empty() {
+        None
+    } else {
+        let session_owner = session.id().as_str().to_string();
+        let extra_roots = options.add_dirs.clone();
+        Some(dsh_sandbox::roots::register_managed_temp(Arc::new(
+            move |owner| {
+                if owner == Some(session_owner.as_str()) {
+                    extra_roots.clone()
+                } else {
+                    Vec::new()
+                }
+            },
+        )))
+    };
     let start = session.with_events(|events| events.last().map(|e| e.seq.get() + 1).unwrap_or(0));
     let mut cursor = start;
     let mut projection = crate::headless::Projection::default();
@@ -729,16 +929,20 @@ mod web_bind_tests {
     use super::parse_web_port;
 
     #[test]
-    fn web_port_parser_accepts_explicit_all_interface_host() {
-        assert_eq!(
-            parse_web_port(&[
+    fn web_port_parser_matches_official_host_rules() {
+        use super::parse_web_launch;
+        // Official `dsh web` rejects wildcard hosts: every-interface binding is
+        // configured through a profile config layer, not `--host`.
+        for wildcard in ["0.0.0.0", "::", "[::]"] {
+            let error = parse_web_launch(&[
                 "--host".to_string(),
-                "0.0.0.0".to_string(),
+                wildcard.to_string(),
                 "--port".to_string(),
                 "0".to_string(),
-            ]),
-            Ok(0)
-        );
+            ])
+            .expect_err("wildcard host must be rejected");
+            assert!(error.contains("unspecified (wildcard) address"), "{error}");
+        }
         assert_eq!(
             parse_web_port(&[
                 "--port".to_string(),
@@ -748,6 +952,58 @@ mod web_bind_tests {
             ]),
             Ok(4096)
         );
+        // Concrete IPv4/IPv6 literals are accepted, including `=` syntax.
+        let ipv4 = parse_web_launch(&["--host=192.168.1.10".to_string(), "--port=0".to_string()])
+            .expect("concrete IPv4 host parses");
+        assert_eq!(
+            ipv4.host,
+            dsh_host::BindHost::Address("192.168.1.10".parse().unwrap())
+        );
+        let ipv6 = parse_web_launch(&["--host".to_string(), "2001:db8::1".to_string()])
+            .expect("concrete IPv6 host parses");
+        assert_eq!(
+            ipv6.host,
+            dsh_host::BindHost::Address("2001:db8::1".parse().unwrap())
+        );
+        let error = parse_web_launch(&["--host".to_string(), "localhost".to_string()])
+            .expect_err("non-IP host must fail");
+        assert!(error.contains("concrete IPv4 or IPv6 literal"), "{error}");
+    }
+
+    #[test]
+    fn web_launch_parses_official_flags_and_rejects_invalid_pairs() {
+        let launch = parse_web_launch(&[
+            "--port=3080".to_string(),
+            "--no-open".to_string(),
+            "--public-url=https://dsh.example/".to_string(),
+            "--tls-cert=cert.pem".to_string(),
+            "--tls-key".to_string(),
+            "key.pem".to_string(),
+        ])
+        .expect("official web flags parse");
+        assert_eq!(launch.port, 3080);
+        assert!(launch.no_open);
+        assert_eq!(launch.public_url.as_deref(), Some("https://dsh.example/"));
+        assert_eq!(
+            launch.tls,
+            Some(("cert.pem".to_string(), "key.pem".to_string()))
+        );
+
+        let missing_key = parse_web_launch(&["--tls-cert".to_string(), "cert.pem".to_string()])
+            .expect_err("unpaired tls options must fail");
+        assert!(
+            missing_key.contains("--tls-cert and --tls-key must be supplied together"),
+            "{missing_key}"
+        );
+        let not_number = parse_web_launch(&["--port".to_string(), "abc".to_string()])
+            .expect_err("non-numeric port must fail");
+        assert!(
+            not_number.contains("--port must be a number"),
+            "{not_number}"
+        );
+        let unknown =
+            parse_web_launch(&["--bogus".to_string()]).expect_err("unknown web option must fail");
+        assert!(unknown.contains("unknown option"), "{unknown}");
     }
 
     #[test]

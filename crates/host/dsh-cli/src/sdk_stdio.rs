@@ -16,12 +16,16 @@ struct SdkConfig {
 }
 
 pub async fn run() -> Result<(), String> {
+    run_for_profile("sdk").await
+}
+
+pub async fn run_for_profile(profile: &str) -> Result<(), String> {
     let ctx = cordis::Context::root();
     let home = dsh_host::resolve_dsh_home();
     let js_root = dsh_host::resolve_configured_js_root(&home)
         .await
         .map_err(|error| format!("resolve JS source: {error}"))?;
-    let spine = dsh_host::compose_persistent_host_with_js(&ctx, home, Some("sdk"), js_root)
+    let spine = dsh_host::compose_persistent_host_with_js(&ctx, home, Some(profile), js_root)
         .map_err(|error| format!("compose Host: {error}"))?;
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, String>>();
     std::thread::spawn(move || {
