@@ -17,3 +17,6 @@ __pycache__/
 # Local logs and temporary files
 *.log
 *.tmp
+
+# Local agent rules (auto-loaded by dsh agent-instructions, never commit)
+AGENTS.local.md
