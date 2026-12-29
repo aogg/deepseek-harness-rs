@@ -1,0 +1,22 @@
+# Runtime and local profile state
+.dsh-runtime/
+.dsh/tmp
+/.env
+
+# Rust build outputs
+target/
+target-*/
+
+# Generated release packages
+/dist/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local logs and temporary files
+*.log
+*.tmp
+
+# Local agent rules (auto-loaded by dsh agent-instructions, never commit)
+AGENTS.local.md

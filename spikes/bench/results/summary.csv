@@ -1,0 +1,33 @@
+metric,variant,field,value
+startup,empty,bootP50Ms,22.7
+startup,empty,bootMinMs,22.0
+startup,empty,bootMaxMs,65.4
+startup,500,bootP50Ms,64.4
+startup,500,bootMinMs,53.7
+startup,500,bootMaxMs,84.8
+startup,2000,bootP50Ms,158.1
+startup,2000,bootMinMs,146.7
+startup,2000,bootMaxMs,251.3
+list,500,coldP50Ms,58.65
+list,500,coldP95Ms,464.75
+list,500,warmP50Ms,59.6
+list,500,warmP95Ms,77.96
+list,2000,coldP50Ms,301.28
+list,2000,coldP95Ms,1230.54
+list,2000,warmP50Ms,275.15
+list,2000,warmP95Ms,351.1
+memory,list-500,rssStableKb,45164
+memory,list-500,rssAfterColdKb,54760
+memory,list-500,rssPeakKb,62788
+memory,list-2000,rssStableKb,67180
+memory,list-2000,rssAfterColdKb,81532
+memory,list-2000,rssPeakKb,106852
+pluginLoad,web-profile,bootMeanMs,34.0
+pluginLoad,web-profile,bootMs,"[56.5, 22.5, 22.9]"
+pluginLoad,web-profile,stdoutLineCounts,"[1, 1, 1]"
+modelOverhead,mock-sse,clientE2EMaxMs,105.2
+modelOverhead,mock-sse,clientE2EMinMs,38.0
+modelOverhead,mock-sse,clientE2EP50Ms,47.1
+modelOverhead,mock-sse,mockStreamMeanMs,0.2
+modelOverhead,mock-sse,mockStreamP50Ms,0.2
+modelOverhead,mock-sse,overheadMeanMs,58.9

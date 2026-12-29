@@ -1,0 +1,519 @@
+//! Package-private workspace entity: the single `Workspace`
+//! implementation. Rust port of
+//! `packages/workspace/workspace/src/entity.ts`. Holds a record snapshot
+//! swapped in place after each durable mutation; every write funnels
+//! through the private `mutate` so `updatedAt` stamping and
+//! invalid-account pruning happen exactly once.
+//!
+//! # Deviations
+//!
+//! - The TS unchanged sentinel is an `Error` thrown inside the domain
+//!   update closure; the Rust port panics with a dedicated payload
+//!   (`panic_any`) and `mutate` catches it around the update call (the
+//!   domain update closure has no error channel).
+//! - `updatedAt` stamps with `chrono` UTC ISO-8601 (millisecond precision,
+//!   matching `Date.toISOString`).
+
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
+
+use dsh_session::{SessionHeader, SessionId};
+
+use crate::paths::realpath_normalize;
+use crate::spec::{
+    WorkspaceEnvironmentRecord, WorkspaceRecord, WorkspaceResourceRecord, record_from_value,
+};
+use crate::types::WorkspaceId;
+
+/// An insertSessionBefore request named a session or anchor not on the
+/// account (TS `WorkspaceMoveInvalidError`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceMoveInvalidError {
+    pub message: String,
+}
+
+impl WorkspaceMoveInvalidError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for WorkspaceMoveInvalidError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for WorkspaceMoveInvalidError {}
+
+/// The registry-owned machinery an entity mutates through (TS
+/// `WorkspaceEntityHost`).
+pub trait WorkspaceEntityHost: Send + Sync {
+    /// Resolve the open `workspaces` table.
+    fn table(&self) -> Arc<dyn dsh_storage_domain::KvTable>;
+
+    /// Read a session's canonical directory from the registry's header
+    /// index.
+    fn session_path(&self, id: &SessionId) -> Option<String>;
+
+    /// Read one stored session header for attach validation.
+    fn read_session_header(
+        &self,
+        id: &SessionId,
+    ) -> BoxFuture<'static, Result<SessionHeader, String>>;
+
+    /// Publish a successfully validated canonical cwd to the projection
+    /// index.
+    fn remember_session_path(&self, id: &SessionId, path: &str);
+}
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// The single `Workspace` implementation; constructed only by the
+/// registry.
+pub struct WorkspaceEntity {
+    pub id: WorkspaceId,
+    record: Mutex<WorkspaceRecord>,
+    host: Arc<dyn WorkspaceEntityHost>,
+}
+
+impl WorkspaceEntity {
+    pub fn new(
+        host: Arc<dyn WorkspaceEntityHost>,
+        id: WorkspaceId,
+        record: WorkspaceRecord,
+    ) -> Self {
+        Self {
+            id,
+            record: Mutex::new(record),
+            host,
+        }
+    }
+
+    pub fn path(&self) -> String {
+        self.record.lock().path.clone()
+    }
+
+    pub fn title(&self) -> String {
+        self.record.lock().title.clone()
+    }
+
+    pub fn created_at(&self) -> String {
+        self.record.lock().created_at.clone()
+    }
+
+    /// Ordered workspace directories: the primary path first, then any
+    /// attached extra directories.
+    pub fn directories(&self) -> Vec<String> {
+        let record = self.record.lock();
+        let mut directories = vec![record.path.clone()];
+        for directory in &record.directories {
+            if !directory.is_empty() && !directories.contains(directory) {
+                directories.push(directory.clone());
+            }
+        }
+        directories
+    }
+
+    /// Deterministic identity for the default environment of a legacy record
+    /// that predates stored environments.
+    pub fn default_env_id(&self) -> String {
+        format!("env-{}", self.id)
+    }
+
+    /// Saved environments, hydrating the legacy single-environment shape on
+    /// the fly so old records project the official `environments` vocabulary.
+    pub fn environments(&self) -> Vec<WorkspaceEnvironmentRecord> {
+        let record = self.record.lock();
+        if !record.environments.is_empty() {
+            return record.environments.clone();
+        }
+        let mut resources = vec![WorkspaceResourceRecord {
+            kind: "dir".to_string(),
+            path: record.path.clone(),
+        }];
+        for directory in &record.directories {
+            if !directory.is_empty() && !resources.iter().any(|r| &r.path == directory) {
+                resources.push(WorkspaceResourceRecord {
+                    kind: "dir".to_string(),
+                    path: directory.clone(),
+                });
+            }
+        }
+        vec![WorkspaceEnvironmentRecord {
+            environment_id: format!("env-{}", self.id),
+            resources,
+            created_at: record.created_at.clone(),
+            updated_at: record.updated_at.clone(),
+        }]
+    }
+
+    /// The saved environment new sessions of this workspace start in.
+    pub fn default_environment_id(&self) -> String {
+        self.record
+            .lock()
+            .default_environment_id
+            .clone()
+            .unwrap_or_else(|| format!("env-{}", self.id))
+    }
+
+    /// Replace one saved environment's complete resource list. Directories are
+    /// canonicalized and every entry must resolve to an existing directory;
+    /// the first entry is the main directory (also the workspace `path`).
+    pub async fn update_environment(
+        &self,
+        environment_id: &str,
+        resources: &[(String, String)],
+    ) -> Result<(), String> {
+        if resources.is_empty() {
+            return Err("environment resources must include at least one directory".to_string());
+        }
+        let mut canonical: Vec<(String, String)> = Vec::new();
+        for (kind, raw) in resources {
+            if kind != "dir" {
+                return Err(format!("unsupported environment resource kind '{kind}'"));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = realpath_normalize(trimmed)
+                .await
+                .map_err(|error| format!("invalid environment directory '{trimmed}': {error}"))?;
+            if !tokio::fs::metadata(&normalized)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+            {
+                return Err(format!(
+                    "invalid environment directory '{trimmed}': path is not a directory"
+                ));
+            }
+            if canonical.iter().any(|(_, path)| path == &normalized) {
+                return Err(format!("duplicate environment directory '{trimmed}'"));
+            }
+            canonical.push((kind.clone(), normalized));
+        }
+        if canonical.is_empty() {
+            return Err("environment resources must include at least one directory".to_string());
+        }
+        let environment_id = environment_id.to_string();
+        let default_id = self.default_env_id();
+        self.mutate(move |record| {
+            let mut environments = if record.environments.is_empty() {
+                let mut hydrated = vec![WorkspaceResourceRecord {
+                    kind: "dir".to_string(),
+                    path: record.path.clone(),
+                }];
+                for directory in &record.directories {
+                    if !directory.is_empty()
+                        && !hydrated.iter().any(|r| &r.path == directory)
+                    {
+                        hydrated.push(WorkspaceResourceRecord {
+                            kind: "dir".to_string(),
+                            path: directory.clone(),
+                        });
+                    }
+                }
+                vec![WorkspaceEnvironmentRecord {
+                    environment_id: default_id.clone(),
+                    resources: hydrated,
+                    created_at: record.created_at.clone(),
+                    updated_at: record.updated_at.clone(),
+                }]
+            } else {
+                record.environments.clone()
+            };
+            let now = now_iso();
+            let Some(target) = environments
+                .iter_mut()
+                .find(|env| env.environment_id == environment_id)
+            else {
+                return Err(format!("workspace environment '{environment_id}' not found"));
+            };
+            target.resources = canonical
+                .iter()
+                .map(|(kind, path)| WorkspaceResourceRecord {
+                    kind: kind.clone(),
+                    path: path.clone(),
+                })
+                .collect();
+            target.updated_at = now.clone();
+            let mut next = record;
+            next.default_environment_id = Some(default_id.clone());
+            next.environments = environments;
+            if environment_id == default_id {
+                next.path = canonical[0].1.clone();
+                next.directories = canonical.iter().skip(1).map(|(_, p)| p.clone()).collect();
+            }
+            next.updated_at = now;
+            Ok(Some(next))
+        })
+        .await
+    }
+
+    /// Replace the attached workspace directories. The first entry must be
+    /// the workspace's own primary directory; every entry must be an existing
+    /// local directory and is stored canonically.
+    pub async fn set_directories(&self, directories: &[String]) -> Result<(), String> {
+        let main = self.record.lock().path.clone();
+        if directories.is_empty() {
+            return Err("workspace directories must include the workspace path".to_string());
+        }
+        let mut canonical: Vec<String> = Vec::new();
+        for raw in directories {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = realpath_normalize(trimmed).await.map_err(|error| {
+                format!("cannot attach workspace directory '{trimmed}': {error}")
+            })?;
+            if !tokio::fs::metadata(&normalized)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+            {
+                return Err(format!(
+                    "cannot attach workspace directory '{trimmed}': path is not a directory"
+                ));
+            }
+            if !canonical.contains(&normalized) {
+                canonical.push(normalized);
+            }
+        }
+        if canonical.first().map(String::as_str) != Some(main.as_str()) {
+            return Err(format!(
+                "workspace directories must start with the workspace path '{main}'"
+            ));
+        }
+        let resources: Vec<(String, String)> = canonical
+            .into_iter()
+            .map(|path| ("dir".to_string(), path))
+            .collect();
+        let environment_id = self.default_environment_id();
+        self.update_environment(&environment_id, &resources).await
+    }
+
+    pub fn updated_at(&self) -> String {
+        self.record.lock().updated_at.clone()
+    }
+
+    /// Header-validated sessions (the TS `sessionIds` getter).
+    pub fn session_ids(&self) -> Vec<SessionId> {
+        let record = self.record.lock();
+        record
+            .session_ids
+            .iter()
+            .filter(|id| self.host.session_path(id).as_deref() == Some(record.path.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// The raw durable account (unfiltered).
+    pub fn durable_session_ids(&self) -> Vec<SessionId> {
+        self.record.lock().session_ids.clone()
+    }
+
+    /// The full record snapshot.
+    pub fn record(&self) -> WorkspaceRecord {
+        self.record.lock().clone()
+    }
+
+    /// Replace the snapshot after a durable write.
+    pub fn set_record(&self, record: WorkspaceRecord) {
+        *self.record.lock() = record;
+    }
+
+    pub async fn set_title(&self, title: &str) -> Result<(), String> {
+        let title = title.to_string();
+        self.mutate(move |record| {
+            let mut next = record;
+            next.title = title.clone();
+            Ok(Some(next))
+        })
+        .await
+    }
+
+    pub async fn attach_session(&self, session_id: &SessionId) -> Result<(), String> {
+        // Validation is skipped when the settled snapshot already accounts
+        // the id.
+        if !self.record.lock().session_ids.contains(session_id) {
+            let header = self.host.read_session_header(session_id).await?;
+            let Some(header_cwd) = header.cwd.as_deref() else {
+                return Err(format!(
+                    "cannot attach session '{session_id}' to workspace '{}': \
+                     its stored header carries no cwd to validate against",
+                    self.record.lock().path
+                ));
+            };
+            let cwd = realpath_normalize(header_cwd).await.map_err(|error| {
+                format!(
+                    "cannot attach session '{session_id}' to workspace '{}': \
+                     its cwd '{header_cwd}' does not resolve, so it cannot be validated ({error})",
+                    self.record.lock().path
+                )
+            })?;
+            if !tokio::fs::metadata(&cwd)
+                .await
+                .is_ok_and(|meta| meta.is_dir())
+            {
+                return Err(format!(
+                    "cannot attach session '{session_id}' to workspace '{}': \
+                     its cwd '{header_cwd}' is not a directory",
+                    self.record.lock().path
+                ));
+            }
+            if cwd != self.record.lock().path {
+                return Err(format!(
+                    "cannot attach session '{session_id}' to workspace '{}': \
+                     its cwd resolves to '{cwd}'",
+                    self.record.lock().path
+                ));
+            }
+            self.host.remember_session_path(session_id, &cwd);
+        }
+        let session_id = session_id.clone();
+        self.mutate(move |record| {
+            if record.session_ids.contains(&session_id) {
+                Ok(None)
+            } else {
+                let mut next = record;
+                next.session_ids.insert(0, session_id.clone());
+                Ok(Some(next))
+            }
+        })
+        .await
+    }
+
+    pub async fn insert_session_before(
+        &self,
+        session_id: &SessionId,
+        before_session_id: Option<&SessionId>,
+    ) -> Result<(), String> {
+        let session_id = session_id.clone();
+        let before_session_id = before_session_id.cloned();
+        self.mutate(move |record| {
+            if !record.session_ids.contains(&session_id) {
+                return Err(format!(
+                    "cannot move session '{session_id}' in workspace '{}': the session is not accounted",
+                    record.path
+                ));
+            }
+            if let Some(anchor) = &before_session_id
+                && !record.session_ids.contains(anchor) {
+                    return Err(format!(
+                        "cannot move session '{session_id}' before '{anchor}' in workspace '{}': \
+                         the anchor session is not accounted",
+                        record.path
+                    ));
+                }
+            if before_session_id.as_ref() == Some(&session_id) {
+                return Ok(None);
+            }
+            let without: Vec<SessionId> = record
+                .session_ids
+                .iter()
+                .filter(|id| *id != &session_id)
+                .cloned()
+                .collect();
+            let at = match &before_session_id {
+                None => without.len(),
+                Some(anchor) => without
+                    .iter()
+                    .position(|id| id == anchor)
+                    .expect("anchor accounted above"),
+            };
+            let mut session_ids = without;
+            session_ids.insert(at, session_id.clone());
+            if session_ids == record.session_ids {
+                Ok(None)
+            } else {
+                let mut next = record;
+                next.session_ids = session_ids;
+                Ok(Some(next))
+            }
+        })
+        .await
+    }
+
+    pub async fn detach_session(&self, session_id: &SessionId) -> Result<(), String> {
+        let session_id = session_id.clone();
+        self.mutate(move |record| {
+            if !record.session_ids.contains(&session_id) {
+                return Ok(None);
+            }
+            let mut next = record;
+            next.session_ids.retain(|id| *id != session_id);
+            Ok(Some(next))
+        })
+        .await
+    }
+
+    pub async fn status(&self) -> Result<&'static str, String> {
+        let path = self.record.lock().path.clone();
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_dir() => Ok("ok"),
+            _ => Ok("missing-dir"),
+        }
+    }
+
+    /// The single write path (TS `mutate`): run `fn` on the domain write
+    /// chain, stamping `updatedAt` and pruning candidates that no longer
+    /// pass the id-plus-canonical-cwd membership check, then swap the
+    /// snapshot. `Ok(None)` is the TS "return `current` verbatim" signal:
+    /// the slot aborts without writing unless pruning demands one.
+    async fn mutate<F>(&self, f: F) -> Result<(), String>
+    where
+        F: Fn(WorkspaceRecord) -> Result<Option<WorkspaceRecord>, String> + Send + Sync + 'static,
+    {
+        let host = self.host.clone();
+        let id = self.id.clone();
+        let closure: Arc<dyn Fn(serde_json::Value) -> serde_json::Value + Send + Sync> =
+            Arc::new(move |current_value| {
+                let current =
+                    record_from_value(&current_value).expect("stored workspace record parses");
+                let changed = match f(current.clone()) {
+                    Ok(Some(changed)) => changed,
+                    Ok(None) => current.clone(),
+                    Err(error) => std::panic::panic_any(error),
+                };
+                let session_ids: Vec<SessionId> = changed
+                    .session_ids
+                    .iter()
+                    .filter(|session_id| {
+                        host.session_path(session_id).as_deref() == Some(changed.path.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if changed == current && session_ids.len() == current.session_ids.len() {
+                    return current_value;
+                }
+                let mut next = changed;
+                next.session_ids = session_ids;
+                next.updated_at = now_iso();
+                serde_json::to_value(next).expect("workspace record serializes")
+            });
+        let table = self.host.table();
+        let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+            table.update(&id, closure),
+        ))
+        .await;
+        match outcome {
+            Ok(Ok(value)) => {
+                let next = record_from_value(&value)?;
+                self.set_record(next);
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error),
+            Err(payload) => match payload.downcast::<String>() {
+                Ok(message) => Err(*message),
+                Err(payload) => std::panic::resume_unwind(payload),
+            },
+        }
+    }
+}

@@ -1,0 +1,79 @@
+{
+  "list": {
+    "2000": {
+      "coldP50Ms": 301.28,
+      "coldP95Ms": 1230.54,
+      "coldRuns": 3,
+      "itemsSeen": 2000,
+      "warmP50Ms": 275.15,
+      "warmP95Ms": 351.1,
+      "warmRuns": 21
+    },
+    "500": {
+      "coldP50Ms": 58.65,
+      "coldP95Ms": 464.75,
+      "coldRuns": 3,
+      "itemsSeen": 500,
+      "warmP50Ms": 59.6,
+      "warmP95Ms": 77.96,
+      "warmRuns": 21
+    }
+  },
+  "memory": {
+    "list-2000": {
+      "rssAfterColdKb": 81532,
+      "rssPeakKb": 106852,
+      "rssStableKb": 67180
+    },
+    "list-500": {
+      "rssAfterColdKb": 54760,
+      "rssPeakKb": 62788,
+      "rssStableKb": 45164
+    }
+  },
+  "modelOverhead": {
+    "clientE2EMaxMs": 105.2,
+    "clientE2EMinMs": 38.0,
+    "clientE2EP50Ms": 47.1,
+    "mockStreamMeanMs": 0.2,
+    "mockStreamP50Ms": 0.2,
+    "overheadMeanMs": 58.9
+  },
+  "pluginLoad": {
+    "bootMeanMs": 34.0,
+    "bootMs": [
+      56.5,
+      22.5,
+      22.9
+    ],
+    "note": "Plugin registration/composition runs inside the single boot path; the Rust port exposes no external hook to isolate it. Boot time is the upper-bound envelope; stdout carries no per-plugin timing lines.",
+    "stdoutLineCounts": [
+      1,
+      1,
+      1
+    ]
+  },
+  "startup": {
+    "2000": {
+      "bootMaxMs": 251.3,
+      "bootMeanMs": 180.3,
+      "bootMinMs": 146.7,
+      "bootP50Ms": 158.1,
+      "rssAfterReadyKbMax": 70584
+    },
+    "500": {
+      "bootMaxMs": 84.8,
+      "bootMeanMs": 64.5,
+      "bootMinMs": 53.7,
+      "bootP50Ms": 64.4,
+      "rssAfterReadyKbMax": 47464
+    },
+    "empty": {
+      "bootMaxMs": 65.4,
+      "bootMeanMs": 31.0,
+      "bootMinMs": 22.0,
+      "bootP50Ms": 22.7,
+      "rssAfterReadyKbMax": 39792
+    }
+  }
+}

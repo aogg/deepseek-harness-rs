@@ -1,0 +1,62 @@
+{
+  "expectedSessions": 500,
+  "home": ".dsh/tmp/bench-data/home-500",
+  "label": "500",
+  "raw": {
+    "bootMs": 388.5,
+    "coldMs": [
+      286.88,
+      58.63,
+      58.36,
+      60.32,
+      60.73
+    ],
+    "itemsSeen": 500,
+    "rssAfterColdKb": 54288,
+    "rssPeakKb": 59116,
+    "rssStableKb": [
+      46744,
+      46744,
+      46744
+    ],
+    "warmMs": [
+      74.02,
+      61.12,
+      76.91,
+      59.78,
+      56.3,
+      56.64,
+      52.75,
+      65.41,
+      56.95,
+      55.18,
+      57.8,
+      56.63,
+      55.89,
+      55.55,
+      55.67,
+      56.52,
+      56.75,
+      59.22,
+      57.16,
+      62.02
+    ]
+  },
+  "summary": {
+    "bootMs": 388.5,
+    "coldMaxMs": 286.88,
+    "coldMinMs": 58.36,
+    "coldP50Ms": 60.32,
+    "coldP95Ms": 286.88,
+    "coldRuns": 5,
+    "itemsSeen": 500,
+    "rssAfterColdKb": 54288,
+    "rssPeakKb": 59116,
+    "rssStableKb": 46744,
+    "warmMaxMs": 76.91,
+    "warmMinMs": 52.75,
+    "warmP50Ms": 56.75,
+    "warmP95Ms": 76.91,
+    "warmRuns": 20
+  }
+}

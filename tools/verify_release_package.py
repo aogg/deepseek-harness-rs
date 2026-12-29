@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import pathlib
+import re
+import subprocess
+import tarfile
+import tempfile
+import zipfile
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from native_sandbox_identity import IDENTITY_FILE, checkout_identity, source_identity, verify_record as verify_native_record
+from package_release import verify_remote_helper
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SAFE_RELEASE_COMPONENT = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$")
+
+
+def verify_windows_embedded_icon(binary: pathlib.Path, icon: pathlib.Path) -> None:
+    """Read PE resources without executing code or using the Explorer icon cache."""
+    import ctypes
+    import struct
+    from collections import Counter
+    from ctypes import wintypes
+
+    data = icon.read_bytes()
+    reserved, kind, count = struct.unpack_from("<HHH", data)
+    if reserved or kind != 1 or not 1 <= count <= 256:
+        raise ValueError(f"invalid standard icon: {icon}")
+    expected = Counter()
+    for index in range(count):
+        width, height, _, _, _, _, size, offset = struct.unpack_from("<BBBBHHII", data, 6 + index * 16)
+        if not size or offset + size > len(data):
+            raise ValueError("truncated standard icon frame")
+        expected[(width or 256, height or 256, hashlib.sha256(data[offset:offset + size]).digest())] += 1
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ssize_t)
+    kernel.LoadLibraryExW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE, wintypes.DWORD]
+    kernel.LoadLibraryExW.restype = wintypes.HMODULE
+    kernel.FreeLibrary.argtypes = [wintypes.HMODULE]
+    kernel.EnumResourceNamesW.argtypes = [wintypes.HMODULE, ctypes.c_void_p, callback_type, ctypes.c_ssize_t]
+    kernel.FindResourceW.argtypes = [wintypes.HMODULE, ctypes.c_void_p, ctypes.c_void_p]
+    kernel.FindResourceW.restype = wintypes.HANDLE
+    kernel.SizeofResource.argtypes = [wintypes.HMODULE, wintypes.HANDLE]
+    kernel.SizeofResource.restype = wintypes.DWORD
+    kernel.LoadResource.argtypes = [wintypes.HMODULE, wintypes.HANDLE]
+    kernel.LoadResource.restype = wintypes.HANDLE
+    kernel.LockResource.argtypes = [wintypes.HANDLE]
+    kernel.LockResource.restype = ctypes.c_void_p
+    module = kernel.LoadLibraryExW(str(binary.resolve()), None, 0x2 | 0x20)
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        def resource(name: int | str, resource_type: int) -> bytes:
+            identity = name if isinstance(name, int) else ctypes.cast(ctypes.c_wchar_p(name), ctypes.c_void_p)
+            found = kernel.FindResourceW(module, identity, resource_type)
+            if not found:
+                raise ValueError(f"missing icon resource in {binary.name}")
+            size = kernel.SizeofResource(module, found)
+            pointer = kernel.LockResource(kernel.LoadResource(module, found))
+            if not pointer or not size:
+                raise ValueError(f"empty icon resource in {binary.name}")
+            return ctypes.string_at(pointer, size)
+
+        names = []
+        callback = callback_type(lambda _module, _type, name, _param: names.append(name if name <= 65535 else ctypes.wstring_at(name)) or True)
+        kernel.EnumResourceNamesW(module, 14, callback, 0)
+        for name in names:
+            group = resource(name, 14)
+            _, group_kind, group_count = struct.unpack_from("<HHH", group)
+            if group_kind != 1 or group_count != count:
+                continue
+            actual = Counter()
+            for index in range(group_count):
+                width, height, _, _, _, _, _, image_id = struct.unpack_from("<BBBBHHIH", group, 6 + index * 14)
+                actual[(width or 256, height or 256, hashlib.sha256(resource(image_id, 3)).digest())] += 1
+            if actual == expected:
+                return
+        raise ValueError(f"{binary.name} does not embed every standard tray icon frame")
+    finally:
+        kernel.FreeLibrary(module)
+
+
+def validated_release_component(field: str, value: str) -> str:
+    if SAFE_RELEASE_COMPONENT.fullmatch(value) is None or value in {".", ".."}:
+        raise ValueError(f"invalid {field}: {value!r}")
+    return value
+
+
+def tree_files(root: pathlib.Path) -> dict[str, pathlib.Path]:
+    return {
+        path.relative_to(root).as_posix(): path
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def assert_same_tree(actual: pathlib.Path, expected: pathlib.Path) -> None:
+    actual_files = tree_files(actual)
+    expected_files = tree_files(expected)
+    if set(actual_files) != set(expected_files):
+        raise SystemExit(
+            "extracted archive differs from verified stage: "
+            f"missing={sorted(set(expected_files)-set(actual_files))[:20]}, "
+            f"extra={sorted(set(actual_files)-set(expected_files))[:20]}"
+        )
+    for name, expected_path in expected_files.items():
+        if actual_files[name].read_bytes() != expected_path.read_bytes():
+            raise SystemExit(f"extracted archive byte mismatch: {name}")
+
+
+def extract_portable_archive(archive: pathlib.Path, target: pathlib.Path) -> None:
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as package:
+            package.extractall(target)
+    else:
+        with tarfile.open(archive, "r:gz") as package:
+            package.extractall(target, filter="data")
+
+
+def read_archive_file(archive: pathlib.Path, name: str) -> bytes:
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as package:
+            return package.read(name)
+    with tarfile.open(archive, "r:gz") as package:
+        member = package.getmember(name)
+        handle = package.extractfile(member)
+        if handle is None:
+            raise SystemExit(f"unreadable archive member: {name}")
+        return handle.read()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--platform", choices=["windows", "linux", "macos"], required=True)
+    parser.add_argument("--arch", required=True)
+    parser.add_argument("--variant", choices=["core"], required=True)
+    parser.add_argument("--version", required=True)
+    args = parser.parse_args()
+    arch = validated_release_component("arch", args.arch)
+    version = validated_release_component("version", args.version)
+
+    suffix = f"deepseek-harness-rs-v{version}-{args.platform}-{arch}-{args.variant}"
+    archive = ROOT / "dist" / (
+        f"{suffix}-portable.zip" if args.platform == "windows" else f"{suffix}-portable.tar.gz"
+    )
+    if not archive.is_file():
+        raise SystemExit(f"missing release archive: {archive}")
+
+    file_bytes: dict[str, bytes] = {}
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as package:
+            names = set(package.namelist())
+            prefix = f"{suffix}/"
+            manifest_bytes = package.read(prefix + "PACKAGE.json")
+            if prefix + "settings.defaults.json" in names:
+                file_bytes[prefix + "settings.defaults.json"] = package.read(
+                    prefix + "settings.defaults.json"
+                )
+    else:
+        with tarfile.open(archive, "r:gz") as package:
+            members = {member.name: member for member in package.getmembers() if member.isfile()}
+            names = set(members)
+            prefix = f"{suffix}/"
+
+            def read_member(name: str) -> bytes:
+                handle = package.extractfile(members[name])
+                if handle is None:
+                    raise SystemExit(f"unreadable archive member: {name}")
+                return handle.read()
+
+            manifest_bytes = read_member(prefix + "PACKAGE.json")
+            if prefix + "settings.defaults.json" in names:
+                file_bytes[prefix + "settings.defaults.json"] = read_member(
+                    prefix + "settings.defaults.json"
+                )
+    manifest = json.loads(manifest_bytes)
+
+    executable_suffix = ".exe" if args.platform == "windows" else ""
+    launcher = prefix + f"dsh-launcher{executable_suffix}"
+    host = prefix + f"deepseek-harness-rs{executable_suffix}"
+    required = {
+        launcher,
+        host,
+        prefix + f"dsh-remote-helper{executable_suffix}",
+        prefix + "deepseek-black.ico",
+        prefix + "deepseek-black.png",
+        prefix + "PACKAGE.json",
+        prefix + "PLUGIN_SECURITY.md",
+        prefix + f"runtime/node/node{executable_suffix}",
+        prefix + "runtime/node/LICENSE",
+        prefix + "runtime/node/IDENTITY.json",
+        prefix + f"runtime/search/rg{executable_suffix}",
+        prefix + "runtime/search/COPYING",
+        prefix + "runtime/search/LICENSE-MIT",
+        prefix + "runtime/search/UNLICENSE",
+        prefix + "runtime/search/IDENTITY.json",
+        prefix + "web/dist/index.html",
+        prefix + "web/dist/plugins/manifest.json",
+        prefix + "runtime-js/runner.cjs",
+        prefix + "runtime-js/computer-js.cjs",
+        prefix + "runtime-js/acorn.cjs",
+        prefix + "runtime-js/browser-video.js",
+    }
+    if args.platform == "windows":
+        required.add(prefix + "dsh-desktop-controller.exe")
+        required.add(prefix + "dsh-uu-controller.exe")
+        required.add(prefix + "runtime/native-install-upgrade.cjs")
+        required.add(prefix + "native-sandbox/" + IDENTITY_FILE)
+        for helper in ("dsh-windows-native.exe", "dsh-command-runner.exe", "dsh-windows-sandbox-setup.exe"):
+            required.add(prefix + "native-sandbox/" + helper)
+    if any(name.startswith(prefix + "plugins/dsh-skin-center/") for name in names):
+        raise SystemExit("archive includes the retired skin-center distribution")
+    allowed_js_prefixes = (
+        prefix + "web/",
+        prefix + "plugins/",
+        prefix + "runtime-js/",
+        prefix + "installer/",
+        prefix + "runtime/native-install-upgrade.cjs",
+    )
+    stray_js = sorted(
+        name
+        for name in names
+        if name.endswith((".js", ".cjs", ".mjs")) and not name.startswith(allowed_js_prefixes)
+    )
+    if stray_js:
+        raise SystemExit(f"archive contains JS outside the staged JS asset root: {stray_js[:10]}")
+
+    missing = sorted(required - names)
+    if missing:
+        raise SystemExit(f"archive is missing required entries: {missing}")
+    remote_name = f"dsh-remote-helper{executable_suffix}"
+    remote_source = ROOT / "target/release" / remote_name
+    verify_remote_helper(remote_source)
+    if hashlib.sha256(read_archive_file(archive, prefix + remote_name)).digest() != hashlib.sha256(remote_source.read_bytes()).digest():
+        raise SystemExit("archive remote helper differs from the compiled release binary")
+    if args.platform == "windows":
+        native_identity = json.loads(read_archive_file(archive, prefix + "native-sandbox/" + IDENTITY_FILE))
+        revision, _, version = checkout_identity(ROOT)
+        verify_native_record(native_identity, source_identity(ROOT)["sha256"], revision, version,
+                             lambda name: hashlib.sha256(read_archive_file(archive, prefix + "native-sandbox/" + name)).hexdigest())
+    node_lock=json.loads((ROOT/'tools/node_runtime_lock.json').read_text(encoding='utf-8'))
+    from stage_search_runtime import ARCHIVES, VERSION
+    search_identity=json.loads(read_archive_file(archive,prefix+'runtime/search/IDENTITY.json'))
+    search_suffix,expected=ARCHIVES[(args.platform,args.arch)]
+    if search_identity.get('version')!=VERSION or search_identity.get('archive')!=f'ripgrep-{VERSION}-{search_suffix}' or search_identity.get('archiveSha256')!=expected:
+        raise SystemExit('ripgrep runtime identity differs from the pinned release')
+    if hashlib.sha256(read_archive_file(archive,prefix+f'runtime/search/rg{executable_suffix}')).hexdigest()!=search_identity.get('binarySha256'):
+        raise SystemExit('ripgrep runtime binary checksum mismatch')
+    node_identity=json.loads(read_archive_file(archive,prefix+'runtime/node/IDENTITY.json'))
+    if (node_identity.get('version')!=node_lock['version'] or node_lock['archives'].get(node_identity.get('archive'))!=node_identity.get('archiveSha256')):
+        raise SystemExit('Node runtime identity differs from the pinned release')
+    if hashlib.sha256(read_archive_file(archive,prefix+f'runtime/node/node{executable_suffix}')).hexdigest()!=node_identity.get('binarySha256'):
+        raise SystemExit('Node runtime binary checksum mismatch')
+    for icon_name in ("deepseek-black.ico", "deepseek-black.png"):
+        if read_archive_file(archive, prefix + icon_name) != (ROOT / "packaging/windows" / icon_name).read_bytes():
+            raise SystemExit(f"archive {icon_name} differs from the standard tray icon")
+
+    forbidden_launchers = {
+        prefix + "DshServiceManager.ps1",
+        prefix + "启动DeepSeek Harness-rs.cmd",
+        prefix + "deepseek-harness-rs-web",
+    }
+    leaked_launchers = sorted(forbidden_launchers & names)
+    if leaked_launchers:
+        raise SystemExit(f"archive leaks retired launcher assets: {leaked_launchers}")
+
+    skin_assets = [name for name in names if name.startswith(prefix + "web/dist/skins/")]
+    if skin_assets:
+        raise SystemExit(f"archive leaks retired skin assets: {skin_assets[:5]}")
+    if any(name.startswith(prefix + "deepseek-harness-rs-skin") for name in names):
+        raise SystemExit("archive includes a retired skin payload")
+    expected_manifest = {
+        "name": suffix,
+        "version": version,
+        "platform": args.platform,
+        "arch": arch,
+        "variant": args.variant,
+        "entry": f"dsh-launcher{executable_suffix}",
+        "host": f"deepseek-harness-rs{executable_suffix}",
+    }
+    if manifest != expected_manifest:
+        raise SystemExit(f"unexpected PACKAGE.json: {manifest}")
+    if manifest["variant"] != args.variant:
+        raise SystemExit("package manifest variant does not match the requested variant")
+    settings_entry = prefix + "settings.defaults.json"
+    forbidden_skin_paths = sorted(
+        name for name in names if "/skins/" in name or "/skin.json" in name
+    )
+    if forbidden_skin_paths:
+        raise SystemExit(
+            f"archive leaks retired skin assets: {forbidden_skin_paths[:5]}"
+        )
+    if settings_entry in names or prefix + "free-model-verification.json" in names:
+        raise SystemExit("core archive unexpectedly carries model-specific package defaults")
+    forbidden_names = sorted(
+        name
+        for name in names
+        if "/.hermes-tmp" in name or name.endswith(".tmp")
+    )
+    if forbidden_names:
+        raise SystemExit(f"archive leaks temporary files: {forbidden_names[:5]}")
+
+    staged_root = ROOT / "dist" / suffix
+    staged_host = staged_root / f"deepseek-harness-rs{executable_suffix}"
+    release_host = ROOT / "target" / "release" / f"dsh{executable_suffix}"
+    if not staged_host.is_file() or not release_host.is_file():
+        raise SystemExit("release host binary is missing from stage or target")
+    if hashlib.sha256(staged_host.read_bytes()).digest() != hashlib.sha256(release_host.read_bytes()).digest():
+        raise SystemExit("packaged host does not match target/release host")
+    archived_host = read_archive_file(archive, host)
+    if hashlib.sha256(archived_host).digest() != hashlib.sha256(release_host.read_bytes()).digest():
+        raise SystemExit("archive host does not match target/release host")
+    if args.platform == "windows":
+        for executable in (staged_host, staged_root / "dsh-launcher.exe"):
+            verify_windows_embedded_icon(executable, ROOT / "packaging/windows/deepseek-black.ico")
+        with tempfile.TemporaryDirectory() as temporary:
+            extracted_parent = pathlib.Path(temporary)
+            extract_portable_archive(archive, extracted_parent)
+            extracted_root = extracted_parent / suffix
+            if not extracted_root.is_dir():
+                raise SystemExit(f"archive root is missing: {extracted_root}")
+            assert_same_tree(extracted_root, staged_root)
+            extracted_host = extracted_root / f"deepseek-harness-rs{executable_suffix}"
+            version_output = subprocess.check_output(
+                [str(extracted_host), "--version"], text=True
+            ).strip()
+            if version_output.rsplit(" ", 1)[-1] != version:
+                raise SystemExit(f"packaged host version mismatch: {version_output}")
+
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    print(
+        json.dumps(
+            {"archive": str(archive), "bytes": archive.stat().st_size, "sha256": digest},
+            ensure_ascii=False,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

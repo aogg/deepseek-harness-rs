@@ -1,0 +1,15 @@
+[package]
+name = "dsh-typert-protocol"
+version = "0.1.0-rc.8"
+edition = "2024"
+license = "MIT"
+description = "Typert lookup provider registry: Rust port of the @deepseek-ai/dsh-typert-protocol subset the session store consumes"
+
+[dependencies]
+cordis = { path = "../../vendor/cordis" }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

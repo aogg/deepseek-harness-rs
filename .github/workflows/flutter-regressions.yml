@@ -1,0 +1,247 @@
+name: Flutter 回归诊断
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/flutter-regressions.yml
+      - tools/run_flutter_test_diagnostics.py
+      - tools/publish_flutter_golden_evidence.py
+      - crates/host/dsh-cli/src/web_stdio.rs
+      - crates/host/dsh-cli/src/web_readiness*.rs
+      - apps/desktop_flutter/lib/**
+      - apps/desktop_flutter/test/**
+      - apps/desktop_flutter/pubspec.*
+      - packages/dsh_client_dart/lib/**
+      - packages/dsh_client_dart/test/**
+      - packages/dsh_client_dart/pubspec.*
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  golden:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: windows
+            arch: x86_64
+          - os: macos-15-intel
+            platform: macos
+            arch: x86_64
+          - os: macos-14
+            platform: macos
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: matrix.platform == 'windows'
+        with: { toolchain: 1.97.1 }
+      - name: Windows 后台 Host 标准输出句柄回归
+        if: matrix.platform == 'windows'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          rustc --edition=2024 --test crates/host/dsh-cli/src/web_stdio.rs -o "$RUNNER_TEMP/dsh-web-stdio-tests.exe"
+          "$RUNNER_TEMP/dsh-web-stdio-tests.exe" --test-threads=1
+      - name: Windows 启动信息长路径与不覆盖发布回归
+        if: matrix.platform == 'windows'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          rustc --edition=2024 --test crates/host/dsh-cli/src/web_readiness_publish.rs -C link-arg=/MANIFEST:NO -o "$RUNNER_TEMP/dsh-web-readiness-tests.exe"
+          python tools/run_release_regression.py --log "$RUNNER_TEMP/web-readiness-regressions.log" -- "$RUNNER_TEMP/dsh-web-readiness-tests.exe" --test-threads=1 --nocapture
+      - name: 隔离并规范测试临时目录
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'dsh-tests'
+          root.mkdir(parents=True, exist_ok=True)
+          root = root.resolve(strict=True)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as stream:
+              for key in ('TEMP', 'TMP', 'TMPDIR', 'DSH_TEST_TEMP_DIR'):
+                  stream.write(f'{key}={root}\n')
+          PY
+          DSH_TEST_BASH="$BASH"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            DSH_TEST_BASH="$(cygpath -w "$BASH")"
+          fi
+          echo "DSH_TEST_BASH=$DSH_TEST_BASH" >> "$GITHUB_ENV"
+      - name: 固定测试 Node 运行时
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python tools/stage_node_runtime.py --stage "$RUNNER_TEMP/dsh-test-runtime" --platform '${{ matrix.platform }}' --arch '${{ matrix.arch }}' --cache "$RUNNER_TEMP/dsh-node-cache"
+          echo "$RUNNER_TEMP/dsh-test-runtime/runtime/node" >> "$GITHUB_PATH"
+      - name: 准备固定 Flutter SDK
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          SDK="$RUNNER_TEMP/flutter-sdk"
+          git init "$SDK"
+          git -C "$SDK" remote add origin https://github.com/flutter/flutter.git
+          git -C "$SDK" fetch --depth 1 origin refs/tags/3.47.5:refs/tags/3.47.5
+          test "$(git -C "$SDK" rev-parse '3.47.5^{commit}')" = 6a19cca56475dbfba1478ee68d7bd0c2ef891da1
+          git -C "$SDK" checkout --detach 3.47.5
+          python tools/prepare_flutter_sdk.py --sdk "$SDK" --backup-dir "$RUNNER_TEMP/flutter-sdk-backup"
+          echo "$SDK/bin" >> "$GITHUB_PATH"
+          echo "PUB_CACHE=$RUNNER_TEMP/flutter-pub-cache" >> "$GITHUB_ENV"
+      - name: 锁定客户端测试依赖
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          flutter config --no-analytics
+          flutter --version
+          (cd packages/dsh_client_dart && dart pub get --enforce-lockfile)
+          cd apps/desktop_flutter
+          flutter pub get --enforce-lockfile
+      - name: Windows 会话错误与侧栏交互回归
+        if: matrix.platform == 'windows'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          (cd packages/dsh_client_dart && python "$GITHUB_WORKSPACE/tools/run_release_regression.py" --log "$RUNNER_TEMP/dart-client-test.log" -- "$DSH_TEST_BASH" "$RUNNER_TEMP/flutter-sdk/bin/dart" test)
+          cd apps/desktop_flutter
+          python "$GITHUB_WORKSPACE/tools/run_release_regression.py" --log "$RUNNER_TEMP/flutter-desktop-regressions.log" -- python "$GITHUB_WORKSPACE/tools/run_flutter_test_diagnostics.py" -- "$DSH_TEST_BASH" "$RUNNER_TEMP/flutter-sdk/bin/flutter" test test/error_presentation_test.dart test/account_menu_test.dart test/typography_test.dart test/schedule_page_test.dart test/desktop_interaction_upgrade_test.dart test/workbench_error_recovery_test.dart test/tool_message_test.dart test/dynamic_host_startup_test.dart test/launcher_test.dart test/connection_draft_lifecycle_test.dart --machine
+      - name: 消息定位导航与实时追加回归
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          cd apps/desktop_flutter
+          python "$GITHUB_WORKSPACE/tools/run_release_regression.py" --log "$RUNNER_TEMP/flutter-message-rail-machine.log" -- python "$GITHUB_WORKSPACE/tools/run_flutter_test_diagnostics.py" -- "$DSH_TEST_BASH" "$RUNNER_TEMP/flutter-sdk/bin/flutter" test test/message_rail_test.dart --machine
+      - name: 四个严格图标金图与失败诊断
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          cd apps/desktop_flutter
+          python "$GITHUB_WORKSPACE/tools/run_release_regression.py" --log "$RUNNER_TEMP/flutter-golden-machine.log" -- python "$GITHUB_WORKSPACE/tools/run_flutter_test_diagnostics.py" -- "$DSH_TEST_BASH" "$RUNNER_TEMP/flutter-sdk/bin/flutter" test test/design_icon_golden_test.dart --machine
+      - name: 发布独立的合成图标差异证据
+        if: always()
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python tools/publish_flutter_golden_evidence.py --repo "$GITHUB_WORKSPACE" --platform '${{ matrix.platform }}' --arch '${{ matrix.arch }}' --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --source "$GITHUB_SHA" --publish
+      - name: 保存图标金图诊断日志
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flutter-golden-logs-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/flutter-golden-machine.log
+            ${{ runner.temp }}/dart-client-test.log
+            ${{ runner.temp }}/flutter-desktop-regressions.log
+            ${{ runner.temp }}/flutter-message-rail-machine.log
+            ${{ runner.temp }}/web-readiness-regressions.log
+          if-no-files-found: warn
+  build:
+    runs-on: macos-14
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: 隔离并规范测试临时目录
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'dsh-tests'
+          root.mkdir(parents=True, exist_ok=True)
+          root = root.resolve(strict=True)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as stream:
+              for key in ('TEMP', 'TMP', 'TMPDIR', 'DSH_TEST_TEMP_DIR'):
+                  stream.write(f'{key}={root}\n')
+          PY
+          DSH_TEST_BASH="$BASH"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            DSH_TEST_BASH="$(cygpath -w "$BASH")"
+          fi
+          echo "DSH_TEST_BASH=$DSH_TEST_BASH" >> "$GITHUB_ENV"
+      - name: 固定测试 Node 运行时
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          python tools/stage_node_runtime.py --stage "$RUNNER_TEMP/dsh-test-runtime" --platform macos --arch aarch64 --cache "$RUNNER_TEMP/dsh-node-cache"
+          echo "$RUNNER_TEMP/dsh-test-runtime/runtime/node" >> "$GITHUB_PATH"
+      - name: 准备固定 Flutter SDK
+        id: flutter_sdk
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          SDK="$RUNNER_TEMP/flutter-sdk"
+          git init "$SDK"
+          git -C "$SDK" remote add origin https://github.com/flutter/flutter.git
+          git -C "$SDK" fetch --depth 1 origin refs/tags/3.47.5:refs/tags/3.47.5
+          test "$(git -C "$SDK" rev-parse '3.47.5^{commit}')" = 6a19cca56475dbfba1478ee68d7bd0c2ef891da1
+          git -C "$SDK" checkout --detach 3.47.5
+          python tools/prepare_flutter_sdk.py --sdk "$SDK" --backup-dir "$RUNNER_TEMP/flutter-sdk-backup"
+          echo "$SDK/bin" >> "$GITHUB_PATH"
+          echo "PUB_CACHE=$RUNNER_TEMP/flutter-pub-cache" >> "$GITHUB_ENV"
+      - name: Flutter 运行配置
+        id: flutter_config
+        shell: bash
+        run: |
+          flutter config --no-analytics
+          flutter --version
+      - name: 锁定 Dart 客户端依赖
+        id: dart_pub
+        shell: bash
+        run: |
+          cd packages/dsh_client_dart
+          dart pub get --enforce-lockfile
+      - name: Dart 客户端测试
+        if: ${{ !cancelled() && steps.dart_pub.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          cd packages/dsh_client_dart
+          python "$GITHUB_WORKSPACE/tools/run_release_regression.py" --log "$RUNNER_TEMP/dart-client-test.log" -- "$DSH_TEST_BASH" "$RUNNER_TEMP/flutter-sdk/bin/dart" test
+      - name: 锁定 Flutter 客户端依赖
+        id: flutter_pub
+        if: ${{ !cancelled() && steps.flutter_config.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          cd apps/desktop_flutter
+          flutter pub get --enforce-lockfile
+      - name: Flutter 测试与失败用例诊断
+        if: ${{ !cancelled() && steps.flutter_pub.outcome == 'success' }}
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          cd apps/desktop_flutter
+          python "$GITHUB_WORKSPACE/tools/run_release_regression.py" --log "$RUNNER_TEMP/flutter-test-machine.log" -- python "$GITHUB_WORKSPACE/tools/run_flutter_test_diagnostics.py" -- "$DSH_TEST_BASH" "$RUNNER_TEMP/flutter-sdk/bin/flutter" test --machine
+      - name: Flutter 静态检查
+        if: ${{ !cancelled() && steps.flutter_pub.outcome == 'success' }}
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          cd apps/desktop_flutter
+          python "$GITHUB_WORKSPACE/tools/run_release_regression.py" --log "$RUNNER_TEMP/flutter-analyze.log" -- "$DSH_TEST_BASH" "$RUNNER_TEMP/flutter-sdk/bin/flutter" analyze
+      - name: macOS 正式客户端构建
+        if: ${{ !cancelled() && steps.flutter_pub.outcome == 'success' }}
+        timeout-minutes: 40
+        shell: bash
+        run: |
+          VERSION="$(python tools/verify_release_version.py --print-version)"
+          cd apps/desktop_flutter
+          python "$GITHUB_WORKSPACE/tools/run_release_regression.py" --log "$RUNNER_TEMP/flutter-build.log" -- "$DSH_TEST_BASH" "$RUNNER_TEMP/flutter-sdk/bin/flutter" build macos --release --build-name="${VERSION%%-*}" --build-number="$GITHUB_RUN_NUMBER"
+      - name: 保存 Flutter 诊断日志
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flutter-regression-logs-macos-aarch64
+          path: |
+            ${{ runner.temp }}/dart-client-test.log
+            ${{ runner.temp }}/flutter-test-machine.log
+            ${{ runner.temp }}/flutter-analyze.log
+            ${{ runner.temp }}/flutter-build.log
+          if-no-files-found: warn

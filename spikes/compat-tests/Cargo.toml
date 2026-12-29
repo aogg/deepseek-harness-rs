@@ -1,0 +1,25 @@
+[package]
+name = "compat-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Step-6 official-plugin-ecosystem compatibility tests for deepseek-harness-rs (fixtures: spikes/compat-tests/fixtures)"
+
+# Detached from the repo workspace: this crate only exercises the published
+# surfaces of dsh-app-boot (patch/profile composition + compatibility
+# preflight) exactly as a downstream consumer would.
+[workspace]
+
+[dependencies]
+dsh-app-boot = { path = "../../crates/boot/app-boot" }
+indexmap = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[[bin]]
+name = "patch_compose"
+path = "src/bin/patch_compose.rs"
+
+[[bin]]
+name = "precheck_dump"
+path = "src/bin/precheck_dump.rs"

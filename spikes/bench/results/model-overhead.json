@@ -1,0 +1,90 @@
+{
+  "home": ".dsh/tmp/bench-data/home-model",
+  "mockChunkDelayMs": 0.0,
+  "mockChunks": 8,
+  "mockRequests": [
+    {
+      "chunks": 8,
+      "doneMs": 1797747736347.6577,
+      "firstSseMs": 1797747736347.5837,
+      "receivedEpochMs": 1797747736347.4543,
+      "stream": true
+    },
+    {
+      "chunks": 8,
+      "doneMs": 1797747736348.368,
+      "firstSseMs": 1797747736348.3,
+      "receivedEpochMs": 1797747736348.1926,
+      "stream": true
+    },
+    {
+      "chunks": 8,
+      "doneMs": 1797747736455.5288,
+      "firstSseMs": 1797747736455.4639,
+      "receivedEpochMs": 1797747736455.342,
+      "stream": true
+    },
+    {
+      "chunks": 8,
+      "doneMs": 1797747736498.285,
+      "firstSseMs": 1797747736498.216,
+      "receivedEpochMs": 1797747736498.0945,
+      "stream": true
+    },
+    {
+      "chunks": 8,
+      "doneMs": 1797747736546.1287,
+      "firstSseMs": 1797747736546.0095,
+      "receivedEpochMs": 1797747736545.8962,
+      "stream": true
+    },
+    {
+      "chunks": 8,
+      "doneMs": 1797747736600.1155,
+      "firstSseMs": 1797747736599.9868,
+      "receivedEpochMs": 1797747736599.863,
+      "stream": true
+    }
+  ],
+  "runs": 5,
+  "samples": [
+    {
+      "answerPreview": "[{\"type\": \"text\", \"text\": \" chunk1 chunk",
+      "promptPostMs": 1.4,
+      "run": 1,
+      "totalMs": 38.0
+    },
+    {
+      "answerPreview": "[{\"type\": \"text\", \"text\": \" chunk1 chunk",
+      "promptPostMs": 22.0,
+      "run": 2,
+      "totalMs": 105.2
+    },
+    {
+      "answerPreview": "[{\"type\": \"text\", \"text\": \" chunk1 chunk",
+      "promptPostMs": 0.7,
+      "run": 3,
+      "totalMs": 38.2
+    },
+    {
+      "answerPreview": "[{\"type\": \"text\", \"text\": \" chunk1 chunk",
+      "promptPostMs": 0.7,
+      "run": 4,
+      "totalMs": 47.1
+    },
+    {
+      "answerPreview": "[{\"type\": \"text\", \"text\": \" chunk1 chunk",
+      "promptPostMs": 1.0,
+      "run": 5,
+      "totalMs": 67.3
+    }
+  ],
+  "summary": {
+    "clientE2EMaxMs": 105.2,
+    "clientE2EMinMs": 38.0,
+    "clientE2EP50Ms": 47.1,
+    "mockStreamMeanMs": 0.2,
+    "mockStreamP50Ms": 0.2,
+    "overheadMeanMs": 58.9
+  }
+}
