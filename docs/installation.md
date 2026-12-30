@@ -6,7 +6,7 @@
 
 | 仓库 | 职责 |
 |---|---|
-| [`deepseek-harness-rs`](https://github.com/aogg/deepseek-harness-rs)（本仓库） | Rust Host、`dsh` 命令行、`dsh-launcher` 启动器、Flutter 桌面客户端、原生沙箱 |
+| [`deepseek-harness-rs`](https://github.com/aogg/deepseek-harness-rs)（本仓库） | Rust Host、`dsh` 命令行、`dsh-launcher` 启动器、原生沙箱（Tauri 桌面壳在 `deepseek-harness-rs-js` 仓库） |
 | [`deepseek-harness-rs-js`](https://github.com/aogg/deepseek-harness-rs-js) | Web 前端（`web/`）、内置与运行时插件（`plugins/`）、JS 运行时内核（`runtime-js/`）、安装期迁移脚本（`installer/`） |
 
 - 使用官方安装包或便携包时，**不需要**单独安装 `deepseek-harness-rs-js`：打包脚本已把 JS 资产（`dist/web`，旧版为 `web/dist`；`plugins`、`runtime-js`、`installer`）放入包根目录，Host 会按“可执行文件邻接目录”默认规则直接加载。
@@ -30,30 +30,28 @@ Linux 说明：
 
 ## 2. 安装官方发行包
 
-发行物统一在 [Releases](https://github.com/qiu7824/deepseek-harness-rs/releases) 页面发布（历史发布线 `0.1.3-alpha.38`，当前修订 `v0.1.3-alpha.38-r14`）。每个平台提供 `core`（Web 核心版）便携包与安装包，另提供 Flutter 桌面版；各包均带 `SHA256SUMS-<platform>-<arch>.txt` 校验文件。
+发行物统一在 [Releases](https://github.com/qiu7824/deepseek-harness-rs/releases) 页面发布（历史发布线 `0.1.3-alpha.38`，当前修订 `v0.1.3-alpha.38-r14`）。每个平台提供 `core`（Web 核心版）便携包与安装包；桌面端（Tauri 壳）便携包由 `deepseek-harness-rs-js` 仓库的 `build-release.yml` 发布到其 `latest` Release；各包均带 `SHA256SUMS-<platform>-<arch>.txt` 校验文件。
 
-| 平台 | 安装包 | 便携包 | Flutter 桌面版 |
-|---|---|---|---|
-| Windows x86_64 | `…-windows-x86_64-core-setup.exe`（Inno Setup，当前用户权限安装） | `…-windows-x86_64-core-portable.zip` | `…-windows-x86_64-flutter-setup.exe` / `…-flutter-portable.zip` |
-| Linux x86_64 | `…-linux-x86_64-core.deb` | `…-linux-x86_64-core-portable.tar.gz` | `…-linux-x86_64-flutter-portable.tar.gz` |
-| macOS x86_64 / aarch64 | `…-macos-<arch>-core.pkg` | `…-macos-<arch>-core-portable.tar.gz` | `…-macos-<arch>-flutter-portable.tar.gz` |
+| 平台 | 安装包 | 便携包 |
+|---|---|---|
+| Windows x86_64 | `…-windows-x86_64-core-setup.exe`（Inno Setup，当前用户权限安装） | `…-windows-x86_64-core-portable.zip` |
+| Linux x86_64 | `…-linux-x86_64-core.deb` | `…-linux-x86_64-core-portable.tar.gz` |
+| macOS x86_64 / aarch64 | `…-macos-<arch>-core.pkg` | `…-macos-<arch>-core-portable.tar.gz` |
 
 > 预览版本号与修订号说明见 [README](../README.md) 及 [release/notes](../release/notes/v0.1.3-alpha.38.md)。
 
 ### 2.1 Windows
 
-- **安装版**：运行 `*-core-setup.exe` 或 `*-flutter-setup.exe`。默认安装到 `D:\Program Files (x86)\DeepSeek Harness-rs\<variant>`（`variant` 为 `core`），升级沿用原安装位置；默认目录不可用时会提示另选目录。安装器与启动器按系统 UI 语言自动显示简体中文或英文。
+- **安装版**：运行 `*-core-setup.exe`。默认安装到 `D:\Program Files (x86)\DeepSeek Harness-rs\<variant>`（`variant` 为 `core`），升级沿用原安装位置；默认目录不可用时会提示另选目录。安装器与启动器按系统 UI 语言自动显示简体中文或英文。
 - **便携版**：解压 `*-portable.zip`，保留整个目录结构（不要只拷贝单个 exe）。
 - 包内主要文件：
   - `deepseek-harness-rs.exe`：Rust Host 与 `dsh` 命令行（`dsh` 子命令在发行包中改名为 `deepseek-harness-rs`）；
   - `dsh-launcher.exe`：Web 核心版的原生启动器；
-  - Flutter 桌面包：`dsh_desktop.exe`、Flutter 运行库，以及 `host/` 子目录中的完整 Host；
   - `web/`、`plugins/`、`runtime-js/`、`installer/`：JS 资产；
   - `config/agent-presets/`、`runtime/`、`native-sandbox/`、`PACKAGE.json`、`docs/`。
 
 启动方式：
 
-- **Flutter 桌面版**：运行 `dsh_desktop.exe`。客户端会自管随附 Host（系统分配本机端口，核对实际就绪地址与进程身份），或连接已运行的本机服务；关闭桌面窗口会保留后台 Host 及其任务。
 - **Web 核心版**：运行 `dsh-launcher.exe`，由启动器启动/停止/重启 `deepseek-harness-rs web`，并打开网页、日志目录；也可以直接在当前目录执行 `deepseek-harness-rs.exe web`（见[命令行说明](cli.md)）。
 
 ### 2.2 Linux

@@ -9,7 +9,6 @@
 | `dsh`（发行包改名 `deepseek-harness-rs`） | `cargo build -p dsh-host-cli --bin dsh` | Host 与命令行主入口：`web` 启动 Web Host，`headless` 单任务问答，`acp` / `sdk*` 提供 stdio 自动化，`plugin` 管理插件，`history` 处理旧历史（Rust 扩展） |
 | `dsh-launcher` | `cargo build -p dsh-launcher --bin dsh-launcher` | 原生启动器（ZSUI 构建），管理本机 Host 进程、打开网页与日志目录 |
 | `dsh-remote-helper` | 发布流水线构建 | 工作区远程执行辅助进程，由 Host 按协议自动拉起，不作为日常命令使用 |
-| `dsh_desktop.exe` | Flutter 桌面客户端 | 自管随附 Host 或连接已运行的 Host，见[安装指南](installation.md#2-安装官方发行包) |
 
 开发构建产物在 `target/release/`，下文统一写作 `dsh`，发行包中请替换为 `deepseek-harness-rs`（Windows 加 `.exe`）。
 

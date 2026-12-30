@@ -8,7 +8,7 @@ DeepSeek Harness Rust is a Rust migration of the DeepSeek Harness Host. It serve
 
 Current release line: [`0.1.3-alpha.38-r14`](https://github.com/qiu7824/deepseek-harness-rs/releases/tag/v0.1.3-alpha.38-r14); published, downloaded in full and independently audited. This revision includes Windows installed-startup fixes and retains deadline classification, preset-disposal ownership and controlled-clock regressions. See the [alpha.38 release notes](release/notes/v0.1.3-alpha.38.md). r14 comes from source `64a13e25`; check `--build-info` and the packaged build manifests to confirm identity.
 
-See the [v0.1.7-rc.2 evaluation](docs/upstream-v0.1.7-rc.2-evaluation.zh.md) and [development plan](docs/plans/更新计划.md) for cross-version adaptation and remaining work; the [dsh-v0.2.1-alpha.1 source evaluation](docs/upstream-dsh-v0.2.1-alpha.1-evaluation.zh.md) records coverage, protocol differences and adaptation plans. The [reliability review](docs/hermes-agent-reliability-review-20260928.zh.md) records verification scope for file isolation, execution receipts, manually managed skill versions and message recovery; desktop verification scope is tracked in the [platform matrix](docs/desktop-platforms.zh.md) and [experience upgrade review](docs/desktop-fidelity/flutter-upgrade-2026-09-29.md).
+See the [v0.1.7-rc.2 evaluation](docs/upstream-v0.1.7-rc.2-evaluation.zh.md) and [development plan](docs/plans/更新计划.md) for cross-version adaptation and remaining work; the [dsh-v0.2.1-alpha.1 source evaluation](docs/upstream-dsh-v0.2.1-alpha.1-evaluation.zh.md) records coverage, protocol differences and adaptation plans. The [reliability review](docs/hermes-agent-reliability-review-20260928.zh.md) records verification scope for file isolation, execution receipts, manually managed skill versions and message recovery.
 
 ## Documentation
 
@@ -26,17 +26,17 @@ See the [v0.1.7-rc.2 evaluation](docs/upstream-v0.1.7-rc.2-evaluation.zh.md) and
 
 Since `0.1.3-alpha.38` the frontend and backend are split into two repositories:
 
-- **deepseek-harness-rs (this repository)**: Rust Host, `dsh` CLI, `dsh-launcher`, the Flutter desktop client and the native sandbox. The primary installation, configuration and CLI documentation lives under `docs/` here.
+- **deepseek-harness-rs (this repository)**: Rust Host, `dsh` CLI, `dsh-launcher` and the native sandbox (the Tauri desktop shell lives in `desktop_tauri/` of the `deepseek-harness-rs-js` repository). The primary installation, configuration and CLI documentation lives under `docs/` here.
 - **[deepseek-harness-rs-js](https://github.com/aogg/deepseek-harness-rs-js)**: standalone Web frontend (`web/`), bundled/runtime plugins (`plugins/`), JS runtime kernels (`runtime-js/`) and the installer migration script (`installer/`). That repository's own documentation mostly references these guides and only adds its build/bundle specifics.
 
 The Rust Host consumes JS assets only through the `JS_ROOT` directory convention (`web/dist/index.html`, `web/dist/plugins/manifest.json`, `plugins/<pkg>/`, `runtime-js/`), without changing `@deepseek-ai/*` package names or plugin ids. JS sources are resolved from CLI (`--js-dir` / `--js-url` / `--js-sha256`), environment (`DSH_JS_DIR` / `DSH_JS_URL` / `DSH_JS_SHA256`), `jsBundle` in `$DSH_HOME/settings.json`, or the executable-adjacent directory. See [installation guide §4](docs/installation.md#4-js-资产独立仓库-deepseek-harness-rs-js) and [configuration](docs/configuration.md#32-宿主启动配置手动编辑时最常用).
 
 ## Install and start
 
-Official releases provide the **Web core (`core`)** package and the **Flutter desktop client**, sharing the Rust Host and HTTP/WebSocket protocol; every platform ships installers and portable packages, and the Flutter source lives in [`apps/desktop_flutter`](apps/desktop_flutter). Release packages already bundle the Rust Host, `config/agent-presets`, Node and ripgrep runtimes, and the Web frontend and bundled plugins from `deepseek-harness-rs-js`; users of official packages do not need to install the JS repository separately.
+Official releases provide the **Web core (`core`)** package with installers and portable archives for every platform; the desktop app (Tauri shell) lives in `desktop_tauri/` of the `deepseek-harness-rs-js` repository and is built by its manually triggered `build-release.yml`, which publishes portable packages to that repository's `latest` Release. Release packages already bundle the Rust Host, `config/agent-presets`, Node and ripgrep runtimes, and the Web frontend and bundled plugins from `deepseek-harness-rs-js`; users of official packages do not need to install the JS repository separately.
 
 - Downloads: use **Assets** on the [Releases](https://github.com/qiu7824/deepseek-harness-rs/releases) page (current [v0.1.3-alpha.38-r14](https://github.com/qiu7824/deepseek-harness-rs/releases/tag/v0.1.3-alpha.38-r14)) for platform installers, portable packages and `SHA256SUMS-*.txt`.
-- New Windows installations default to `D:\Program Files (x86)\DeepSeek Harness-rs\<variant>`; upgrades retain the previous directory. Run `dsh-launcher.exe` for the Web core package, or `dsh_desktop.exe` for the Flutter desktop package; closing the desktop window keeps the background Host and its tasks running.
+- New Windows installations default to `D:\Program Files (x86)\DeepSeek Harness-rs\<variant>`; upgrades retain the previous directory. Run `dsh-launcher.exe` for the Web core package.
 - Linux confined shells and native terminals require `bubblewrap` (declared by the DEB). AppArmor notes for Ubuntu user-namespace restrictions, macOS install locations, building from source and troubleshooting are all in the [installation guide](docs/installation.md).
 
 ## Data and configuration
@@ -56,7 +56,7 @@ All `dsh` / `deepseek-harness-rs` subcommands and options, `dsh-launcher` flags,
 
 ## Recent changes (0.1.3-alpha.38)
 
-- **Flutter desktop experience**: consistent light/dark themes, text scaling and semantic icons; command search, focus navigation and configurable shortcuts. Workspace drafts and history reading positions persist, and hidden previews release resources.
+
 - **Desktop interaction fixes**: fix the window-close crash and save drafts before closing while the background Host and tasks continue. Settled replies show an artifact card with inline previews and file actions.
 - **Managed Host startup**: the operating system assigns local ports, and clients verify the actual readiness address and process identity. Reuse records follow data-directory migrations, and background logs persist.
 - **Model protocol compatibility**: compatible tool input schemas prevent Devin / Claude from rejecting root-level composition; local argument validation still uses the original tool rules.

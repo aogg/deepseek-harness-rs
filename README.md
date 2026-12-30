@@ -8,7 +8,7 @@ DeepSeek Harness Rust 是 DeepSeek Harness Host 的 Rust 迁移实现。它使�
 
 当前发布线：[`0.1.3-alpha.38-r14`](https://github.com/qiu7824/deepseek-harness-rs/releases/tag/v0.1.3-alpha.38-r14)；已公开发布，并完成实际下载核验及独立复核。本修订包含 Windows 安装版启动修复，并保留期限分类、预设释放归属及受控时钟回归。完整变更见 [alpha.38 发布说明](release/notes/v0.1.3-alpha.38.md)；r14 来源提交为 `64a13e25`，可通过 `--build-info` 和包内构建清单核对。
 
-跨版本适配与未完成项见 [v0.1.7-rc.2 评估](docs/upstream-v0.1.7-rc.2-evaluation.zh.md)及[更新计划](docs/plans/更新计划.md)；官方 [dsh-v0.2.1-alpha.1 源码评估](docs/upstream-dsh-v0.2.1-alpha.1-evaluation.zh.md)记录能力覆盖、协议差异及后续适配计划。文件隔离、执行回执、手动技能版本与消息恢复的验证范围见[可靠性对照记录](docs/hermes-agent-reliability-review-20260928.zh.md)；桌面实际验证范围见[平台矩阵](docs/desktop-platforms.zh.md)与[体验升级记录](docs/desktop-fidelity/flutter-upgrade-2026-09-29.md)。
+跨版本适配与未完成项见 [v0.1.7-rc.2 评估](docs/upstream-v0.1.7-rc.2-evaluation.zh.md)及[更新计划](docs/plans/更新计划.md)；官方 [dsh-v0.2.1-alpha.1 源码评估](docs/upstream-dsh-v0.2.1-alpha.1-evaluation.zh.md)记录能力覆盖、协议差异及后续适配计划。文件隔离、执行回执、手动技能版本与消息恢复的验证范围见[可靠性对照记录](docs/hermes-agent-reliability-review-20260928.zh.md)。
 
 ## 文档导航
 
@@ -26,17 +26,17 @@ DeepSeek Harness Rust 是 DeepSeek Harness Host 的 Rust 迁移实现。它使�
 
 自 `0.1.3-alpha.38` 起前后端分离为两个仓库：
 
-- **deepseek-harness-rs（本仓库）**：Rust Host、`dsh` 命令行、`dsh-launcher` 启动器、Flutter 桌面客户端与原生沙箱。安装、配置与命令行的主文档都在本仓库的 `docs/` 下。
+- **deepseek-harness-rs（本仓库）**：Rust Host、`dsh` 命令行、`dsh-launcher` 启动器与原生沙箱（Tauri 桌面壳在 `deepseek-harness-rs-js` 仓库的 `desktop_tauri/`）。安装、配置与命令行的主文档都在本仓库的 `docs/` 下。
 - **[deepseek-harness-rs-js](https://github.com/aogg/deepseek-harness-rs-js)**：独立维护 Web 前端（`web/`）、运行时与内置插件（`plugins/`）、JS 运行时内核（`runtime-js/`）和安装期迁移脚本（`installer/`）。该仓库的安装、配置、命令行文档以引用本仓库说明为主，并补充自身构建/打包内容。
 
 Rust Host 只按 `JS_ROOT` 目录约定读取 `dist/web/index.html`、`dist/web/plugins/manifest.json`（旧布局 `web/dist/...` 仍兼容）、`plugins/<pkg>/` 与 `runtime-js/`，不改 `@deepseek-ai/*` 包名与插件 id，官方插件零改迁移。JS 来源支持命令行（`--js-dir` / `--js-url` / `--js-sha256`）、环境变量（`DSH_JS_DIR` / `DSH_JS_URL` / `DSH_JS_SHA256`）、`$DSH_HOME/settings.json` 的 `jsBundle` 以及可执行文件邻接目录，完整优先级与校验规则见[安装指南](docs/installation.md#4-js-资产独立仓库-deepseek-harness-rs-js)与[配置说明](docs/configuration.md#32-宿主启动配置手动编辑时最常用)。
 
 ## 安装与启动
 
-官方发行包含 **Web 核心版（core）** 与 **Flutter 桌面客户端**，共用 Rust Host 及 HTTP/WebSocket 协议；每个平台提供安装包与便携包，Flutter 源码位于 [`apps/desktop_flutter`](apps/desktop_flutter)。发行包已内置 Rust Host、`config/agent-presets`、Node 与 ripgrep 运行时以及来自 `deepseek-harness-rs-js` 的 Web 前端与内置插件，使用官方包无需单独安装 JS 仓库。
+官方发行包含 **Web 核心版（core）**，每个平台提供安装包与便携包；桌面端（Tauri 壳）在 `deepseek-harness-rs-js` 仓库的 `desktop_tauri/` 维护，由该仓库手动触发的 `build-release.yml` 构建便携包并发布到该仓库的 `latest` Release。发行包已内置 Rust Host、`config/agent-presets`、Node 与 ripgrep 运行时以及来自 `deepseek-harness-rs-js` 的 Web 前端与内置插件，使用官方包无需单独安装 JS 仓库。
 
 - 下载：到 [Releases](https://github.com/qiu7824/deepseek-harness-rs/releases)（当前 [v0.1.3-alpha.38-r14](https://github.com/qiu7824/deepseek-harness-rs/releases/tag/v0.1.3-alpha.38-r14)）的 **Assets** 获取各平台安装包、便携包与 `SHA256SUMS-*.txt`。
-- Windows 全新安装默认位于 `D:\Program Files (x86)\DeepSeek Harness-rs\<variant>`，升级沿用原位置。Web 核心版运行 `dsh-launcher.exe`；Flutter 桌面版运行 `dsh_desktop.exe`，关闭窗口后后台服务与任务继续运行。
+- Windows 全新安装默认位于 `D:\Program Files (x86)\DeepSeek Harness-rs\<variant>`，升级沿用原位置。Web 核心版运行 `dsh-launcher.exe`。
 - Linux 受限 Shell 与原生终端依赖 `bubblewrap`（DEB 已声明依赖）；Ubuntu 启用用户命名空间限制时的 AppArmor 说明、macOS 安装位置、源码构建、完整门禁与常见问题统一见[安装指南](docs/installation.md)。
 
 ## 数据目录与配置
@@ -56,7 +56,6 @@ Rust Host 只按 `JS_ROOT` 目录约定读取 `dist/web/index.html`、`dist/web/
 
 ## 近期变化（0.1.3-alpha.38）
 
-- **Flutter 桌面体验**：统一深浅主题、文字缩放与语义图标，增加命令搜索、焦点和快捷键配置；保留工作区草稿、历史阅读位置，隐藏预览按需回收。模型与思考等级共用紧凑入口，分层菜单即时显示缓存并保留最后一次切换意图。
 - **桌面交互修复**：修复关闭窗口崩溃，关闭前保存草稿，后台 Host 与任务继续运行；账号入口、插件主页面和侧栏菜单重新整理。回合结束后在回复下方显示产物卡，可直接预览和操作文件。
 - **自管 Host 启动**：系统分配本机端口，客户端核对实际就绪地址和进程身份；数据目录迁移后更新复用记录，后台日志持续保存。首次设置或启动 Host 保留尚未归属 Host 的草稿，目标已有草稿优先；手动切换连接不会被较慢的旧启动操作覆盖。
 - **模型协议兼容**：Devin / Claude 请求使用兼容的工具输入结构，修复根级组合结构被拒绝的问题；本地继续按原始工具规则校验参数，Devin 错误保留实际协议错误码。
