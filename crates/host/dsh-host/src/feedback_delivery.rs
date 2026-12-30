@@ -42,6 +42,16 @@ pub(super) fn validate_config(value: &Value) -> Result<(), String> {
     configured["enabled"] = json!(true);
     destination(&configured).map(|_| ())
 }
+/// The `enabled` flag is the feedback-delivery plugin switch. It gates every
+/// delivery route, not just the remote endpoint, so disabling the plugin keeps
+/// message feedback local without preparing submission packets.
+fn ensure_plugin_enabled(config: &Value) -> Result<(), String> {
+    if config["enabled"] == true {
+        Ok(())
+    } else {
+        Err("反馈投递插件已停用".to_string())
+    }
+}
 fn destination(config: &Value) -> Result<Option<Destination>, String> {
     if config["enabled"] != true {
         return Ok(None);
@@ -297,6 +307,7 @@ async fn operation(
         .get(&dsh_settings::SettingsNamespace::new("feedback-delivery"))
         .and_then(|data| data.to_json())
         .unwrap_or_else(|| json!({}));
+    ensure_plugin_enabled(&config)?;
     let target = destination(&config)?;
     tokio::fs::create_dir_all(root)
         .await
@@ -450,6 +461,23 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+    #[test]
+    fn plugin_switch_gates_delivery_even_when_an_endpoint_is_configured() {
+        let disabled = json!({"enabled": false, "endpoint": "https://example.invalid/feedback"});
+        assert_eq!(
+            ensure_plugin_enabled(&disabled).unwrap_err(),
+            "反馈投递插件已停用"
+        );
+        assert!(destination(&disabled).unwrap().is_none());
+        assert!(
+            destination(&json!({"endpoint": "https://example.invalid/feedback"}))
+                .unwrap()
+                .is_none()
+        );
+        let enabled = json!({"enabled": true, "endpoint": "https://example.invalid/feedback"});
+        assert!(ensure_plugin_enabled(&enabled).is_ok());
+        assert!(destination(&enabled).unwrap().is_some());
     }
     #[test]
     fn captured_prefix_contains_only_reviewable_conversation_text() {

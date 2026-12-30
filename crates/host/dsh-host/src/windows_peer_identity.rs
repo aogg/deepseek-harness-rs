@@ -225,6 +225,8 @@ mod tests {
             Config {
                 host: Host::Loopback,
                 port: 0,
+                tls: None,
+                websocket_compression: dsh_host_webserver::WebsocketCompression::None,
             },
             Some(filter().unwrap()),
         )
