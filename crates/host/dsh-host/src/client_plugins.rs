@@ -105,6 +105,37 @@ fn bundled_tree_matches(source: &Path, destination: &Path) -> bool {
     source_names == destination_names
 }
 
+/// Default-enabled roster for official packages staged under `JS_ROOT/plugins`.
+///
+/// `JS_ROOT/plugins/official-plugins.json` is produced by the JS asset repo
+/// (`tools/stage_official_plugins.py`) from the official `base` + `web-app`
+/// bundle patches: every staged official package is bundled by default, but
+/// only the ones listed as `defaultEnabled: true` take part in the initial
+/// graph — the rest are built in and can be switched on from the plugin page.
+fn official_default_enabled(bundled_root: &Path) -> std::collections::HashMap<String, bool> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(raw) = std::fs::read(bundled_root.join("official-plugins.json")) else {
+        return map;
+    };
+    let Ok(doc) = serde_json::from_slice::<Value>(&raw) else {
+        return map;
+    };
+    let Some(entries) = doc.get("entries").and_then(Value::as_array) else {
+        return map;
+    };
+    for row in entries {
+        let Some(name) = row.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let default_enabled = row
+            .get("defaultEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        map.insert(name.to_owned(), default_enabled);
+    }
+    map
+}
+
 pub fn materialize_bundled(profile: &Path, bundled_root: &Path) -> Result<(), String> {
     remove_retired_bundled(profile)?;
     let profile = Profile::open(profile)?;
@@ -113,6 +144,7 @@ pub fn materialize_bundled(profile: &Path, bundled_root: &Path) -> Result<(), St
         return profile.checkpoint();
     }
     let root = bundled_root;
+    let official = official_default_enabled(root);
     for entry in std::fs::read_dir(root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -149,8 +181,12 @@ pub fn materialize_bundled(profile: &Path, bundled_root: &Path) -> Result<(), St
             .entry(name)
             .or_insert_with(|| json!("bundled"));
         if !has_bundled_entry(&next.entries, name) {
+            let disabled = match official.get(name) {
+                Some(default_enabled) => !*default_enabled,
+                None => matches!(name, "dsh-auto-review" | "dsh-time-context" | "dsh-schedule"),
+            };
             next.entries
-                .push(json!({"id":name,"name":name,"disabled":matches!(name,"dsh-auto-review"|"dsh-time-context"|"dsh-schedule")}));
+                .push(json!({"id":name,"name":name,"disabled":disabled}));
         }
         if refresh || next.manifest != documents.manifest || next.entries != documents.entries {
             let source = entry.path();
@@ -570,5 +606,59 @@ mod tests {
             b"new"
         );
         std::fs::remove_dir_all(profile).expect("remove fixture");
+    }
+
+    /// Given(前提条件): JS_ROOT/plugins 里有官方包（official-plugins.json 标 1 个默认启用、1 个默认不启用）与 1 个 rs 自有插件；
+    /// When(触发动作): 宿主启动调用 materialize_bundled；
+    /// Then(预期结果): 官方默认启用包 entry 为 enabled，官方未列入默认名单的包 entry 为 disabled=true，
+    ///                 rs 自有插件沿用旧规则默认启用，三者都登记为 bundled 依赖。
+    #[test]
+    fn bundled_official_defaults_follow_official_roster() {
+        let root = std::env::temp_dir().join(format!(
+            "dsh-bundled-official-defaults-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let profile = root.join("profiles/web");
+        let bundled = root.join("plugins");
+        for (dir, manifest) in [
+            ("official-a", r#"{"name":"@deepseek-ai/dsh-client-ui-a","version":"1"}"#),
+            ("official-b", r#"{"name":"@deepseek-ai/dsh-client-ui-b","version":"1"}"#),
+            ("rs-origin", r#"{"name":"dsh-artifacts","version":"1"}"#),
+        ] {
+            std::fs::create_dir_all(bundled.join(dir)).expect("create bundled package");
+            std::fs::write(bundled.join(dir).join("package.json"), manifest).expect("write manifest");
+        }
+        std::fs::write(
+            bundled.join("official-plugins.json"),
+            br#"{"entries":[{"name":"@deepseek-ai/dsh-client-ui-a","defaultEnabled":true},{"name":"@deepseek-ai/dsh-client-ui-b","defaultEnabled":false}]}"#,
+        )
+        .expect("write official roster");
+
+        materialize_bundled(&profile, &bundled).expect("materialize bundled plugins");
+
+        let documents = Profile::open(&profile)
+            .expect("open profile")
+            .documents()
+            .expect("read documents");
+        let disabled_of = |name: &str| {
+            documents
+                .entries
+                .iter()
+                .find(|row| row["name"] == name)
+                .unwrap_or_else(|| panic!("missing entry {name}"))["disabled"]
+                .clone()
+        };
+        assert_eq!(disabled_of("@deepseek-ai/dsh-client-ui-a"), json!(false));
+        assert_eq!(disabled_of("@deepseek-ai/dsh-client-ui-b"), json!(true));
+        assert_eq!(disabled_of("dsh-artifacts"), json!(false));
+        let dependencies = &documents.manifest["dependencies"];
+        for name in [
+            "@deepseek-ai/dsh-client-ui-a",
+            "@deepseek-ai/dsh-client-ui-b",
+            "dsh-artifacts",
+        ] {
+            assert_eq!(dependencies[name], json!("bundled"), "{name} is bundled");
+        }
+        std::fs::remove_dir_all(root).expect("remove fixture");
     }
 }
