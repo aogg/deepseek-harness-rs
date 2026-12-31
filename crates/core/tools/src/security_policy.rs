@@ -58,12 +58,26 @@ pub enum CredentialShellPolicy {
     Ask,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecurityPolicyConfig {
+    /// Master switch for the security shield plugin (`security.enabled`).
+    pub enabled: bool,
     pub risk_tool_policy: RiskToolPolicy,
     pub outside_write_policy: OutsideWritePolicy,
     pub sensitive_read_policy: SensitiveReadPolicy,
     pub credential_shell_policy: CredentialShellPolicy,
+}
+
+impl Default for SecurityPolicyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            risk_tool_policy: RiskToolPolicy::default(),
+            outside_write_policy: OutsideWritePolicy::default(),
+            sensitive_read_policy: SensitiveReadPolicy::default(),
+            credential_shell_policy: CredentialShellPolicy::default(),
+        }
+    }
 }
 
 pub type SecurityPolicyState = Arc<RwLock<SecurityPolicyConfig>>;
@@ -315,6 +329,9 @@ fn classify_tool_security_in_mode(
     config: &SecurityPolicyConfig,
     owner: Option<&str>,
 ) -> SecurityDecision {
+    if !config.enabled {
+        return SecurityDecision::Allow;
+    }
     match tool {
         "workspace_scratch"
             if matches!(
@@ -513,7 +530,8 @@ pub(crate) fn install(ctx: &Context, config: SecurityPolicyState) {
                 &config,
                 execution.agent.as_ref().map(|agent| agent.id().as_str()),
             );
-            if execution.name == "office_write"
+            if config.enabled
+                && execution.name == "office_write"
                 && execution.arguments["overwrite"] == true
                 && !matches!(&decision, SecurityDecision::Deny { .. })
             {

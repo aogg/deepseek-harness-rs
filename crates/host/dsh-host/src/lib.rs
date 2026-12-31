@@ -3796,6 +3796,11 @@ fn compose_host_in_fiber(
                 .map_err(|error| format!("settings namespace: {error}"))?,
             dsh_schemastery::Schema::object(indexmap::IndexMap::from([
                 (
+                    "enabled".to_string(),
+                    dsh_schemastery::Schema::boolean()
+                        .default(dsh_schemastery::Data::Bool(true)),
+                ),
+                (
                     "approvalTimeoutSeconds".to_string(),
                     dsh_schemastery::Schema::number()
                         .min(5.0)
@@ -4805,6 +4810,7 @@ fn compose_host_in_fiber(
                 _ => "",
             };
             dsh_tools::SecurityPolicyConfig {
+                enabled: !matches!(object.get("enabled"), Some(dsh_schemastery::Data::Bool(false))),
                 risk_tool_policy: match text("riskToolPolicy") {
                     "deny" => dsh_tools::RiskToolPolicy::Deny,
                     "ask" => dsh_tools::RiskToolPolicy::Ask,
@@ -4837,6 +4843,7 @@ fn compose_host_in_fiber(
                 _ => "",
             };
             *watched_security_policy.write() = dsh_tools::SecurityPolicyConfig {
+                enabled: !matches!(object.get("enabled"), Some(dsh_schemastery::Data::Bool(false))),
                 risk_tool_policy: match text("riskToolPolicy") {
                     "deny" => dsh_tools::RiskToolPolicy::Deny,
                     "ask" => dsh_tools::RiskToolPolicy::Ask,
