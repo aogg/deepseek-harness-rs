@@ -5,9 +5,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use dsh_typert_protocol::remote::{
-    RemoteError, RemoteMethodDescriptor, remote_endpoint,
-};
+use dsh_typert_protocol::remote::{RemoteError, RemoteMethodDescriptor, remote_endpoint};
 use futures::future::BoxFuture;
 
 use crate::registry::{LegacyInvoker, RemoteHandler, RemoteServiceRegistry};
@@ -48,12 +46,15 @@ pub fn bridge_legacy_methods(
             let invoker = invoker.clone();
             let dotted = dotted.clone();
             Box::pin(async move {
-                invoker.invoke(dotted, args, signal).await.map_err(|failure| RemoteError {
-                    code: shared_vocabulary_code(&failure.code),
-                    message: failure.message,
-                    details: failure.details,
-                    is_dsh_remote_error: true,
-                })
+                invoker
+                    .invoke(dotted, args, signal)
+                    .await
+                    .map_err(|failure| RemoteError {
+                        code: shared_vocabulary_code(&failure.code),
+                        message: failure.message,
+                        details: failure.details,
+                        is_dsh_remote_error: true,
+                    })
             }) as BoxFuture<'static, _>
         });
         registry.register_method(descriptor, handler);
@@ -68,9 +69,9 @@ pub fn legacy_endpoint_map<'a>(methods: &[&'a str]) -> HashMap<&'a str, String> 
     methods
         .iter()
         .filter_map(|dotted| {
-            dotted.split_once('.').map(|(namespace, method)| {
-                (*dotted, remote_endpoint(namespace, method))
-            })
+            dotted
+                .split_once('.')
+                .map(|(namespace, method)| (*dotted, remote_endpoint(namespace, method)))
         })
         .collect()
 }
@@ -113,11 +114,16 @@ mod tests {
         let endpoints = bridge_legacy_methods(
             &registry,
             &["session.list", "pluginInventory.getConfig"],
-            Arc::new(FakeInvoker { fail_on: "session.list" }),
+            Arc::new(FakeInvoker {
+                fail_on: "session.list",
+            }),
         );
         assert_eq!(
             endpoints,
-            vec!["session/list".to_string(), "pluginInventory/getConfig".to_string()]
+            vec![
+                "session/list".to_string(),
+                "pluginInventory/getConfig".to_string()
+            ]
         );
 
         let ok = registry
@@ -145,6 +151,9 @@ mod tests {
     #[test]
     fn universal_code_renames() {
         assert_eq!(shared_vocabulary_code("bad-request"), "gateway/bad-request");
-        assert_eq!(shared_vocabulary_code("session-not-found"), "session-not-found");
+        assert_eq!(
+            shared_vocabulary_code("session-not-found"),
+            "session-not-found"
+        );
     }
 }

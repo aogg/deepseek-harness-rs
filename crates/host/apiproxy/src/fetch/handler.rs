@@ -116,9 +116,7 @@ pub trait ApiProxyCarrier: Send + Sync {
     /// The Typert Remote gateway registry (5.1): consulted for endpoints
     /// outside the legacy table. Carriers without a gateway answer `None`
     /// and keep the plain 404.
-    fn typert_registry(
-        &self,
-    ) -> Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
+    fn typert_registry(&self) -> Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
         None
     }
 }
@@ -697,28 +695,46 @@ async fn remote_response(
         .get("rpcId")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
-    let outcome = match dsh_typert_protocol::remote::remote_args_of(&body) {
+    let input = body
+        .get("payload")
+        .and_then(|payload| payload.get("args"))
+        .cloned()
+        .unwrap_or(body);
+    let outcome = match dsh_typert_protocol::remote::remote_args_of(&input) {
         Ok(args) => registry.dispatch(endpoint, args, None).await,
         Err(error) => RemoteOutcome::fail(error),
     };
-    let mut message = serde_json::Map::new();
-    if let Some(id) = correlation {
-        message.insert("rpcId".into(), serde_json::Value::String(id));
-    }
-    match outcome {
-        RemoteOutcome::Ok { value, .. } => {
-            message.insert("ok".into(), serde_json::Value::Bool(true));
-            message.insert("value".into(), value);
-        }
+    let rpc_id = correlation.unwrap_or_default();
+    let result = match outcome {
+        RemoteOutcome::Ok { value, .. } => serde_json::json!({"ok": true, "value": value}),
         RemoteOutcome::Err { error, .. } => {
-            message.insert("ok".into(), serde_json::Value::Bool(false));
-            message.insert(
-                "error".into(),
-                serde_json::to_value(&error).unwrap_or_else(|_| serde_json::json!({})),
-            );
+            let mut body = serde_json::to_value(&error).unwrap_or_else(|_| serde_json::json!({}));
+            if !body.is_object() {
+                body = serde_json::json!({});
+            }
+            if !body.get("code").is_some_and(serde_json::Value::is_string) {
+                body["code"] = serde_json::Value::String("gateway/internal".to_string());
+            }
+            if !body
+                .get("message")
+                .is_some_and(serde_json::Value::is_string)
+            {
+                body["message"] = serde_json::Value::String("remote invocation failed".to_string());
+            }
+            if !body
+                .get("details")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                body["details"] = serde_json::json!({});
+            }
+            serde_json::json!({"ok": false, "error": body})
         }
-    }
-    json_body_response(serde_json::Value::Object(message))
+    };
+    json_body_response(serde_json::json!({
+        "type": "server-response",
+        "rpcId": rpc_id,
+        "result": result,
+    }))
 }
 
 /// One JSON body with the shared carrier headers.
@@ -726,15 +742,14 @@ fn json_body_response(value: serde_json::Value) -> CarrierResponse {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
-        .body(Body::Bytes(
-            value.to_string().into_bytes(),
-        ))
+        .body(Body::Bytes(value.to_string().into_bytes()))
         .expect("remote response")
 }
 
 /// The carrier receipt is NOT an `RpcMessage` — it answers as its own
 /// plain JSON shape (TS `Response.json(await api.respond(...))`).
-fn receipt_response(receipt: RpcReceipt) -> CarrierResponse {    let bytes = serde_json::to_vec(&receipt).expect("receipts serialize");
+fn receipt_response(receipt: RpcReceipt) -> CarrierResponse {
+    let bytes = serde_json::to_vec(&receipt).expect("receipts serialize");
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")

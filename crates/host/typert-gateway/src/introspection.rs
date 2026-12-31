@@ -64,9 +64,8 @@ pub fn install_registry_introspection(registry: &Arc<RemoteServiceRegistry>) {
                                         Some("endpoint"),
                                     )
                                 })?;
-                            let Some(registration) = weak
-                                .upgrade()
-                                .and_then(|registry| registry.get(endpoint))
+                            let Some(registration) =
+                                weak.upgrade().and_then(|registry| registry.get(endpoint))
                             else {
                                 return Err(gateway_invocation_unavailable(endpoint));
                             };

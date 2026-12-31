@@ -64,7 +64,10 @@ impl RemoteCallSignal {
 /// or a shared-vocabulary failure out. Panics are folded into
 /// `gateway/internal` by [`RemoteServiceRegistry::try_dispatch`].
 pub type RemoteHandler = Arc<
-    dyn Fn(serde_json::Value, RemoteCallSignal) -> BoxFuture<'static, Result<serde_json::Value, RemoteError>>
+    dyn Fn(
+            serde_json::Value,
+            RemoteCallSignal,
+        ) -> BoxFuture<'static, Result<serde_json::Value, RemoteError>>
         + Send
         + Sync,
 >;
@@ -72,7 +75,10 @@ pub type RemoteHandler = Arc<
 /// One stream opener: named wire arguments in, a JSON item stream out.
 pub type RemoteStream = BoxStream<'static, Result<serde_json::Value, RemoteError>>;
 pub type RemoteStreamHandler = Arc<
-    dyn Fn(serde_json::Value, RemoteCallSignal) -> BoxFuture<'static, Result<RemoteStream, RemoteError>>
+    dyn Fn(
+            serde_json::Value,
+            RemoteCallSignal,
+        ) -> BoxFuture<'static, Result<RemoteStream, RemoteError>>
         + Send
         + Sync,
 >;
@@ -175,10 +181,7 @@ impl RemoteServiceRegistry {
                 self.order.lock().push(endpoint);
             }
         }
-        RemoteMethodRegistration {
-            descriptor,
-            entry,
-        }
+        RemoteMethodRegistration { descriptor, entry }
     }
 
     /// Register one native official-grammar unary method. Unlike the legacy
@@ -289,10 +292,13 @@ impl RemoteServiceRegistry {
 
     /// Look up one live registration by canonical endpoint.
     pub fn get(self: &Arc<Self>, endpoint: &str) -> Option<RemoteMethodRegistration> {
-        self.methods.read().get(endpoint).map(|entry| RemoteMethodRegistration {
-            descriptor: entry.descriptor.clone(),
-            entry: entry.clone(),
-        })
+        self.methods
+            .read()
+            .get(endpoint)
+            .map(|entry| RemoteMethodRegistration {
+                descriptor: entry.descriptor.clone(),
+                entry: entry.clone(),
+            })
     }
 
     /// Whether the endpoint has been registered at least once this
@@ -435,17 +441,11 @@ mod tests {
     #[tokio::test]
     async fn dispatch_returns_value_envelope_on_success() {
         let registry = registry();
-        registry.register_method(
-            RemoteMethodDescriptor::direct("demo", "ping"),
-            handler_ok(),
-        );
+        registry.register_method(RemoteMethodDescriptor::direct("demo", "ping"), handler_ok());
         let outcome = registry
             .dispatch("demo/ping", json!({ "n": 1 }), None)
             .await;
-        assert_eq!(
-            outcome,
-            RemoteOutcome::ok(json!({ "echo": { "n": 1 } }))
-        );
+        assert_eq!(outcome, RemoteOutcome::ok(json!({ "echo": { "n": 1 } })));
     }
 
     #[tokio::test]
@@ -492,9 +492,9 @@ mod tests {
         registry.register_method(
             RemoteMethodDescriptor::direct("demo", "boom"),
             Arc::new(|_args, _signal| {
-                Box::pin(async move {
-                    Err(gateway_result_invalid("demo/boom", "result shape refused"))
-                }) as BoxFuture<'static, _>
+                Box::pin(
+                    async move { Err(gateway_result_invalid("demo/boom", "result shape refused")) },
+                ) as BoxFuture<'static, _>
             }),
         );
         let error = registry
@@ -624,9 +624,17 @@ mod tests {
             RemoteMethodDescriptor::direct("demo", "ping").with_description("v2"),
             handler_ok(),
         );
-        assert!(!first.remove(), "the superseded registration cannot withdraw");
+        assert!(
+            !first.remove(),
+            "the superseded registration cannot withdraw"
+        );
         assert_eq!(
-            registry.get("demo/ping").expect("live").descriptor.description.as_deref(),
+            registry
+                .get("demo/ping")
+                .expect("live")
+                .descriptor
+                .description
+                .as_deref(),
             Some("v2")
         );
         assert!(second.remove());
@@ -657,5 +665,98 @@ mod tests {
     fn mode_marker_round_trips() {
         let descriptor = RemoteMethodDescriptor::direct("s", "m").as_stream();
         assert_eq!(descriptor.mode, Some(RemoteMode::Stream));
+    }
+
+    #[tokio::test]
+    async fn stream_endpoint_yields_items_and_stops_on_cancel() {
+        let registry = registry();
+        registry.register_stream(
+            "demo/watch",
+            Arc::new(|args, signal| {
+                Box::pin(async move {
+                    let (tx, rx) = futures::channel::mpsc::unbounded();
+                    let _ = tx.unbounded_send(Ok(args));
+                    let watcher = signal.clone();
+                    tokio::spawn(async move {
+                        watcher.cancelled().await;
+                        let _ = tx.unbounded_send(Err(RemoteError::new(
+                            "gateway/cancelled",
+                            "stream cancelled",
+                            json!({}),
+                        )));
+                    });
+                    Ok(Box::pin(rx) as RemoteStream)
+                }) as BoxFuture<'static, Result<RemoteStream, RemoteError>>
+            }),
+        );
+        let signal = RemoteCallSignal::new();
+        let mut stream = registry
+            .open_stream("demo/watch", json!({"cursor": 7}), signal.clone())
+            .await
+            .expect("stream opens");
+        let first = futures::StreamExt::next(&mut stream)
+            .await
+            .expect("first item")
+            .expect("ok item");
+        assert_eq!(first["cursor"], 7);
+        signal.cancel();
+        let next = tokio::time::timeout(
+            Duration::from_secs(1),
+            futures::StreamExt::next(&mut stream),
+        )
+        .await
+        .expect("cancel surfaces promptly")
+        .expect("cancel item")
+        .expect_err("cancelled");
+        assert_eq!(next.code, "gateway/cancelled");
+    }
+
+    #[tokio::test]
+    async fn native_registration_overrides_generic_adapter() {
+        let registry = registry();
+        registry.register_method(RemoteMethodDescriptor::direct("demo", "ping"), handler_ok());
+        assert!(!registry.has_native("demo/ping"));
+        registry.register_native_method(
+            RemoteMethodDescriptor::direct("demo", "ping"),
+            Arc::new(|args, _signal| Box::pin(async move { Ok(json!({"native": args})) })),
+        );
+        assert!(registry.has_native("demo/ping"));
+        let value = registry
+            .try_dispatch("demo/ping", json!({"x": 1}), None)
+            .await
+            .expect("native handler");
+        assert_eq!(value["native"]["x"], 1);
+    }
+
+    #[tokio::test]
+    async fn open_stream_rejects_unknown_endpoint_and_non_object_args() {
+        let registry = registry();
+        let unknown = registry
+            .open_stream("missing/x", json!({}), RemoteCallSignal::new())
+            .await
+            .err()
+            .expect("unknown endpoint");
+        assert_eq!(unknown.code, "gateway/invocation-unavailable");
+        registry.register_stream(
+            "demo/watch",
+            Arc::new(|args, _signal| {
+                Box::pin(async move {
+                    let (tx, rx) = futures::channel::mpsc::unbounded();
+                    let _ = tx.unbounded_send(Ok(args));
+                    drop(tx);
+                    Ok(Box::pin(rx) as RemoteStream)
+                }) as BoxFuture<'static, Result<RemoteStream, RemoteError>>
+            }),
+        );
+        let invalid = registry
+            .open_stream("demo/watch", json!([1, 2]), RemoteCallSignal::new())
+            .await
+            .err()
+            .expect("non-object args rejected");
+        assert!(
+            invalid.code.contains("argument"),
+            "unexpected code {}",
+            invalid.code
+        );
     }
 }

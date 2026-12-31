@@ -71,7 +71,8 @@ impl LegacyInvoker for CarrierInvoker {
             match response.result {
                 RpcResult::Ok { value, .. } => Ok(value),
                 RpcResult::Err { error, .. } => {
-                    let wire = serde_json::to_value(&error).unwrap_or_else(|_| serde_json::json!({}));
+                    let wire =
+                        serde_json::to_value(&error).unwrap_or_else(|_| serde_json::json!({}));
                     Err(LegacyFailure {
                         code: error.code().as_str().to_string(),
                         message: error.message().to_string(),

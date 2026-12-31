@@ -1724,9 +1724,7 @@ impl Drop for ControlAgentLease {
 impl ApiProxyService {
     /// The installed Typert Remote gateway registry (present once
     /// `install_remote` ran during service installation).
-    pub fn remote_gateway(
-        &self,
-    ) -> Option<Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
+    pub fn remote_gateway(&self) -> Option<Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
         self.typert.lock().clone()
     }
 
@@ -3901,7 +3899,10 @@ impl ApiProxyService {
         let created_at = record.get("createdAt")?.as_str()?.to_string();
         let updated_at = record.get("updatedAt")?.as_str()?.to_string();
         let mut stored_environments: Vec<crate::api::workspace::EnvironmentView> = Vec::new();
-        if let Some(environments) = record.get("environments").and_then(|value| value.as_array()) {
+        if let Some(environments) = record
+            .get("environments")
+            .and_then(|value| value.as_array())
+        {
             for environment in environments {
                 let environment_id = environment
                     .get("environmentId")
@@ -4288,7 +4289,10 @@ impl ApiProxyService {
                 }),
             );
         };
-        match workspace.update_environment(&environment_id, &resources).await {
+        match workspace
+            .update_environment(&environment_id, &resources)
+            .await
+        {
             Ok(()) => {
                 let environment = workspace
                     .environments()
@@ -9831,10 +9835,7 @@ impl ApiProxyCarrier for ApiProxyService {
                     match serde_json::from_value(request.payload) {
                         Ok(payload) => payload,
                         Err(error) => {
-                            return err(
-                                rpc_id,
-                                bad_request("workspace.updateEnvironment", error),
-                            );
+                            return err(rpc_id, bad_request("workspace.updateEnvironment", error));
                         }
                     };
                 self.workspace_update_environment(RpcRequest { rpc_id, payload })

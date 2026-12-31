@@ -106,7 +106,11 @@ pub(crate) async fn invoke_legacy(
                 .unwrap_or("gateway/internal")
                 .to_string();
             let details = wire.get("details").cloned().unwrap_or_else(|| json!({}));
-            let details = if details.is_object() { details } else { json!({}) };
+            let details = if details.is_object() {
+                details
+            } else {
+                json!({})
+            };
             Err(RemoteError::new(code, error.message().to_string(), details))
         }
     }
@@ -129,13 +133,16 @@ fn unwrap_envelope(args: &Value) -> Value {
 }
 
 fn request_field(args: &Value) -> Result<Value, RemoteError> {
-    args.get("request").cloned().filter(Value::is_object).ok_or_else(|| {
-        gateway_arguments_invalid(
-            "remote",
-            "expected the generated Remote envelope {args:{request:...}}",
-            Some("request"),
-        )
-    })
+    args.get("request")
+        .cloned()
+        .filter(Value::is_object)
+        .ok_or_else(|| {
+            gateway_arguments_invalid(
+                "remote",
+                "expected the generated Remote envelope {args:{request:...}}",
+                Some("request"),
+            )
+        })
 }
 
 fn projections_registry(
@@ -150,6 +157,25 @@ fn projections_registry(
         .map(|slot| slot.as_ref().clone())
 }
 
+/// Browser wire event for the rc.2 front-end. Unlike the Rust host log, the
+/// official foldSurface rejects `assistant/message` carrying `sourceEventSeqs`
+/// (it embeds its source stream); strip that legacy provenance marker on the
+/// wire copy.
+fn rc2_wire_event(event: &dsh_session::SessionEvent) -> dsh_session::SessionEvent {
+    let mut cloned = crate::public_event::clone_for_browser(event);
+    if cloned.type_ == "assistant/message" {
+        cloned.source_event_seqs = None;
+        // rc.2 folds every durable assistant settlement through its embedded
+        // compact stream; the Rust host records the message without it.
+        if let Some(data) = cloned.data.as_object_mut() {
+            if !data.get("stream").is_some_and(Value::is_array) {
+                data.insert("stream".into(), Value::Array(Vec::new()));
+            }
+        }
+    }
+    cloned
+}
+
 /// Map one projection view from the Rust host's legacy shape to the rc.2
 /// wire shape the client expects. The model-selection view is
 /// `{lastUsed, next}` on the wire, while the legacy host emits the bare
@@ -160,7 +186,11 @@ fn rc2_projection_value(key: &str, value: Value) -> Value {
             .as_object()
             .is_some_and(|object| object.contains_key("lastUsed") && object.contains_key("next"));
         if !already_wire {
-            let selection = if value.is_object() { value } else { Value::Null };
+            let selection = if value.is_object() {
+                value
+            } else {
+                Value::Null
+            };
             return json!({"lastUsed": selection, "next": selection});
         }
     }
@@ -483,13 +513,16 @@ async fn workspace_follow_stream(
                 let tx = tx_for_listener.clone();
                 let service = service_for_listener.clone();
                 Box::pin(async move {
-                    if let Some(change) = args
-                        .first()
-                        .and_then(|value| cordis::downcast::<dsh_storage_domain::DomainChanged>(value))
-                    {
+                    if let Some(change) = args.first().and_then(|value| {
+                        cordis::downcast::<dsh_storage_domain::DomainChanged>(value)
+                    }) {
                         let domain = match change {
-                            dsh_storage_domain::DomainChanged::Put { domain, .. } => domain.as_str(),
-                            dsh_storage_domain::DomainChanged::Deleted { domain, .. } => domain.as_str(),
+                            dsh_storage_domain::DomainChanged::Put { domain, .. } => {
+                                domain.as_str()
+                            }
+                            dsh_storage_domain::DomainChanged::Deleted { domain, .. } => {
+                                domain.as_str()
+                            }
                         };
                         if domain == "workspace" {
                             let _ = tx.send(Ok(json!({
@@ -589,7 +622,7 @@ async fn session_follow_stream(
                         .and_then(|value| cordis::downcast::<dsh_session::SessionEvent>(value));
                     if let (Some(session), Some(event)) = (session, event) {
                         if session.id() == &target {
-                            let event = crate::public_event::clone_for_browser(event);
+                            let event = rc2_wire_event(event);
                             if let Ok(value) = serde_json::to_value(&event) {
                                 let _ = tx.send(Ok(json!({"type": "event", "event": value})));
                             }
@@ -613,7 +646,7 @@ async fn session_follow_stream(
         .map(|event| {
             json!({
                 "type": "event",
-                "event": serde_json::to_value(crate::public_event::PublicEvent(event))
+                "event": serde_json::to_value(rc2_wire_event(event))
                     .unwrap_or(Value::Null),
             })
         })
@@ -668,82 +701,97 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
                 invoke_legacy(&service, legacy, payload).await
             }) as BoxFuture<'static, ItemResult>
         });
-        registry.register_native_method(
-            RemoteMethodDescriptor::direct(namespace, method),
-            handler,
-        );
+        registry.register_native_method(RemoteMethodDescriptor::direct(namespace, method), handler);
     }
 
     // session/create: legacy payload already matches the official request.
-    register_unary(registry, service, "session", "create", |service, args, _signal| {
-        Box::pin(async move {
-            let request = request_field(&args)?;
-            invoke_legacy(&service, "session.create", request).await
-        })
-    });
+    register_unary(
+        registry,
+        service,
+        "session",
+        "create",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let request = request_field(&args)?;
+                invoke_legacy(&service, "session.create", request).await
+            })
+        },
+    );
 
     // session/list: legacy rows + rc.2 `agentAvailable` and projections kind.
-    register_unary(registry, service, "session", "list", |service, args, _signal| {
-        Box::pin(async move {
-            let payload = args
-                .get("_request")
-                .or_else(|| args.get("request"))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let mut value = invoke_legacy(&service, "session.list", payload).await?;
-            let attached: HashSet<String> = service
-                .sessions()
-                .map(|store| {
-                    store
-                        .list()
-                        .iter()
-                        .map(|session| session.id().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let agents = service.agents();
-            if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
-                for item in items {
-                    let id = item
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let is_attached = attached.contains(&id);
-                    let available = agents.as_ref().is_some_and(|registry| {
-                        registry.get(&dsh_session::session_id(id.clone())).is_some()
-                    });
-                    if let Some(object) = item.as_object_mut() {
-                        object.insert("agentAvailable".into(), Value::Bool(available));
-                        if let Some(projections) =
-                            object.get_mut("projections").and_then(Value::as_object_mut)
-                        {
-                            projections.insert(
-                                "kind".into(),
-                                Value::String(
-                                    if is_attached { "sequenced" } else { "cached" }.into(),
-                                ),
-                            );
-                            if let Some(values) =
-                                projections.get_mut("values").and_then(Value::as_object_mut)
+    register_unary(
+        registry,
+        service,
+        "session",
+        "list",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let payload = args
+                    .get("_request")
+                    .or_else(|| args.get("request"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let mut value = invoke_legacy(&service, "session.list", payload).await?;
+                let attached: HashSet<String> = service
+                    .sessions()
+                    .map(|store| {
+                        store
+                            .list()
+                            .iter()
+                            .map(|session| session.id().to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let agents = service.agents();
+                if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+                    for item in items {
+                        let id = item
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let is_attached = attached.contains(&id);
+                        let available = agents.as_ref().is_some_and(|registry| {
+                            registry.get(&dsh_session::session_id(id.clone())).is_some()
+                        });
+                        if let Some(object) = item.as_object_mut() {
+                            object.insert("agentAvailable".into(), Value::Bool(available));
+                            if let Some(projections) =
+                                object.get_mut("projections").and_then(Value::as_object_mut)
                             {
-                                rc2_projection_values(values);
+                                projections.insert(
+                                    "kind".into(),
+                                    Value::String(
+                                        if is_attached { "sequenced" } else { "cached" }.into(),
+                                    ),
+                                );
+                                if let Some(values) =
+                                    projections.get_mut("values").and_then(Value::as_object_mut)
+                                {
+                                    rc2_projection_values(values);
+                                }
                             }
                         }
                     }
                 }
-            }
-            Ok(value)
-        })
-    });
+                Ok(value)
+            })
+        },
+    );
 
     // session/prompt: unwrap request.
-    register_unary(registry, service, "session", "prompt", |service, args, _signal| {
-        Box::pin(async move {
-            let request = request_field(&args)?;
-            invoke_legacy(&service, "session.prompt", request).await
-        })
-    });
+    register_unary(
+        registry,
+        service,
+        "session",
+        "prompt",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let request = request_field(&args)?;
+                invoke_legacy(&service, "session.prompt", request).await
+            })
+        },
+    );
 
     for (endpoint_method, legacy) in [
         ("rename", "session.rename"),
@@ -803,8 +851,7 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
                 std::fs::create_dir_all(&directory)
                     .map_err(|error| gateway_internal(format!("initializeDefault: {error}")))?;
                 let value =
-                    invoke_legacy(&service, "workspace.create", json!({"path": directory}))
-                        .await?;
+                    invoke_legacy(&service, "workspace.create", json!({"path": directory})).await?;
                 Ok(json!({"workspace": value.get("workspace").cloned().unwrap_or(Value::Null)}))
             })
         },
@@ -812,42 +859,143 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
 
     // agentPresets/list + select: rc.2 roster vocabulary over the legacy
     // agentPreset implementation.
-    register_unary(registry, service, "agentPresets", "list", |service, _args, _signal| {
-        Box::pin(async move {
-            let value = invoke_legacy(&service, "agentPreset.list", json!({})).await?;
-            Ok(json!({"presets": value.get("presets").cloned().unwrap_or_else(|| json!([]))}))
-        })
-    });
-    register_unary(registry, service, "agentPresets", "select", |service, args, _signal| {
-        Box::pin(async move {
-            let agent_id = args
-                .get("agentId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| gateway_arguments_invalid("agentPresets/select", "agentId is required", Some("agentId")))?;
-            let agent_preset = args
-                .get("agentPreset")
-                .and_then(Value::as_str)
-                .ok_or_else(|| gateway_arguments_invalid("agentPresets/select", "agentPreset is required", Some("agentPreset")))?;
-            let value = invoke_legacy(
-                &service,
-                "agentPreset.select",
-                json!({"sessionId": agent_id, "agentPreset": agent_preset}),
-            )
-            .await?;
-            Ok(value
-                .get("agentPreset")
-                .cloned()
-                .unwrap_or_else(|| json!(agent_preset)))
-        })
-    });
+    register_unary(
+        registry,
+        service,
+        "agentPresets",
+        "list",
+        |service, _args, _signal| {
+            Box::pin(async move {
+                let value = invoke_legacy(&service, "agentPreset.list", json!({})).await?;
+                Ok(json!({"presets": value.get("presets").cloned().unwrap_or_else(|| json!([]))}))
+            })
+        },
+    );
+    // agentPresets/composed + label: the preset a live Session's Agent is
+    // composed under and its display metadata.
+    register_unary(
+        registry,
+        service,
+        "agentPresets",
+        "composed",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let Some(agent_id) = args.get("agentId").and_then(Value::as_str) else {
+                    return Err(gateway_arguments_invalid(
+                        "agentPresets/composed",
+                        "agentId is required",
+                        Some("agentId"),
+                    ));
+                };
+                let id = dsh_session::session_id(agent_id);
+                let preset = service
+                    .sessions()
+                    .and_then(|store| store.get(&id))
+                    .and_then(|session| session.header().agent_preset.clone());
+                Ok(preset.map(Value::String).unwrap_or(Value::Null))
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "agentPresets",
+        "label",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let Some(agent_id) = args.get("agentId").and_then(Value::as_str) else {
+                    return Err(gateway_arguments_invalid(
+                        "agentPresets/label",
+                        "agentId is required",
+                        Some("agentId"),
+                    ));
+                };
+                let id = dsh_session::session_id(agent_id);
+                let Some(preset) = service
+                    .sessions()
+                    .and_then(|store| store.get(&id))
+                    .and_then(|session| session.header().agent_preset.clone())
+                else {
+                    return Ok(Value::Null);
+                };
+                let listed = invoke_legacy(&service, "agentPreset.list", json!({})).await?;
+                let row = listed
+                    .get("presets")
+                    .and_then(Value::as_array)
+                    .and_then(|rows| {
+                        rows.iter().find(|row| {
+                            row.get("id").and_then(Value::as_str) == Some(preset.as_str())
+                        })
+                    })
+                    .cloned();
+                Ok(row
+                    .map(|row| {
+                        let mut label = json!({"id": preset});
+                        if let Some(name) = row.get("name").cloned().filter(|v| !v.is_null()) {
+                            label["name"] = name;
+                        }
+                        if let Some(description) =
+                            row.get("description").cloned().filter(|v| !v.is_null())
+                        {
+                            label["description"] = description;
+                        }
+                        label
+                    })
+                    .unwrap_or_else(|| json!({"id": preset})))
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "agentPresets",
+        "select",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let agent_id = args.get("agentId").and_then(Value::as_str).ok_or_else(|| {
+                    gateway_arguments_invalid(
+                        "agentPresets/select",
+                        "agentId is required",
+                        Some("agentId"),
+                    )
+                })?;
+                let agent_preset =
+                    args.get("agentPreset")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            gateway_arguments_invalid(
+                                "agentPresets/select",
+                                "agentPreset is required",
+                                Some("agentPreset"),
+                            )
+                        })?;
+                let value = invoke_legacy(
+                    &service,
+                    "agentPreset.select",
+                    json!({"sessionId": agent_id, "agentPreset": agent_preset}),
+                )
+                .await?;
+                Ok(value
+                    .get("agentPreset")
+                    .cloned()
+                    .unwrap_or_else(|| json!(agent_preset)))
+            })
+        },
+    );
 
     // skills/list: rc.2 plural endpoint over the legacy skill.list payload.
-    register_unary(registry, service, "skills", "list", |service, args, _signal| {
-        Box::pin(async move {
-            let request = request_field(&args)?;
-            invoke_legacy(&service, "skill.list", request).await
-        })
-    });
+    register_unary(
+        registry,
+        service,
+        "skills",
+        "list",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let request = request_field(&args)?;
+                invoke_legacy(&service, "skill.list", request).await
+            })
+        },
+    );
 
     // permissionPresets/catalog: the composed permission options the
     // composer selector reads.
@@ -888,28 +1036,42 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
 
     // web/listProviders: registered web search/fetch providers. The Rust
     // host has no web provider registry on this surface; answer an empty list.
-    register_unary(registry, service, "web", "listProviders", |_service, _args, _signal| {
-        Box::pin(async move { Ok(json!({"search": [], "fetch": []})) })
-    });
+    register_unary(
+        registry,
+        service,
+        "web",
+        "listProviders",
+        |_service, _args, _signal| Box::pin(async move { Ok(json!({"search": [], "fetch": []})) }),
+    );
 
     // remoteConnection/status: QR login status for the settings panel.
-    register_unary(registry, service, "remoteConnection", "status", |_service, _args, _signal| {
-        Box::pin(async move {
-            Ok(json!({
-                "url": "",
-                "availability": "unreachable-host",
-                "loginUrlAllowed": false,
-                "ticket": "none",
-                "pollIntervalMs": 5000,
-            }))
-        })
-    });
+    register_unary(
+        registry,
+        service,
+        "remoteConnection",
+        "status",
+        |_service, _args, _signal| {
+            Box::pin(async move {
+                Ok(json!({
+                    "url": "",
+                    "availability": "unreachable-host",
+                    "loginUrlAllowed": false,
+                    "ticket": "none",
+                    "pollIntervalMs": 5000,
+                }))
+            })
+        },
+    );
 
     // dynamicCordisRunner: the dynamic-package panel is not hosted here;
     // answer empty inventory and accept inspect manifests.
-    register_unary(registry, service, "dynamicCordisRunner", "inventory", |_service, _args, _signal| {
-        Box::pin(async move { Ok(json!([])) })
-    });
+    register_unary(
+        registry,
+        service,
+        "dynamicCordisRunner",
+        "inventory",
+        |_service, _args, _signal| Box::pin(async move { Ok(json!([])) }),
+    );
     register_unary(
         registry,
         service,
@@ -919,129 +1081,147 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
     );
 
     // session/projections: one consistent projection cut.
-    register_unary(registry, service, "session", "projections", |service, args, _signal| {
-        Box::pin(async move {
-            let request = request_field(&args)?;
-            let Some(session_id) = request.get("sessionId").and_then(Value::as_str) else {
-                return Err(gateway_arguments_invalid(
-                    "session/projections",
-                    "sessionId is required",
-                    Some("request"),
-                ));
-            };
-            let id = dsh_session::session_id(session_id);
-            let Some(session) = service.sessions().and_then(|store| store.get(&id)) else {
-                return Ok(Value::Null);
-            };
-            let Some(registry) = projections_registry(&service) else {
-                return Ok(Value::Null);
-            };
-            let snapshot = registry
-                .try_snapshot(&session)
-                .map_err(|error| gateway_internal(format!("session/projections: {error}")))?;
-            let mut values = snapshot.values;
-            rc2_projection_values(&mut values);
-            Ok(json!({
-                "kind": "sequenced",
-                "asOfSeq": snapshot.as_of_seq,
-                "values": Value::Object(values),
-            }))
-        })
-    });
+    register_unary(
+        registry,
+        service,
+        "session",
+        "projections",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let request = request_field(&args)?;
+                let Some(session_id) = request.get("sessionId").and_then(Value::as_str) else {
+                    return Err(gateway_arguments_invalid(
+                        "session/projections",
+                        "sessionId is required",
+                        Some("request"),
+                    ));
+                };
+                let id = dsh_session::session_id(session_id);
+                let Some(session) = service.sessions().and_then(|store| store.get(&id)) else {
+                    return Ok(Value::Null);
+                };
+                let Some(registry) = projections_registry(&service) else {
+                    return Ok(Value::Null);
+                };
+                let snapshot = registry
+                    .try_snapshot(&session)
+                    .map_err(|error| gateway_internal(format!("session/projections: {error}")))?;
+                let mut values = snapshot.values;
+                rc2_projection_values(&mut values);
+                Ok(json!({
+                    "kind": "sequenced",
+                    "asOfSeq": snapshot.as_of_seq,
+                    "values": Value::Object(values),
+                }))
+            })
+        },
+    );
 
     // session/state: passive live state snapshot.
-    register_unary(registry, service, "session", "state", |service, args, _signal| {
-        Box::pin(async move {
-            let request = request_field(&args)?;
-            let Some(session_id) = request.get("sessionId").and_then(Value::as_str) else {
-                return Err(gateway_arguments_invalid(
-                    "session/state",
-                    "sessionId is required",
-                    Some("request"),
-                ));
-            };
-            let id = dsh_session::session_id(session_id);
-            let session = service.sessions().and_then(|store| store.get(&id));
-            let attached = session.is_some();
-            let running = service
-                .agents()
-                .and_then(|agents| agents.get(&id))
-                .is_some_and(|agent| agent.status() == dsh_agent::AgentStatus::Running);
-            let cursor = session
-                .map(|session| session.seq().get() as i64 - 1)
-                .unwrap_or(-1);
-            Ok(json!({
-                "cursor": cursor,
-                "active": attached,
-                "running": running,
-                "queue": if attached { json!([]) } else { Value::Null },
-                "pendingInput": [],
-            }))
-        })
-    });
+    register_unary(
+        registry,
+        service,
+        "session",
+        "state",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let request = request_field(&args)?;
+                let Some(session_id) = request.get("sessionId").and_then(Value::as_str) else {
+                    return Err(gateway_arguments_invalid(
+                        "session/state",
+                        "sessionId is required",
+                        Some("request"),
+                    ));
+                };
+                let id = dsh_session::session_id(session_id);
+                let session = service.sessions().and_then(|store| store.get(&id));
+                let attached = session.is_some();
+                let running = service
+                    .agents()
+                    .and_then(|agents| agents.get(&id))
+                    .is_some_and(|agent| agent.status() == dsh_agent::AgentStatus::Running);
+                let cursor = session
+                    .map(|session| session.seq().get() as i64 - 1)
+                    .unwrap_or(-1);
+                Ok(json!({
+                    "cursor": cursor,
+                    "active": attached,
+                    "running": running,
+                    "queue": if attached { json!([]) } else { Value::Null },
+                    "pendingInput": [],
+                }))
+            })
+        },
+    );
 
     // session/events: backward history page of durable wire events.
-    register_unary(registry, service, "session", "events", |service, args, _signal| {
-        Box::pin(async move {
-            let request = request_field(&args)?;
-            let address = request.get("address").cloned().unwrap_or(Value::Null);
-            let Some(session_id) = address.get("sessionId").and_then(Value::as_str) else {
-                return Err(gateway_arguments_invalid(
-                    "session/events",
-                    "address.sessionId is required",
-                    Some("request"),
-                ));
-            };
-            let id = dsh_session::session_id(session_id);
-            let Some(session) = service.sessions().and_then(|store| store.get(&id)) else {
-                return Ok(json!({"records": [], "hasMore": false, "cursor": -1}));
-            };
-            let events = session.events();
-            let through = request
-                .get("throughSeq")
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::MAX);
-            let before = request
-                .get("beforeSeq")
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::MAX);
-            let max_messages = request
-                .get("maxMessages")
-                .and_then(Value::as_u64)
-                .unwrap_or(100)
-                .max(1) as usize;
-            let mut selected: Vec<&dsh_session::SessionEvent> = events
-                .iter()
-                .filter(|event| {
-                    let seq = event.seq.get() as i64;
-                    seq <= through && seq < before
-                })
-                .collect();
-            let total = selected.len();
-            if total > max_messages {
-                selected = selected.split_off(total - max_messages);
-            }
-            let records: Vec<Value> = selected
-                .iter()
-                .map(|event| {
-                    json!({
-                        "type": "event",
-                        "event": serde_json::to_value(crate::public_event::PublicEvent(event))
-                            .unwrap_or(Value::Null),
+    register_unary(
+        registry,
+        service,
+        "session",
+        "events",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let request = request_field(&args)?;
+                let address = request.get("address").cloned().unwrap_or(Value::Null);
+                let Some(session_id) = address.get("sessionId").and_then(Value::as_str) else {
+                    return Err(gateway_arguments_invalid(
+                        "session/events",
+                        "address.sessionId is required",
+                        Some("request"),
+                    ));
+                };
+                let id = dsh_session::session_id(session_id);
+                let Some(session) = service.sessions().and_then(|store| store.get(&id)) else {
+                    return Ok(json!({"records": [], "hasMore": false, "cursor": -1}));
+                };
+                let events = session.events();
+                let through = request
+                    .get("throughSeq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MAX);
+                let before = request
+                    .get("beforeSeq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MAX);
+                let max_messages = request
+                    .get("maxMessages")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100)
+                    .max(1) as usize;
+                let mut selected: Vec<&dsh_session::SessionEvent> = events
+                    .iter()
+                    .filter(|event| {
+                        let seq = event.seq.get() as i64;
+                        seq <= through && seq < before
                     })
-                })
-                .collect();
-            let cursor = selected
-                .last()
-                .map(|event| event.seq.get() as i64)
-                .unwrap_or(-1);
-            Ok(json!({
-                "records": records,
-                "hasMore": total > selected.len(),
-                "cursor": cursor,
-            }))
-        })
-    });
+                    .collect();
+                let total = selected.len();
+                if total > max_messages {
+                    selected = selected.split_off(total - max_messages);
+                }
+                let records: Vec<Value> = selected
+                    .iter()
+                    .map(|event| {
+                        json!({
+                            "type": "event",
+                            "event": serde_json::to_value(rc2_wire_event(event))
+                                .unwrap_or(Value::Null),
+                        })
+                    })
+                    .collect();
+                let cursor = selected
+                    .last()
+                    .map(|event| event.seq.get() as i64)
+                    .unwrap_or(-1);
+                Ok(json!({
+                    "records": records,
+                    "hasMore": total > selected.len(),
+                    "cursor": cursor,
+                }))
+            })
+        },
+    );
 }
 
 fn register_unary<F>(
@@ -1069,4 +1249,53 @@ fn register_unary<F>(
         })
     });
     registry.register_native_method(RemoteMethodDescriptor::direct(namespace, method), remote);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rc2_projection_value_wraps_bare_model_selection() {
+        let wrapped = rc2_projection_value("modelSelection", Value::Null);
+        assert_eq!(wrapped, json!({"lastUsed": null, "next": null}));
+        let selection = json!({"provider": "deepseek-official", "model": "deepseek-v4"});
+        let wrapped = rc2_projection_value("modelSelection", selection.clone());
+        assert_eq!(wrapped, json!({"lastUsed": selection, "next": selection}));
+        // Already wire-shaped values are not wrapped twice.
+        assert_eq!(
+            rc2_projection_value("modelSelection", wrapped.clone()),
+            wrapped
+        );
+        // Other projections pass through unchanged.
+        assert_eq!(rc2_projection_value("title", json!("hi")), json!("hi"));
+    }
+
+    #[test]
+    fn rc2_wire_event_strips_assistant_source_provenance_and_adds_stream() {
+        let event: dsh_session::SessionEvent = serde_json::from_value(json!({
+            "type": "assistant/message",
+            "seq": 5,
+            "time": 1,
+            "sourceEventSeqs": [1, 2],
+            "data": {"turn": 1, "step": 1, "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "ok"}]}},
+        }))
+        .expect("event");
+        let wire = rc2_wire_event(&event);
+        assert_eq!(wire.source_event_seqs, None);
+        assert_eq!(wire.data["stream"], json!([]));
+        assert_eq!(wire.data["message"]["content"][0]["text"], "ok");
+        // The original log event is not mutated.
+        assert_eq!(event.source_event_seqs, Some(vec![1, 2]));
+    }
+
+    #[test]
+    fn request_field_requires_object_request() {
+        assert!(request_field(&json!({})).is_err());
+        assert_eq!(
+            request_field(&json!({"request": {"sessionId": "s"}})).unwrap()["sessionId"],
+            "s"
+        );
+        assert!(request_field(&json!({"_request": {}})).is_err());
+    }
 }

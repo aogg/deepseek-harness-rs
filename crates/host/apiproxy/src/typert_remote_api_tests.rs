@@ -8,16 +8,17 @@ use crate::fetch::handler::{CarrierRequest, to_fetch_handler};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-async fn post(handler: &crate::fetch::handler::FetchHandler, path: &str, body: Value) -> (u16, Value) {
+async fn post(
+    handler: &crate::fetch::handler::FetchHandler,
+    path: &str,
+    body: Value,
+) -> (u16, Value) {
     let response = handler
         .handle(CarrierRequest {
             method: http::Method::POST,
             path: path.to_string(),
             query: Vec::new(),
-            headers: vec![(
-                "content-type".to_string(),
-                "application/json".to_string(),
-            )],
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
             body: Some(body.to_string().into_bytes()),
         })
         .await;

@@ -623,7 +623,9 @@ impl RpcError {
             Self::SubagentUnauthorized(_) => RpcErrorCode::SubagentUnauthorized,
             Self::SubagentDeliveryUnavailable(_) => RpcErrorCode::SubagentDeliveryUnavailable,
             Self::SubagentModelUnavailable(_) => RpcErrorCode::SubagentModelUnavailable,
-            Self::SubagentModelSelectionUnavailable(_) => RpcErrorCode::SubagentModelSelectionUnavailable,
+            Self::SubagentModelSelectionUnavailable(_) => {
+                RpcErrorCode::SubagentModelSelectionUnavailable
+            }
             Self::Internal(_) => RpcErrorCode::Internal,
         }
     }

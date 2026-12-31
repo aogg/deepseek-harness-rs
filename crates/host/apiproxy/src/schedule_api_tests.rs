@@ -297,9 +297,21 @@ async fn schedule_archive_requires_explicit_stop_and_rejects_future_cold_deliver
         )
         .await;
     assert_eq!(denied["error"]["code"], "workspace/session-active");
-    assert_eq!(denied["error"]["details"]["sessionId"], "cold-reminder-owner");
-    assert_eq!(denied["error"]["details"]["activity"][0]["kind"], "schedule");
-    assert_eq!(denied["error"]["details"]["activity"][0]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        denied["error"]["details"]["sessionId"],
+        "cold-reminder-owner"
+    );
+    assert_eq!(
+        denied["error"]["details"]["activity"][0]["kind"],
+        "schedule"
+    );
+    assert_eq!(
+        denied["error"]["details"]["activity"][0]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let archived = fixture
         .rpc(
             "workspace.archiveSession",
@@ -447,10 +459,22 @@ async fn scheduled_execution_tasks_share_archive_admission_and_keep_paused_histo
             json!({"sessionId":"cold-reminder-owner"}),
         )
         .await;
-    assert_eq!(denied["error"]["code"], "workspace/session-active", "{denied}");
-    assert_eq!(denied["error"]["details"]["activity"][0]["kind"], "schedule", "{denied}");
-    assert_eq!(denied["error"]["details"]["activity"][0]["items"][0]["id"], task.id, "{denied}");
-    assert_eq!(denied["error"]["details"]["activity"][0]["items"][0]["label"], "Build report", "{denied}");
+    assert_eq!(
+        denied["error"]["code"], "workspace/session-active",
+        "{denied}"
+    );
+    assert_eq!(
+        denied["error"]["details"]["activity"][0]["kind"], "schedule",
+        "{denied}"
+    );
+    assert_eq!(
+        denied["error"]["details"]["activity"][0]["items"][0]["id"], task.id,
+        "{denied}"
+    );
+    assert_eq!(
+        denied["error"]["details"]["activity"][0]["items"][0]["label"], "Build report",
+        "{denied}"
+    );
     let archived = fixture
         .rpc(
             "workspace.archiveSession",
