@@ -6240,9 +6240,132 @@ fn compose_host_in_fiber(
                 }
                 let disabled = client_plugins::disabled_plugins(profile_dir);
                 client_plugins::apply_enabled_graph(&mut payload, &disabled);
+                // rc.2 官方壳校验：batch 里的每个 id 必须仍存在于 entries（禁用插件已从 entries 移除）。
+                let present: std::collections::HashSet<String> = payload
+                    .get("entries")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|e| e.get("id").and_then(serde_json::Value::as_str))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(batches) = payload
+                    .get_mut("batches")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for batch in batches.iter_mut() {
+                        if let Some(list) = batch
+                            .get_mut("entries")
+                            .and_then(serde_json::Value::as_array_mut)
+                        {
+                            list.retain(|v| {
+                                v.as_str().is_some_and(|id| present.contains(id))
+                            });
+                        }
+                    }
+                    batches.retain(|batch| {
+                        batch
+                            .get("entries")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|list| !list.is_empty())
+                    });
+                }
             }
+            // rc.2 官方壳要求：非 script 隔离的条目都必须属于某个初始加载 batch。
+            // rs 静态插件（dist/web/plugins/*.js）自带 __ModuleLoader__.load 注册，
+            // 每个未覆盖条目单独补一个 application batch（url 带 rev）。
+            {
+                let covered: std::collections::HashSet<String> = payload
+                    .get("batches")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|b| b.as_slice())
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|b| b.get("entries").and_then(serde_json::Value::as_array))
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let extra: Vec<serde_json::Value> = payload
+                    .get("entries")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|entry| {
+                                let id = entry.get("id")?.as_str()?.to_owned();
+                                if covered.contains(&id) {
+                                    return None;
+                                }
+                                let url = entry.get("url")?.as_str()?;
+                                let rev = entry.get("rev")?.as_str()?;
+                                if entry
+                                    .get("isolation")
+                                    .and_then(|v| v.get("script"))
+                                    .and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                                {
+                                    return None;
+                                }
+                                if url.contains("client.js") {
+                                    return None;
+                                }
+                                let sep = if url.contains('?') { '&' } else { '?' };
+                                Some(serde_json::json!({
+                                    "phase": "application",
+                                    "url": format!("{url}{sep}rev={rev}"),
+                                    "rev": rev,
+                                    "entries": [id],
+                                }))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(batches) = payload
+                    .get_mut("batches")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    batches.extend(extra);
+                }
+            }
+            let bootstrap_url = payload
+                .get("batches")
+                .and_then(|b| b.as_array())
+                .and_then(|list| {
+                    list.iter()
+                        .find(|b| b.get("phase").and_then(|p| p.as_str()) == Some("bootstrap"))
+                })
+                .and_then(|b| b.get("url"))
+                .and_then(|u| u.as_str())
+                .unwrap_or("")
+                .replace('&', "&amp;");
+            // 与官方 boot-graph.ts 的 bootInjections 一致：先队列 facade，再阻塞加载 bootstrap batch，最后注入图。
+            let queue_script = r#"(()=>{
+const pendingQueue=[]
+window.__ModuleLoader__={
+  mode:"queue",
+  pendingQueue,
+  load(registration){pendingQueue.push(registration)},
+  create(options){
+    if(this.mode!=="queue")throw new Error("client-modules: window.__ModuleLoader__.create called after module-system boot")
+    const index=pendingQueue.findIndex(registration=>registration.id==="@deepseek-ai/dsh-client-modules")
+    const registration=pendingQueue[index]
+    if(registration===undefined)throw new Error("client-modules: HTML did not preload @deepseek-ai/dsh-client-modules/client.js")
+    pendingQueue.splice(index,1)
+    const exports=registration.factory(specifier=>{
+      throw new Error('client-modules: @deepseek-ai/dsh-client-modules/client.js requested external "'+specifier+'" before the module system existed')
+    })
+    if(typeof exports!=="object"||exports===null||typeof exports.createClientModuleSystem!=="function"||typeof exports.apply!=="function"){
+      throw new Error("client-modules: @deepseek-ai/dsh-client-modules/client.js did not export the bootstrap module face")
+    }
+    return exports.createClientModuleSystem(this,{id:registration.id,exports},options)
+  }
+}
+})()"#;
             let boot_script = format!(
-                "<script>window.__DSH_BOOT__={};</script>",
+                "<script>{queue_script}</script><script src=\"{bootstrap_url}\"></script><script>window.__DSH_BOOT__={};</script>",
                 serde_json::to_string(&payload).expect("web boot payload")
             );
             html.replacen("</head>", &format!("{boot_script}</head>"), 1)
