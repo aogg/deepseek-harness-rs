@@ -2926,6 +2926,7 @@ struct HostCompositionPlugin {
     trusted_hosts: Vec<TrustedHostAuthority>,
     public_url: Option<String>,
     tls: Option<dsh_host_webserver::TlsConfig>,
+    skip_onboarding: bool,
 }
 
 #[async_trait::async_trait]
@@ -2943,6 +2944,7 @@ impl Plugin for HostCompositionPlugin {
         let trusted_hosts = self.trusted_hosts.clone();
         let public_url = self.public_url.clone();
         let tls = self.tls.clone();
+        let skip_onboarding = self.skip_onboarding;
         // The synchronous composition bridges loader/plugin futures with
         // block_on. Running it on a Tokio worker can strand newly spawned
         // plugin work in that worker's non-stealable LIFO slot.
@@ -2957,6 +2959,7 @@ impl Plugin for HostCompositionPlugin {
                 trusted_hosts,
                 public_url,
                 tls,
+                skip_onboarding,
             )
         })
         .await
@@ -2979,6 +2982,7 @@ pub fn compose_host(ctx: &Context) -> Result<HostSpine, String> {
         Vec::new(),
         None,
         None,
+        false,
     )
 }
 
@@ -3007,6 +3011,7 @@ pub fn compose_persistent_host_with_js(
         Vec::new(),
         None,
         None,
+        false,
     )
 }
 
@@ -3044,6 +3049,7 @@ pub fn compose_persistent_host_at(
         Vec::new(),
         None,
         None,
+        false,
     )
 }
 
@@ -3077,6 +3083,7 @@ pub fn compose_persistent_host_at_bind(
         Vec::new(),
         None,
         None,
+        false,
     )
 }
 
@@ -3144,6 +3151,36 @@ pub fn compose_persistent_host_at_bind_with_js_public_url_and_tls(
     public_url: Option<String>,
     tls: Option<dsh_host_webserver::TlsConfig>,
 ) -> Result<HostSpine, String> {
+    compose_persistent_host_at_bind_with_js_public_url_tls_and_onboarding(
+        ctx,
+        root,
+        profile,
+        bind_host,
+        port,
+        js_root,
+        trusted_hosts,
+        public_url,
+        tls,
+        false,
+    )
+}
+
+/// Same as [`compose_persistent_host_at_bind_with_js_public_url_and_tls`],
+/// with the `--skip-onboarding` switch that tells the Web frontend to skip
+/// first-run onboarding dialogs (used by automated tests).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_persistent_host_at_bind_with_js_public_url_tls_and_onboarding(
+    ctx: &Context,
+    root: impl Into<std::path::PathBuf>,
+    profile: Option<&str>,
+    bind_host: BindHost,
+    port: u16,
+    js_root: impl Into<std::path::PathBuf>,
+    trusted_hosts: Vec<TrustedHostAuthority>,
+    public_url: Option<String>,
+    tls: Option<dsh_host_webserver::TlsConfig>,
+    skip_onboarding: bool,
+) -> Result<HostSpine, String> {
     compose_host_with_root(
         ctx,
         Some(root.into()),
@@ -3154,6 +3191,7 @@ pub fn compose_persistent_host_at_bind_with_js_public_url_and_tls(
         trusted_hosts,
         public_url,
         tls,
+        skip_onboarding,
     )
 }
 
@@ -3168,6 +3206,7 @@ fn compose_host_with_root(
     trusted_hosts: Vec<TrustedHostAuthority>,
     public_url: Option<String>,
     tls: Option<dsh_host_webserver::TlsConfig>,
+    skip_onboarding: bool,
 ) -> Result<HostSpine, String> {
     let output = Arc::new(parking_lot::Mutex::new(None));
     let fiber = ctx.plugin(
@@ -3181,6 +3220,7 @@ fn compose_host_with_root(
             trusted_hosts,
             public_url,
             tls,
+            skip_onboarding,
         }),
         arc(()),
     );
@@ -3226,6 +3266,7 @@ fn compose_host_in_fiber(
     trusted_hosts: Vec<TrustedHostAuthority>,
     public_url: Option<String>,
     tls: Option<dsh_host_webserver::TlsConfig>,
+    skip_onboarding: bool,
 ) -> Result<HostSpine, String> {
     // A missing JS asset root no longer blocks Host composition: backend
     // surfaces (HTTP API, sessions, LLM, Rust tools, headless/ACP/SDK) stay
@@ -6117,6 +6158,9 @@ fn compose_host_in_fiber(
         // Skins are retired: the theme plugin offers light and dark only.
         object.insert("noSkin".to_string(), serde_json::Value::Bool(true));
         object.insert("apiBase".to_string(), serde_json::json!("/api"));
+        if skip_onboarding {
+            object.insert("skipOnboarding".to_string(), serde_json::Value::Bool(true));
+        }
         object.insert(
             "provider".to_string(),
             serde_json::json!("deepseek-official"),

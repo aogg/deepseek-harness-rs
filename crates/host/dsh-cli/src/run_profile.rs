@@ -244,17 +244,19 @@ pub async fn run_profile_with_interrupt(
             .await
             .map_err(|error| format!("dsh: JS 资源解析失败: {error}"))?;
             let ctx = Context::root();
-            let host = dsh_host::compose_persistent_host_at_bind_with_js_public_url_and_tls(
-                &ctx,
-                request.home.clone(),
-                Some(&request.profile),
-                web.host,
-                web.port,
-                js_root,
-                web.trusted_hosts,
-                web.public_url,
-                tls,
-            )?;
+            let host =
+                dsh_host::compose_persistent_host_at_bind_with_js_public_url_tls_and_onboarding(
+                    &ctx,
+                    request.home.clone(),
+                    Some(&request.profile),
+                    web.host,
+                    web.port,
+                    js_root,
+                    web.trusted_hosts,
+                    web.public_url,
+                    tls,
+                    web.skip_onboarding,
+                )?;
             let companions = dsh_host::mount_companions(&host);
             let (host, ()) = own_host_result(host, companions).await?;
             host.runtime_paths.enable_restart();
@@ -279,6 +281,8 @@ Options:
                                  concrete IPv4 or IPv6 literal of a local
                                  interface
   --no-open                      do not open the Web UI in the default browser
+  --skip-onboarding              skip the first-run onboarding dialogs
+                                 (for automated tests)
   --port <port>                  listen port; pass 0 to let the OS pick a free
                                  one
   --public-url <url>             advertise this HTTP(S) root in the printed,
@@ -309,6 +313,7 @@ struct WebLaunchOptions {
     host: dsh_host::BindHost,
     port: u16,
     no_open: bool,
+    skip_onboarding: bool,
     js: dsh_host::js_bundle::JsSourceRequest,
     trusted_hosts: Vec<dsh_host::TrustedHostAuthority>,
     public_url: Option<String>,
@@ -320,6 +325,7 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
         host: dsh_host::BindHost::Loopback,
         port: 3080,
         no_open: false,
+        skip_onboarding: false,
         js: dsh_host::js_bundle::JsSourceRequest::default(),
         trusted_hosts: Vec::new(),
         public_url: None,
@@ -328,6 +334,7 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
     let mut saw_host = false;
     let mut saw_port = false;
     let mut saw_no_open = false;
+    let mut saw_skip_onboarding = false;
     let mut saw_js_dir = false;
     let mut saw_js_url = false;
     let mut saw_js_sha256 = false;
@@ -363,6 +370,15 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
                 }
                 launch.no_open = true;
                 saw_no_open = true;
+                index += 1;
+                continue;
+            }
+            "--skip-onboarding" if attached.is_none() => {
+                if saw_skip_onboarding {
+                    return Err("dsh: --skip-onboarding may be specified only once".to_string());
+                }
+                launch.skip_onboarding = true;
+                saw_skip_onboarding = true;
                 index += 1;
                 continue;
             }
@@ -509,7 +525,7 @@ fn parse_web_launch(args: &[String]) -> Result<WebLaunchOptions, String> {
             }
             _ => {
                 return Err(format!(
-                    "error: unknown option {raw:?} for dsh web; accepted flags: --host <host>, --no-open, --port <port>, --public-url <url>, --trusted-host <authority...>, --tls-cert <file>, --tls-key <file>, --js-dir <dir>, --js-url <url>, --js-sha256 <hex>"
+                    "error: unknown option {raw:?} for dsh web; accepted flags: --host <host>, --no-open, --skip-onboarding, --port <port>, --public-url <url>, --trusted-host <authority...>, --tls-cert <file>, --tls-key <file>, --js-dir <dir>, --js-url <url>, --js-sha256 <hex>"
                 ));
             }
         }
@@ -1020,6 +1036,32 @@ mod web_bind_tests {
         let unknown =
             parse_web_launch(&["--bogus".to_string()]).expect_err("unknown web option must fail");
         assert!(unknown.contains("unknown option"), "{unknown}");
+    }
+
+    #[test]
+    fn web_launch_parses_skip_onboarding_switch() {
+        let default = parse_web_launch(&["--port=0".to_string()]).expect("default launch parses");
+        assert!(!default.skip_onboarding);
+
+        let launch = parse_web_launch(&[
+            "--no-open".to_string(),
+            "--skip-onboarding".to_string(),
+            "--port=0".to_string(),
+        ])
+        .expect("skip onboarding launch parses");
+        assert!(launch.skip_onboarding);
+        assert!(launch.no_open);
+
+        let duplicate = parse_web_launch(&[
+            "--skip-onboarding".to_string(),
+            "--skip-onboarding".to_string(),
+        ])
+        .expect_err("duplicate skip onboarding must fail");
+        assert!(
+            duplicate.contains("--skip-onboarding may be specified only once"),
+            "{duplicate}"
+        );
+        assert!(super::WEB_HELP.contains("--skip-onboarding"));
     }
 
     #[test]
