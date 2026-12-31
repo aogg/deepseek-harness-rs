@@ -8,7 +8,7 @@ use dsh_agent::Agent;
 use dsh_invariants::{InvariantInstaller, InvariantRegistry};
 
 use crate::index::JobRegistry;
-use crate::types::{JobSnapshot, JobStatus};
+use crate::types::JobSnapshot;
 
 /// Full package name reserved with the invariant registry.
 pub const PACKAGE_NAME: &str = "@deepseek-ai/dsh-jobs";

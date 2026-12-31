@@ -24,7 +24,7 @@ use cordis::{ArcValue, Context, Plugin, PluginError};
 use dsh_agent::Agent;
 use dsh_brand::Branded;
 use dsh_scope::{NamedEntries, ScopeKey, ScopeLayer, ScopedLayers};
-use dsh_session::{Session, SessionId};
+use dsh_session::Session;
 use serde::{Deserialize, Serialize};
 
 /// The brand marker for [`CommandId`].

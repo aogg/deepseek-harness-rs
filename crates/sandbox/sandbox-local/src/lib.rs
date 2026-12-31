@@ -220,6 +220,7 @@ impl SandboxProvider for LocalSandboxProvider {
         argv: &[String],
         policy: &SandboxPolicy,
     ) -> Result<ConfinedArgv, SandboxUnavailableError> {
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut confined = self.confine(argv, policy)?;
         #[cfg(windows)]
         if self.platform == "win32" {

@@ -1760,6 +1760,7 @@ pub fn discover_browser_executable(explicit: Option<&Path>) -> Result<PathBuf, A
         }
     }
 
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let mut candidates = Vec::<PathBuf>::new();
     #[cfg(windows)]
     {

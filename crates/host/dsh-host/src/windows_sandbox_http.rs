@@ -6,8 +6,12 @@ pub(super) fn register(
     home: PathBuf,
     policy: crate::WebTrustPolicy,
 ) -> dsh_host_webserver::RouteDisposer {
-    use axum::body::{Body, to_bytes};
-    use http::{Method, Response, StatusCode, header};
+    use axum::body::Body;
+    #[cfg(windows)]
+    use axum::body::to_bytes;
+    use http::{Response, StatusCode, header};
+    #[cfg(windows)]
+    use http::Method;
     server.register(dsh_host_webserver::WebRoute {
         kind: dsh_host_webserver::WebRouteKind::Prefix,
         path: "/__dsh-windows-sandbox".into(),

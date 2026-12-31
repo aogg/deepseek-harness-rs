@@ -110,6 +110,7 @@ impl PortableTerminalHandle {
                 });
             }
         };
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut writer = match pair.master.take_writer() {
             Ok(writer) => writer,
             Err(error) => {
@@ -150,6 +151,7 @@ impl PortableTerminalHandle {
         }
 
         let writer = Arc::new(Mutex::new(Some(writer)));
+        #[cfg(windows)]
         let writer_for_reader = writer.clone();
         let (output_tx, output_rx) = futures::channel::mpsc::unbounded();
         let (reader_done_tx, reader_done_rx) = futures::channel::oneshot::channel();
@@ -159,6 +161,7 @@ impl PortableTerminalHandle {
             .spawn(move || {
                 let result = (|| -> Result<(), String> {
                     let mut buffer = vec![0u8; 16 * 1024];
+                    #[cfg(windows)]
                     let mut dsr_tail = Vec::<u8>::new();
                     #[cfg(windows)]
                     let mut startup_dsr_seeded = true;

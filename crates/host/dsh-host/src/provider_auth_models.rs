@@ -315,7 +315,7 @@ impl AccountAuth {
             merge_models(
                 &profile,
                 &self.catalogs.get(route, &scope),
-                (route == "deepseek-official" || route == "deepseek-account"),
+                route == "deepseek-official" || route == "deepseek-account",
             ),
         )
     }

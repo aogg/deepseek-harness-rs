@@ -517,7 +517,6 @@ impl LocalCredentialProvider {
                 .map_err(|error| error.to_string())?;
             #[cfg(unix)]
             {
-                use std::os::unix::fs::DirBuilderExt;
                 let mut builder = tokio::fs::DirBuilder::new();
                 builder.recursive(true);
                 builder.mode(0o700);

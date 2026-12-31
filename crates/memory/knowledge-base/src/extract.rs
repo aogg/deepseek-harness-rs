@@ -331,7 +331,10 @@ fn xlsx_sheet_text(xml: &str, shared: &[String]) -> Result<String, String> {
                     let attribute = attribute.map_err(|error| error.to_string())?;
                     if matches!(attribute.key.as_ref(), b"r" | b"t") {
                         let value = attribute
-                            .decode_and_unescape_value(reader.decoder())
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Explicit1_0,
+                                reader.decoder(),
+                            )
                             .map_err(|error| error.to_string())?
                             .into_owned();
                         if attribute.key.as_ref() == b"r" {

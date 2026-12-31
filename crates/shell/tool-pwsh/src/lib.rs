@@ -815,7 +815,7 @@ impl ToolPwshService {
                             }));
                         }
                         let allow_nonzero = args.get("allow_nonzero") == Some(&serde_json::Value::Bool(true));
-                        let mut request = ShellExecRequest::new(command.clone());
+                        let mut request = ShellExecRequest::new(command);
                         request.timeout_ms = timeout_ms;
                         if promote_on_timeout {
                             // The executor arms no deadline: the process keeps

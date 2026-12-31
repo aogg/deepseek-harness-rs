@@ -1,6 +1,6 @@
 //! Private job directories with a cross-process owner lease. Recovery only
 //! removes recognized, unlocked codec jobs and never walks arbitrary contents.
-use super::{AttachmentError, Path, PathBuf, VERSION, check_path, error, io_error};
+use super::{AttachmentError, Path, PathBuf, VERSION, check_path, io_error};
 use fs2::FileExt;
 use std::io::{Read, Seek, Write};
 

@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 pub(crate) fn install(
@@ -198,6 +197,7 @@ async fn render_pages(
     pages: &Value,
     signal: dsh_tools::AbortPredicate,
 ) -> Result<Value, String> {
+    use std::time::Duration;
     let script = directory.join("render-pages.ps1");
     tokio::fs::write(&script, include_bytes!("pdf_pages.ps1"))
         .await

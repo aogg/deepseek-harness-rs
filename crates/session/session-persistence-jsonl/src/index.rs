@@ -27,9 +27,11 @@ use dsh_session::{
 };
 use dsh_session_persistence::{
     NonpackedEventVisitor, PersistenceBackend, PersistenceCoordinator,
-    PersistenceCoordinatorOptions, SessionPersistenceApi, SessionReadForwardWindowRequest,
+    PersistenceCoordinatorOptions, SessionReadForwardWindowRequest,
     SessionReadWindowRequest, SessionReadWindowResult, StoredPrefix,
 };
+#[cfg(test)]
+use dsh_session_persistence::SessionPersistenceApi;
 use parking_lot::Mutex;
 
 use crate::format::{

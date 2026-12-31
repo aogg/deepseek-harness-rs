@@ -2131,7 +2131,7 @@ impl SubagentContinuationManager {
             return None;
         }
         let summary = settlement_summary(&child_id, terminal.stop_reason);
-        let mut content = settlement_content(&summary, terminal.output.as_deref(), omit_closing_text);
+        let content = settlement_content(&summary, terminal.output.as_deref(), omit_closing_text);
         let message = create_user_message(
             content,
             MessageSource::SubagentSettled {
