@@ -43,4 +43,4 @@ pub mod introspection;
 pub mod registry;
 
 pub use dsh_typert_protocol::remote::{RemoteError, RemoteOutcome};
-pub use registry::{LegacyFailure, LegacyInvoker, RemoteCallSignal, RemoteHandler, RemoteMethodRegistration, RemoteServiceRegistry};
+pub use registry::{LegacyFailure, LegacyInvoker, RemoteCallSignal, RemoteHandler, RemoteMethodRegistration, RemoteServiceRegistry, RemoteStream, RemoteStreamHandler};

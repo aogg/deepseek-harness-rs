@@ -32,6 +32,7 @@ pub fn install_remote(service: &Arc<ApiProxyService>) {
         invoker,
     );
     let _bridge_size = endpoints.len(); // diagnostic count; the registry owns the bindings now
+    crate::remote_mux::install(service, &registry);
     *service.typert.lock() = Some(registry);
 }
 

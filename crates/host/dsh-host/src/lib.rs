@@ -1714,9 +1714,8 @@ fn package_settings_defaults() -> Result<serde_json::Map<String, serde_json::Val
 fn migrate_legacy_theme_settings(
     mut document: indexmap::IndexMap<String, dsh_schemastery::Data>,
 ) -> indexmap::IndexMap<String, dsh_schemastery::Data> {
-    // Earlier themes and every skin are retired; they fall back to light.
-    const RETIRED: [&str; 16] = [
-        "system",
+    // Earlier themes and every skin are retired; they fall back to system.
+    const RETIRED: [&str; 15] = [
         "catppuccin",
         "dracula",
         "nord",
@@ -1744,7 +1743,7 @@ fn migrate_legacy_theme_settings(
     if should_migrate {
         theme.insert(
             "preference".to_string(),
-            dsh_schemastery::Data::String("light".to_string()),
+            dsh_schemastery::Data::String("system".to_string()),
         );
     }
     document
@@ -1778,9 +1777,8 @@ mod theme_settings_migration_tests {
     }
 
     #[test]
-    fn retired_theme_preferences_migrate_to_default_light() {
+    fn retired_theme_preferences_migrate_to_default_system() {
         for retired in [
-            "system",
             "catppuccin",
             "dracula",
             "nord",
@@ -1789,7 +1787,7 @@ mod theme_settings_migration_tests {
             "notion",
         ] {
             let migrated = migrate_legacy_theme_settings(document(retired));
-            assert_eq!(preference(&migrated), Some("light"));
+            assert_eq!(preference(&migrated), Some("system"));
         }
     }
 
@@ -1797,7 +1795,7 @@ mod theme_settings_migration_tests {
     fn retired_skin_preferences_migrate_to_light_and_modes_stay() {
         for skin in ["blue-fantasy", "deepseek-official", "xp"] {
             let migrated = migrate_legacy_theme_settings(document(skin));
-            assert_eq!(preference(&migrated), Some("light"));
+            assert_eq!(preference(&migrated), Some("system"));
         }
         for mode in ["light", "dark"] {
             let migrated = migrate_legacy_theme_settings(document(mode));
@@ -2547,6 +2545,194 @@ async fn pump_websocket_downlink(
     }
     signal.abort();
     Ok(())
+}
+
+async fn pump_remote_mux(
+    request: WebRequest,
+    socket: WebUpgraded,
+    api: Arc<ApiProxyService>,
+    policy: &WebTrustPolicy,
+) -> Result<(), WebHandlerError> {
+    if !trusted_web_request(&request, policy) {
+        return Err(WebHandlerError::new("forbidden"));
+    }
+    let mut websocket = accept_websocket(socket).await;
+    let Some(registry) = api.remote_gateway() else {
+        let _ = websocket.close(None).await;
+        return Ok(());
+    };
+    let (out_tx, mut out_rx) =
+        tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut streams: std::collections::HashMap<
+        String,
+        (dsh_typert_gateway::RemoteCallSignal, tokio::task::JoinHandle<()>),
+    > = std::collections::HashMap::new();
+    let mut heartbeat =
+        tokio::time::interval(std::time::Duration::from_secs(15));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if websocket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            outbound = out_rx.recv() => {
+                let Some(text) = outbound else { break; };
+                if websocket
+                    .send(Message::Text(text.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            incoming = websocket.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        handle_remote_mux_message(
+                            &text, &registry, &out_tx, &mut streams,
+                        );
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = websocket.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Binary(_)))
+                    | Some(Ok(Message::Frame(_))) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+    for (_, (signal, handle)) in streams.drain() {
+        signal.cancel();
+        handle.abort();
+    }
+    Ok(())
+}
+
+fn remote_mux_error_frame(stream_id: &str, error: &dsh_typert_gateway::RemoteError) -> String {
+    let details = if error.details.is_object() {
+        error.details.clone()
+    } else {
+        serde_json::json!({})
+    };
+    serde_json::json!({
+        "type": "error",
+        "streamId": stream_id,
+        "error": {
+            "code": error.code,
+            "message": error.message,
+            "details": details,
+        },
+    })
+    .to_string()
+}
+
+fn handle_remote_mux_message(
+    text: &str,
+    registry: &Arc<dsh_typert_gateway::RemoteServiceRegistry>,
+    out_tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    streams: &mut std::collections::HashMap<
+        String,
+        (dsh_typert_gateway::RemoteCallSignal, tokio::task::JoinHandle<()>),
+    >,
+) {
+    let Ok(message) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    let kind = message.get("type").and_then(serde_json::Value::as_str);
+    let Some(stream_id) = message
+        .get("streamId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    if stream_id.is_empty() {
+        return;
+    }
+    match kind {
+        Some("open") => {
+            let Some(endpoint) = message
+                .get("endpoint")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            else {
+                return;
+            };
+            if endpoint.is_empty() {
+                return;
+            }
+            if let Some((signal, handle)) = streams.remove(&stream_id) {
+                signal.cancel();
+                handle.abort();
+            }
+            let args = message
+                .get("payload")
+                .and_then(|payload| payload.get("args"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let signal = dsh_typert_gateway::RemoteCallSignal::new();
+            let task_signal = signal.clone();
+            let registry = registry.clone();
+            let tx = out_tx.clone();
+            let id = stream_id.clone();
+            let handle = tokio::spawn(async move {
+                match registry.open_stream(&endpoint, args, task_signal.clone()).await {
+                    Ok(mut stream) => loop {
+                        tokio::select! {
+                            biased;
+                            _ = task_signal.cancelled() => break,
+                            item = stream.next() => match item {
+                                Some(Ok(value)) => {
+                                    let frame = serde_json::json!({
+                                        "type": "item",
+                                        "streamId": id,
+                                        "value": value,
+                                    })
+                                    .to_string();
+                                    if tx.send(frame).is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Err(error)) => {
+                                    let _ = tx.send(remote_mux_error_frame(&id, &error));
+                                    break;
+                                }
+                                None => {
+                                    let frame = serde_json::json!({
+                                        "type": "end",
+                                        "streamId": id,
+                                    })
+                                    .to_string();
+                                    let _ = tx.send(frame);
+                                    break;
+                                }
+                            }
+                        }
+                    },
+                    Err(error) => {
+                        let _ = tx.send(remote_mux_error_frame(&id, &error));
+                    }
+                }
+            });
+            streams.insert(stream_id, (signal, handle));
+        }
+        Some("cancel") => {
+            if let Some((signal, handle)) = streams.remove(&stream_id) {
+                signal.cancel();
+                handle.abort();
+            }
+        }
+        Some("item") | Some("end") => {
+            // Downlink-only streams ignore uplink traffic.
+        }
+        _ => {}
+    }
 }
 
 async fn bridge_api_request(
@@ -4133,33 +4319,47 @@ fn compose_host_in_fiber(
         ));
     }
     let theme_preference_schema = dsh_schemastery::Schema::union(
-        [
-            "light",
-            "dark",
-            "blue-fantasy",
-            "harbor",
-            "xp",
-            "minecraft",
-            "trading",
-            "miku",
-            "deepseek-official",
-        ]
-        .into_iter()
-        .map(|choice| {
-            dsh_schemastery::Schema::constant(dsh_schemastery::Data::String(choice.to_string()))
-        })
-        .collect(),
+        ["light", "dark", "system"]
+            .into_iter()
+            .map(|choice| {
+                dsh_schemastery::Schema::constant(dsh_schemastery::Data::String(
+                    choice.to_string(),
+                ))
+            })
+            .collect(),
     )
-    .default(dsh_schemastery::Data::String("light".to_string()));
+    .default(dsh_schemastery::Data::String("system".to_string()));
+    let theme_font_size = |min: f64, max: f64, default: f64| {
+        dsh_schemastery::Schema::number()
+            .step(1.0)
+            .min(min)
+            .max(max)
+            .default(dsh_schemastery::Data::Number(default))
+    };
+    let theme_string = || {
+        dsh_schemastery::Schema::string()
+            .default(dsh_schemastery::Data::String(String::new()))
+    };
     settings
         .register(
             ctx,
             dsh_settings::settings_namespace("ui-theme")
                 .map_err(|error| format!("settings namespace: {error}"))?,
-            dsh_schemastery::Schema::object(indexmap::IndexMap::from([(
-                "preference".to_string(),
-                theme_preference_schema,
-            )])),
+            dsh_schemastery::Schema::object(indexmap::IndexMap::from([
+                ("preference".to_string(), theme_preference_schema),
+                ("fontSize".to_string(), theme_font_size(10.0, 22.0, 14.0)),
+                (
+                    "codeFontSize".to_string(),
+                    theme_font_size(10.0, 16.0, 11.0),
+                ),
+                (
+                    "terminalFontSize".to_string(),
+                    theme_font_size(10.0, 20.0, 13.0),
+                ),
+                ("textFontFamily".to_string(), theme_string()),
+                ("codeFontFamily".to_string(), theme_string()),
+                ("terminalFontFamily".to_string(), theme_string()),
+            ])),
             dsh_settings::SettingsRegisterOptions::default(),
         )
         .map_err(|error| format!("settings ui-theme: {error}"))?;
@@ -6117,6 +6317,16 @@ fn compose_host_in_fiber(
             Box::pin(
                 async move { pump_websocket_downlink(request, socket, api, &trust, true).await },
             )
+        }),
+    });
+    let remote_api = api_proxy.clone();
+    let remote_trust = trust.clone();
+    let _ = web_server.register_upgrade(WebUpgradeRoute {
+        path: "/api/remote.mux".to_string(),
+        handler: Arc::new(move |request, socket| {
+            let api = remote_api.clone();
+            let trust = remote_trust.clone();
+            Box::pin(async move { pump_remote_mux(request, socket, api, &trust).await })
         }),
     });
     artifacts::register(

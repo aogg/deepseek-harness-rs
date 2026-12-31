@@ -17,6 +17,7 @@ mod pending_subagent_prompts;
 mod prompt_files;
 pub mod proxy;
 mod public_event;
+pub mod remote_mux;
 mod queue_projection;
 mod remote_payload;
 pub mod session_export;

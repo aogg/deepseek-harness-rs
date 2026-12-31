@@ -1,0 +1,1072 @@
+//! Official 0.4-grammar Typert Remote surface served by the Rust host:
+//! the `/api/remote.mux` stream openers (`$events`, `workspace/follow`,
+//! `session/control`, `session/follow`) and native unary adapters over the
+//! existing legacy implementations.
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, Weak},
+};
+
+use dsh_typert_gateway::{
+    RemoteCallSignal, RemoteError, RemoteHandler, RemoteServiceRegistry, RemoteStream,
+};
+use dsh_typert_protocol::remote::{
+    RemoteMethodDescriptor, gateway_arguments_invalid, gateway_internal,
+};
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use crate::fetch::handler::{AbortSignal, ApiProxyCarrier};
+use crate::interactions::MuxResources;
+use crate::proxy::ApiProxyService;
+
+type ItemResult = Result<Value, RemoteError>;
+
+pub(crate) fn install(service: &Arc<ApiProxyService>, registry: &Arc<RemoteServiceRegistry>) {
+    install_unary_adapters(service, registry);
+    let events_weak = Arc::downgrade(service);
+    registry.register_stream(
+        "$events",
+        Arc::new(move |_args, signal| {
+            let weak = events_weak.clone();
+            Box::pin(async move {
+                let service = upgrade(&weak, "$events")?;
+                events_stream(service, signal).await
+            })
+        }),
+    );
+    let workspace_weak = Arc::downgrade(service);
+    registry.register_stream(
+        "workspace/follow",
+        Arc::new(move |_args, signal| {
+            let weak = workspace_weak.clone();
+            Box::pin(async move {
+                let service = upgrade(&weak, "workspace/follow")?;
+                workspace_follow_stream(service, signal).await
+            })
+        }),
+    );
+    let control_weak = Arc::downgrade(service);
+    registry.register_stream(
+        "session/control",
+        Arc::new(move |_args, signal| {
+            let weak = control_weak.clone();
+            Box::pin(async move {
+                let service = upgrade(&weak, "session/control")?;
+                session_control_stream(service, signal).await
+            })
+        }),
+    );
+    let follow_weak = Arc::downgrade(service);
+    registry.register_stream(
+        "session/follow",
+        Arc::new(move |args, signal| {
+            let weak = follow_weak.clone();
+            Box::pin(async move {
+                let service = upgrade(&weak, "session/follow")?;
+                session_follow_stream(service, args, signal).await
+            })
+        }),
+    );
+}
+
+fn upgrade(
+    weak: &Weak<ApiProxyService>,
+    endpoint: &str,
+) -> Result<Arc<ApiProxyService>, RemoteError> {
+    weak.upgrade()
+        .ok_or_else(|| gateway_internal(format!("{endpoint}: api proxy service is gone")))
+}
+
+fn uuid_v4() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Invoke one legacy client-request implementation with a flat payload.
+pub(crate) async fn invoke_legacy(
+    service: &Arc<ApiProxyService>,
+    method: &'static str,
+    payload: Value,
+) -> Result<Value, RemoteError> {
+    let request = crate::api::rpc::RpcRequest {
+        rpc_id: crate::api::rpc::rpc_id(uuid_v4()),
+        payload,
+    };
+    let abort = AbortSignal::new();
+    let response = ApiProxyCarrier::invoke(service.as_ref(), method, request, abort).await;
+    match response.result {
+        crate::api::rpc::RpcResult::Ok { value, .. } => Ok(value),
+        crate::api::rpc::RpcResult::Err { error, .. } => {
+            let wire = serde_json::to_value(&error).unwrap_or(Value::Null);
+            let code = wire
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("gateway/internal")
+                .to_string();
+            let details = wire.get("details").cloned().unwrap_or_else(|| json!({}));
+            let details = if details.is_object() { details } else { json!({}) };
+            Err(RemoteError::new(code, error.message().to_string(), details))
+        }
+    }
+}
+
+/// Unwrap the generated single-parameter Remote envelope
+/// (`{request: ...}` / `{_request: ...}`) into the legacy flat payload.
+fn unwrap_envelope(args: &Value) -> Value {
+    if let Some(object) = args.as_object() {
+        if object.len() == 1 {
+            if let Some(request) = object.get("request") {
+                return request.clone();
+            }
+            if let Some(request) = object.get("_request") {
+                return request.clone();
+            }
+        }
+    }
+    args.clone()
+}
+
+fn request_field(args: &Value) -> Result<Value, RemoteError> {
+    args.get("request").cloned().filter(Value::is_object).ok_or_else(|| {
+        gateway_arguments_invalid(
+            "remote",
+            "expected the generated Remote envelope {args:{request:...}}",
+            Some("request"),
+        )
+    })
+}
+
+fn projections_registry(
+    service: &ApiProxyService,
+) -> Option<Arc<dsh_session_projection::SessionProjectionRegistry>> {
+    service
+        .host_ctx()
+        .get_typed::<Arc<dsh_session_projection::SessionProjectionRegistry>>(
+            "sessionProjections",
+            false,
+        )
+        .map(|slot| slot.as_ref().clone())
+}
+
+/// Map one projection view from the Rust host's legacy shape to the rc.2
+/// wire shape the client expects. The model-selection view is
+/// `{lastUsed, next}` on the wire, while the legacy host emits the bare
+/// selection (or null).
+fn rc2_projection_value(key: &str, value: Value) -> Value {
+    if key == "modelSelection" {
+        let already_wire = value
+            .as_object()
+            .is_some_and(|object| object.contains_key("lastUsed") && object.contains_key("next"));
+        if !already_wire {
+            let selection = if value.is_object() { value } else { Value::Null };
+            return json!({"lastUsed": selection, "next": selection});
+        }
+    }
+    value
+}
+
+fn rc2_projection_values(values: &mut serde_json::Map<String, Value>) {
+    for (key, value) in values.iter_mut() {
+        if key == "modelSelection" {
+            let current = std::mem::replace(value, Value::Null);
+            *value = rc2_projection_value(key, current);
+        }
+    }
+}
+
+fn projection_baseline(service: &ApiProxyService, session: &dsh_session::Session) -> Value {
+    match projections_registry(service) {
+        Some(registry) => match registry.try_snapshot(session) {
+            Ok(snapshot) => {
+                let mut values = snapshot.values;
+                rc2_projection_values(&mut values);
+                json!({
+                    "asOfSeq": snapshot.as_of_seq,
+                    "values": Value::Object(values),
+                })
+            }
+            Err(_) => json!({
+                "asOfSeq": session.seq().get() as i64 - 1,
+                "values": {},
+            }),
+        },
+        None => json!({
+            "asOfSeq": session.seq().get() as i64 - 1,
+            "values": {},
+        }),
+    }
+}
+
+fn summary_json(service: &ApiProxyService, session: &dsh_session::Session) -> Option<Value> {
+    let registry = projections_registry(service);
+    let summary = service
+        .summarize_attached(session, registry.as_deref())
+        .ok()?;
+    let attached = service
+        .sessions()
+        .is_some_and(|store| store.get(session.id()).is_some());
+    let available = service
+        .agents()
+        .is_some_and(|agents| agents.get(session.id()).is_some());
+    let mut value = serde_json::to_value(summary).ok()?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("agentAvailable".into(), Value::Bool(available));
+        if let Some(projections) = object.get_mut("projections").and_then(Value::as_object_mut) {
+            projections.insert(
+                "kind".into(),
+                Value::String(if attached { "sequenced" } else { "cached" }.into()),
+            );
+            if let Some(values) = projections.get_mut("values").and_then(Value::as_object_mut) {
+                rc2_projection_values(values);
+            }
+        }
+    }
+    Some(value)
+}
+
+fn workspace_baseline(service: &ApiProxyService) -> Value {
+    let registry = service.workspace_registry();
+    let workspaces = registry
+        .as_ref()
+        .and_then(|registry| registry.list().ok())
+        .unwrap_or_default();
+    let archived: Vec<String> = registry
+        .as_ref()
+        .map(|registry| {
+            registry
+                .archived_session_ids()
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    let mut environments = Vec::new();
+    for workspace in workspaces {
+        let created_at = workspace.created_at();
+        let updated_at = workspace.updated_at();
+        let path = workspace.path();
+        let mut default_id = workspace.default_environment_id();
+        let mut env_views: Vec<Value> = workspace
+            .environments()
+            .into_iter()
+            .map(|environment| {
+                json!({
+                    "environmentId": environment.environment_id,
+                    "resources": environment.resources.into_iter().map(|resource| json!({
+                        "kind": resource.kind,
+                        "path": resource.path,
+                    })).collect::<Vec<_>>(),
+                    "createdAt": environment.created_at,
+                    "updatedAt": environment.updated_at,
+                })
+            })
+            .collect();
+        if default_id.is_empty()
+            || !env_views
+                .iter()
+                .any(|env| env["environmentId"].as_str() == Some(default_id.as_str()))
+        {
+            let synthesized = if default_id.is_empty() {
+                format!("env-{}", workspace.id())
+            } else {
+                default_id.clone()
+            };
+            env_views.push(json!({
+                "environmentId": synthesized,
+                "resources": [{"kind": "dir", "path": path}],
+                "createdAt": created_at,
+                "updatedAt": updated_at,
+            }));
+            default_id = synthesized;
+        }
+        if let Some(environment) = env_views
+            .iter()
+            .find(|env| env["environmentId"].as_str() == Some(default_id.as_str()))
+            .cloned()
+        {
+            environments.push(environment);
+        }
+        items.push(json!({
+            "workspaceId": workspace.id().to_string(),
+            "defaultEnvironmentId": default_id,
+            "path": path,
+            "title": workspace.title(),
+            "sessionIds": workspace.session_ids().iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            "createdAt": created_at,
+            "updatedAt": updated_at,
+        }));
+    }
+    json!({
+        "items": items,
+        "environments": environments,
+        "archivedSessionIds": archived,
+        "pinnedSessionIds": [],
+    })
+}
+
+fn channel_stream(
+    rx: mpsc::UnboundedReceiver<ItemResult>,
+    signal: RemoteCallSignal,
+    resources: MuxResources,
+) -> RemoteStream {
+    Box::pin(futures::stream::unfold(
+        (rx, signal, resources),
+        |(mut rx, signal, resources)| async move {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => None,
+                item = rx.recv() => item.map(|value| (value, (rx, signal, resources))),
+            }
+        },
+    ))
+}
+
+fn take_disposer(ctx: &cordis::Context, disposer: cordis::Disposer) -> cordis::Disposer {
+    let _ = ctx.fiber.disposables.delete(&disposer);
+    disposer
+}
+
+async fn events_stream(
+    service: Arc<ApiProxyService>,
+    signal: RemoteCallSignal,
+) -> Result<RemoteStream, RemoteError> {
+    let (tx, rx) = mpsc::unbounded_channel::<ItemResult>();
+    let client_id = uuid_v4();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let _ = tx.send(Ok(json!({
+        "type": "ready",
+        "clientId": client_id,
+        "host": {"home": home},
+    })));
+    let ctx = service.host_ctx().clone();
+    let mut disposers = Vec::new();
+
+    // session/created → api-session/added
+    {
+        let tx = tx.clone();
+        let service = service.clone();
+        let disposer = ctx
+            .on(
+                "session/created",
+                Arc::new(move |_dispatch_ctx, args| {
+                    let tx = tx.clone();
+                    let service = service.clone();
+                    Box::pin(async move {
+                        if let Some(session) = args
+                            .first()
+                            .and_then(|value| cordis::downcast::<dsh_session::Session>(value))
+                        {
+                            if let Some(summary) = summary_json(&service, session) {
+                                let _ = tx.send(Ok(json!({
+                                    "type": "emit",
+                                    "event": "api-session/added",
+                                    "args": [summary],
+                                })));
+                            }
+                        }
+                        None
+                    })
+                }),
+                cordis::EventOptions::default().global(true),
+            )
+            .await;
+        disposers.push(take_disposer(&ctx, disposer));
+    }
+    // workspace/session-deleted → api-session/removed
+    {
+        let tx = tx.clone();
+        let disposer = ctx
+            .on(
+                "workspace/session-deleted",
+                Arc::new(move |_dispatch_ctx, args| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(session_id) = args
+                            .first()
+                            .and_then(|value| cordis::downcast::<dsh_session::SessionId>(value))
+                        {
+                            let _ = tx.send(Ok(json!({
+                                "type": "emit",
+                                "event": "api-session/removed",
+                                "args": [session_id.to_string()],
+                            })));
+                        }
+                        None
+                    })
+                }),
+                cordis::EventOptions::default().global(true),
+            )
+            .await;
+        disposers.push(take_disposer(&ctx, disposer));
+    }
+    // agent/status → api-session/status
+    {
+        let tx = tx.clone();
+        let disposer = ctx
+            .on(
+                "agent/status",
+                Arc::new(move |_dispatch_ctx, args| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        if let Some(payload) = args.first().and_then(|value| {
+                            cordis::downcast::<dsh_agent::AgentStatusPayload>(value)
+                        }) {
+                            let running = payload.status == dsh_agent::AgentStatus::Running;
+                            let _ = tx.send(Ok(json!({
+                                "type": "emit",
+                                "event": "api-session/status",
+                                "args": [payload.agent.id().to_string(), running],
+                            })));
+                        }
+                        None
+                    })
+                }),
+                cordis::EventOptions::default().global(true),
+            )
+            .await;
+        disposers.push(take_disposer(&ctx, disposer));
+    }
+    // session/event user/message → api-session/activity
+    {
+        let tx = tx.clone();
+        let disposer = ctx
+            .on(
+                "session/event",
+                Arc::new(move |_dispatch_ctx, args| {
+                    let tx = tx.clone();
+                    Box::pin(async move {
+                        let session = args
+                            .first()
+                            .and_then(|value| cordis::downcast::<dsh_session::Session>(value));
+                        let event = args
+                            .get(1)
+                            .and_then(|value| cordis::downcast::<dsh_session::SessionEvent>(value));
+                        if let (Some(session), Some(event)) = (session, event) {
+                            if event.type_ == "user/message" {
+                                let _ = tx.send(Ok(json!({
+                                    "type": "emit",
+                                    "event": "api-session/activity",
+                                    "args": [session.id().to_string(), event.time],
+                                })));
+                            }
+                        }
+                        None
+                    })
+                }),
+                cordis::EventOptions::default().global(true),
+            )
+            .await;
+        disposers.push(take_disposer(&ctx, disposer));
+    }
+
+    let resources = MuxResources::listeners(disposers);
+    Ok(channel_stream(rx, signal, resources))
+}
+
+async fn workspace_follow_stream(
+    service: Arc<ApiProxyService>,
+    signal: RemoteCallSignal,
+) -> Result<RemoteStream, RemoteError> {
+    let (tx, rx) = mpsc::unbounded_channel::<ItemResult>();
+    let baseline = workspace_baseline(&service);
+    let _ = tx.send(Ok(json!({"type": "baseline", "value": baseline})));
+    let ctx = service.host_ctx().clone();
+    let tx_for_listener = tx.clone();
+    let service_for_listener = service.clone();
+    let disposer = ctx
+        .on(
+            "domain/changed",
+            Arc::new(move |_dispatch_ctx, args| {
+                let tx = tx_for_listener.clone();
+                let service = service_for_listener.clone();
+                Box::pin(async move {
+                    if let Some(change) = args
+                        .first()
+                        .and_then(|value| cordis::downcast::<dsh_storage_domain::DomainChanged>(value))
+                    {
+                        let domain = match change {
+                            dsh_storage_domain::DomainChanged::Put { domain, .. } => domain.as_str(),
+                            dsh_storage_domain::DomainChanged::Deleted { domain, .. } => domain.as_str(),
+                        };
+                        if domain == "workspace" {
+                            let _ = tx.send(Ok(json!({
+                                "type": "replace",
+                                "value": workspace_baseline(&service),
+                            })));
+                        }
+                    }
+                    None
+                })
+            }),
+            cordis::EventOptions::default().global(true),
+        )
+        .await;
+    let resources = MuxResources::listeners(vec![take_disposer(&ctx, disposer)]);
+    Ok(channel_stream(rx, signal, resources))
+}
+
+async fn session_control_stream(
+    service: Arc<ApiProxyService>,
+    signal: RemoteCallSignal,
+) -> Result<RemoteStream, RemoteError> {
+    let (tx, rx) = mpsc::unbounded_channel::<ItemResult>();
+    let mut projections = serde_json::Map::new();
+    if let Some(store) = service.sessions() {
+        for session in store.list() {
+            projections.insert(
+                session.id().to_string(),
+                projection_baseline(&service, &session),
+            );
+        }
+    }
+    let _ = tx.send(Ok(json!({
+        "type": "baseline",
+        "value": {"projections": Value::Object(projections)},
+    })));
+    let ctx = service.host_ctx().clone();
+    let mut disposers = Vec::new();
+    if let Some(registry) = projections_registry(&service) {
+        let tx = tx.clone();
+        let listener: dsh_session_projection::ProjectionChangeListener =
+            Arc::new(move |session, key, value, seq| {
+                let value = rc2_projection_value(key, value.clone());
+                let _ = tx.send(Ok(json!({
+                    "type": "projection",
+                    "sessionId": session.id().to_string(),
+                    "seq": seq,
+                    "changes": [{"key": key, "val": value}],
+                })));
+            });
+        let disposer = registry.on_changed(&ctx, listener);
+        disposers.push(take_disposer(&ctx, disposer));
+    }
+    let resources = MuxResources::listeners(disposers);
+    Ok(channel_stream(rx, signal, resources))
+}
+
+async fn session_follow_stream(
+    service: Arc<ApiProxyService>,
+    args: Value,
+    signal: RemoteCallSignal,
+) -> Result<RemoteStream, RemoteError> {
+    let request = request_field(&args)?;
+    let address = request.get("address").cloned().unwrap_or(Value::Null);
+    let Some(session_id) = address.get("sessionId").and_then(Value::as_str) else {
+        return Err(gateway_arguments_invalid(
+            "session/follow",
+            "address.sessionId is required",
+            Some("request"),
+        ));
+    };
+    let id = dsh_session::session_id(session_id);
+    let Some(session) = service.sessions().and_then(|store| store.get(&id)) else {
+        return Err(RemoteError::new(
+            "session/not-found",
+            format!("session {session_id} is not attached"),
+            json!({"sessionId": session_id}),
+        ));
+    };
+
+    let (tx, rx) = mpsc::unbounded_channel::<ItemResult>();
+    let ctx = service.host_ctx().clone();
+    let target = id.clone();
+    let tx_for_listener = tx.clone();
+    let disposer = ctx
+        .on(
+            "session/event",
+            Arc::new(move |_dispatch_ctx, args| {
+                let tx = tx_for_listener.clone();
+                let target = target.clone();
+                Box::pin(async move {
+                    let session = args
+                        .first()
+                        .and_then(|value| cordis::downcast::<dsh_session::Session>(value));
+                    let event = args
+                        .get(1)
+                        .and_then(|value| cordis::downcast::<dsh_session::SessionEvent>(value));
+                    if let (Some(session), Some(event)) = (session, event) {
+                        if session.id() == &target {
+                            let event = crate::public_event::clone_for_browser(event);
+                            if let Ok(value) = serde_json::to_value(&event) {
+                                let _ = tx.send(Ok(json!({"type": "event", "event": value})));
+                            }
+                        }
+                    }
+                    None
+                })
+            }),
+            cordis::EventOptions::default().global(true),
+        )
+        .await;
+    let resources = MuxResources::listeners(vec![take_disposer(&ctx, disposer)]);
+
+    let events = session.events();
+    let cursor = events
+        .last()
+        .map(|event| event.seq.get() as i64)
+        .unwrap_or(-1);
+    let records: Vec<Value> = events
+        .iter()
+        .map(|event| {
+            json!({
+                "type": "event",
+                "event": serde_json::to_value(crate::public_event::PublicEvent(event))
+                    .unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let header = serde_json::to_value(session.header()).unwrap_or(Value::Null);
+    let snapshot = json!({
+        "type": "snapshot",
+        "header": header,
+        "cursor": cursor,
+        "records": records,
+        "hasMore": false,
+        "projections": projection_baseline(&service, &session),
+        "assistantStream": {"revision": 0},
+    });
+
+    let tail = channel_stream(rx, signal, resources);
+    let filtered = futures::StreamExt::filter_map(tail, move |item| async move {
+        if let Ok(value) = &item {
+            if value.get("type").and_then(Value::as_str) == Some("event") {
+                let seq = value
+                    .pointer("/event/seq")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MIN);
+                if seq <= cursor {
+                    return None;
+                }
+            }
+        }
+        Some(item)
+    });
+    Ok(Box::pin(futures::StreamExt::chain(
+        futures::stream::once(async move { Ok(snapshot) }),
+        filtered,
+    )))
+}
+
+fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteServiceRegistry>) {
+    // Generic native adapters: every legacy method becomes reachable with
+    // the official args envelope and unwraps its single `request` payload.
+    for legacy in crate::api::rpc_map::CLIENT_REQUEST_METHODS {
+        let Some((namespace, method)) = legacy.split_once('.') else {
+            continue;
+        };
+        let weak = Arc::downgrade(service);
+        let endpoint = legacy.replace('.', "/");
+        let handler: RemoteHandler = Arc::new(move |args, _signal| {
+            let weak = weak.clone();
+            let endpoint = endpoint.clone();
+            Box::pin(async move {
+                let service = upgrade(&weak, &endpoint)?;
+                let payload = unwrap_envelope(&args);
+                invoke_legacy(&service, legacy, payload).await
+            }) as BoxFuture<'static, ItemResult>
+        });
+        registry.register_native_method(
+            RemoteMethodDescriptor::direct(namespace, method),
+            handler,
+        );
+    }
+
+    // session/create: legacy payload already matches the official request.
+    register_unary(registry, service, "session", "create", |service, args, _signal| {
+        Box::pin(async move {
+            let request = request_field(&args)?;
+            invoke_legacy(&service, "session.create", request).await
+        })
+    });
+
+    // session/list: legacy rows + rc.2 `agentAvailable` and projections kind.
+    register_unary(registry, service, "session", "list", |service, args, _signal| {
+        Box::pin(async move {
+            let payload = args
+                .get("_request")
+                .or_else(|| args.get("request"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut value = invoke_legacy(&service, "session.list", payload).await?;
+            let attached: HashSet<String> = service
+                .sessions()
+                .map(|store| {
+                    store
+                        .list()
+                        .iter()
+                        .map(|session| session.id().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let agents = service.agents();
+            if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+                for item in items {
+                    let id = item
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let is_attached = attached.contains(&id);
+                    let available = agents.as_ref().is_some_and(|registry| {
+                        registry.get(&dsh_session::session_id(id.clone())).is_some()
+                    });
+                    if let Some(object) = item.as_object_mut() {
+                        object.insert("agentAvailable".into(), Value::Bool(available));
+                        if let Some(projections) =
+                            object.get_mut("projections").and_then(Value::as_object_mut)
+                        {
+                            projections.insert(
+                                "kind".into(),
+                                Value::String(
+                                    if is_attached { "sequenced" } else { "cached" }.into(),
+                                ),
+                            );
+                            if let Some(values) =
+                                projections.get_mut("values").and_then(Value::as_object_mut)
+                            {
+                                rc2_projection_values(values);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(value)
+        })
+    });
+
+    // session/prompt: unwrap request.
+    register_unary(registry, service, "session", "prompt", |service, args, _signal| {
+        Box::pin(async move {
+            let request = request_field(&args)?;
+            invoke_legacy(&service, "session.prompt", request).await
+        })
+    });
+
+    for (endpoint_method, legacy) in [
+        ("rename", "session.rename"),
+        ("selectModel", "session.selectModel"),
+        ("cancel", "session.cancel"),
+        ("updateQueue", "session.updateQueue"),
+        ("fork", "session.fork"),
+    ] {
+        register_unary(
+            registry,
+            service,
+            "session",
+            endpoint_method,
+            move |service, args, _signal| {
+                Box::pin(async move {
+                    let request = request_field(&args)?;
+                    invoke_legacy(&service, legacy, request).await
+                })
+            },
+        );
+    }
+
+    // workspace/initializeDefault: first-use default Workspace (or the
+    // first existing one). Legacy `workspace.create` owns the durable record.
+    register_unary(
+        registry,
+        service,
+        "workspace",
+        "initializeDefault",
+        |service, _args, _signal| {
+            Box::pin(async move {
+                let baseline = workspace_baseline(&service);
+                if let Some(first) = baseline
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                {
+                    return Ok(json!({"workspace": first}));
+                }
+                if service
+                    .sessions()
+                    .is_some_and(|store| !store.list().is_empty())
+                {
+                    return Ok(Value::Null);
+                }
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let documents = std::process::Command::new("xdg-user-dir")
+                    .arg("DOCUMENTS")
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .and_then(|output| String::from_utf8(output.stdout).ok())
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty() && value != &home)
+                    .unwrap_or_else(|| format!("{home}/Documents"));
+                let directory = format!("{documents}/deepseek-harness/default-workspace");
+                std::fs::create_dir_all(&directory)
+                    .map_err(|error| gateway_internal(format!("initializeDefault: {error}")))?;
+                let value =
+                    invoke_legacy(&service, "workspace.create", json!({"path": directory}))
+                        .await?;
+                Ok(json!({"workspace": value.get("workspace").cloned().unwrap_or(Value::Null)}))
+            })
+        },
+    );
+
+    // agentPresets/list + select: rc.2 roster vocabulary over the legacy
+    // agentPreset implementation.
+    register_unary(registry, service, "agentPresets", "list", |service, _args, _signal| {
+        Box::pin(async move {
+            let value = invoke_legacy(&service, "agentPreset.list", json!({})).await?;
+            Ok(json!({"presets": value.get("presets").cloned().unwrap_or_else(|| json!([]))}))
+        })
+    });
+    register_unary(registry, service, "agentPresets", "select", |service, args, _signal| {
+        Box::pin(async move {
+            let agent_id = args
+                .get("agentId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| gateway_arguments_invalid("agentPresets/select", "agentId is required", Some("agentId")))?;
+            let agent_preset = args
+                .get("agentPreset")
+                .and_then(Value::as_str)
+                .ok_or_else(|| gateway_arguments_invalid("agentPresets/select", "agentPreset is required", Some("agentPreset")))?;
+            let value = invoke_legacy(
+                &service,
+                "agentPreset.select",
+                json!({"sessionId": agent_id, "agentPreset": agent_preset}),
+            )
+            .await?;
+            Ok(value
+                .get("agentPreset")
+                .cloned()
+                .unwrap_or_else(|| json!(agent_preset)))
+        })
+    });
+
+    // skills/list: rc.2 plural endpoint over the legacy skill.list payload.
+    register_unary(registry, service, "skills", "list", |service, args, _signal| {
+        Box::pin(async move {
+            let request = request_field(&args)?;
+            invoke_legacy(&service, "skill.list", request).await
+        })
+    });
+
+    // permissionPresets/catalog: the composed permission options the
+    // composer selector reads.
+    register_unary(
+        registry,
+        service,
+        "permissionPresets",
+        "catalog",
+        |_service, _args, _signal| {
+            Box::pin(async move {
+                Ok(json!({
+                    "options": [
+                        {
+                            "value": "read-only",
+                            "name": "Read only",
+                            "description": "Read files without writing anything.",
+                        },
+                        {
+                            "value": "workspace-write",
+                            "name": "Workspace write",
+                            "description": "Write inside the workspace and permitted temporary directories; wider retries require approval.",
+                        },
+                        {
+                            "value": "danger-full-access",
+                            "name": "Full access",
+                            "description": "Full file access without approval prompts.",
+                        },
+                    ],
+                    "defaultOptions": [
+                        {"value": "workspace-write", "name": "Workspace write"},
+                        {"value": "danger-full-access", "name": "Full access"},
+                    ],
+                    "defaultPreset": "workspace-write",
+                }))
+            })
+        },
+    );
+
+    // web/listProviders: registered web search/fetch providers. The Rust
+    // host has no web provider registry on this surface; answer an empty list.
+    register_unary(registry, service, "web", "listProviders", |_service, _args, _signal| {
+        Box::pin(async move { Ok(json!({"search": [], "fetch": []})) })
+    });
+
+    // remoteConnection/status: QR login status for the settings panel.
+    register_unary(registry, service, "remoteConnection", "status", |_service, _args, _signal| {
+        Box::pin(async move {
+            Ok(json!({
+                "url": "",
+                "availability": "unreachable-host",
+                "loginUrlAllowed": false,
+                "ticket": "none",
+                "pollIntervalMs": 5000,
+            }))
+        })
+    });
+
+    // dynamicCordisRunner: the dynamic-package panel is not hosted here;
+    // answer empty inventory and accept inspect manifests.
+    register_unary(registry, service, "dynamicCordisRunner", "inventory", |_service, _args, _signal| {
+        Box::pin(async move { Ok(json!([])) })
+    });
+    register_unary(
+        registry,
+        service,
+        "dynamicCordisRunner",
+        "syncInspectManifest",
+        |_service, _args, _signal| Box::pin(async move { Ok(Value::Null) }),
+    );
+
+    // session/projections: one consistent projection cut.
+    register_unary(registry, service, "session", "projections", |service, args, _signal| {
+        Box::pin(async move {
+            let request = request_field(&args)?;
+            let Some(session_id) = request.get("sessionId").and_then(Value::as_str) else {
+                return Err(gateway_arguments_invalid(
+                    "session/projections",
+                    "sessionId is required",
+                    Some("request"),
+                ));
+            };
+            let id = dsh_session::session_id(session_id);
+            let Some(session) = service.sessions().and_then(|store| store.get(&id)) else {
+                return Ok(Value::Null);
+            };
+            let Some(registry) = projections_registry(&service) else {
+                return Ok(Value::Null);
+            };
+            let snapshot = registry
+                .try_snapshot(&session)
+                .map_err(|error| gateway_internal(format!("session/projections: {error}")))?;
+            let mut values = snapshot.values;
+            rc2_projection_values(&mut values);
+            Ok(json!({
+                "kind": "sequenced",
+                "asOfSeq": snapshot.as_of_seq,
+                "values": Value::Object(values),
+            }))
+        })
+    });
+
+    // session/state: passive live state snapshot.
+    register_unary(registry, service, "session", "state", |service, args, _signal| {
+        Box::pin(async move {
+            let request = request_field(&args)?;
+            let Some(session_id) = request.get("sessionId").and_then(Value::as_str) else {
+                return Err(gateway_arguments_invalid(
+                    "session/state",
+                    "sessionId is required",
+                    Some("request"),
+                ));
+            };
+            let id = dsh_session::session_id(session_id);
+            let session = service.sessions().and_then(|store| store.get(&id));
+            let attached = session.is_some();
+            let running = service
+                .agents()
+                .and_then(|agents| agents.get(&id))
+                .is_some_and(|agent| agent.status() == dsh_agent::AgentStatus::Running);
+            let cursor = session
+                .map(|session| session.seq().get() as i64 - 1)
+                .unwrap_or(-1);
+            Ok(json!({
+                "cursor": cursor,
+                "active": attached,
+                "running": running,
+                "queue": if attached { json!([]) } else { Value::Null },
+                "pendingInput": [],
+            }))
+        })
+    });
+
+    // session/events: backward history page of durable wire events.
+    register_unary(registry, service, "session", "events", |service, args, _signal| {
+        Box::pin(async move {
+            let request = request_field(&args)?;
+            let address = request.get("address").cloned().unwrap_or(Value::Null);
+            let Some(session_id) = address.get("sessionId").and_then(Value::as_str) else {
+                return Err(gateway_arguments_invalid(
+                    "session/events",
+                    "address.sessionId is required",
+                    Some("request"),
+                ));
+            };
+            let id = dsh_session::session_id(session_id);
+            let Some(session) = service.sessions().and_then(|store| store.get(&id)) else {
+                return Ok(json!({"records": [], "hasMore": false, "cursor": -1}));
+            };
+            let events = session.events();
+            let through = request
+                .get("throughSeq")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX);
+            let before = request
+                .get("beforeSeq")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX);
+            let max_messages = request
+                .get("maxMessages")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .max(1) as usize;
+            let mut selected: Vec<&dsh_session::SessionEvent> = events
+                .iter()
+                .filter(|event| {
+                    let seq = event.seq.get() as i64;
+                    seq <= through && seq < before
+                })
+                .collect();
+            let total = selected.len();
+            if total > max_messages {
+                selected = selected.split_off(total - max_messages);
+            }
+            let records: Vec<Value> = selected
+                .iter()
+                .map(|event| {
+                    json!({
+                        "type": "event",
+                        "event": serde_json::to_value(crate::public_event::PublicEvent(event))
+                            .unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+            let cursor = selected
+                .last()
+                .map(|event| event.seq.get() as i64)
+                .unwrap_or(-1);
+            Ok(json!({
+                "records": records,
+                "hasMore": total > selected.len(),
+                "cursor": cursor,
+            }))
+        })
+    });
+}
+
+fn register_unary<F>(
+    registry: &Arc<RemoteServiceRegistry>,
+    service: &Arc<ApiProxyService>,
+    namespace: &str,
+    method: &str,
+    handler: F,
+) where
+    F: Fn(Arc<ApiProxyService>, Value, RemoteCallSignal) -> BoxFuture<'static, ItemResult>
+        + Send
+        + Sync
+        + 'static,
+{
+    let weak = Arc::downgrade(service);
+    let endpoint = format!("{namespace}/{method}");
+    let handler = Arc::new(handler);
+    let remote: RemoteHandler = Arc::new(move |args, signal| {
+        let weak = weak.clone();
+        let handler = handler.clone();
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            let service = upgrade(&weak, &endpoint)?;
+            handler(service, args, signal).await
+        })
+    });
+    registry.register_native_method(RemoteMethodDescriptor::direct(namespace, method), remote);
+}

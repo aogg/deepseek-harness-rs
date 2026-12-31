@@ -1722,6 +1722,19 @@ impl Drop for ControlAgentLease {
 }
 
 impl ApiProxyService {
+    /// The installed Typert Remote gateway registry (present once
+    /// `install_remote` ran during service installation).
+    pub fn remote_gateway(
+        &self,
+    ) -> Option<Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
+        self.typert.lock().clone()
+    }
+
+    /// The Cordis host context this service was installed on.
+    pub(crate) fn host_ctx(&self) -> &cordis::Context {
+        &self.ctx
+    }
+
     /// Same ownership and single-flight resume boundary used by session RPCs.
     pub async fn resolve_control_agent(
         self: &Arc<Self>,
@@ -1903,7 +1916,7 @@ impl ApiProxyService {
             .map(|slot| slot.as_ref().clone())
     }
 
-    fn agents(&self) -> Option<Arc<dsh_agent::AgentRegistry>> {
+    pub(crate) fn agents(&self) -> Option<Arc<dsh_agent::AgentRegistry>> {
         self.ctx
             .get_typed::<Arc<dsh_agent::AgentRegistry>>("agents", false)
             .map(|slot| slot.as_ref().clone())
@@ -1980,7 +1993,7 @@ impl ApiProxyService {
         .await
     }
 
-    fn sessions(&self) -> Option<Arc<dsh_session::SessionStore>> {
+    pub(crate) fn sessions(&self) -> Option<Arc<dsh_session::SessionStore>> {
         self.ctx
             .get_typed::<Arc<dsh_session::SessionStore>>("sessions", false)
             .map(|slot| slot.as_ref().clone())
@@ -3819,7 +3832,7 @@ enum SettingsWrite {
 }
 
 impl ApiProxyService {
-    fn workspace_registry(&self) -> Option<Arc<dsh_workspace::WorkspaceRegistry>> {
+    pub(crate) fn workspace_registry(&self) -> Option<Arc<dsh_workspace::WorkspaceRegistry>> {
         self.ctx
             .get_typed::<Arc<dsh_workspace::WorkspaceRegistry>>("workspaceRegistry", false)
             .map(|slot| slot.as_ref().clone())
@@ -4915,7 +4928,7 @@ impl ApiProxyService {
 impl ApiProxyService {
     /// Summarize one attached session (TS `summarize` core fields; the
     /// projection block arrives with the projection milestone).
-    fn summarize_attached(
+    pub(crate) fn summarize_attached(
         &self,
         session: &dsh_session::Session,
         projections: Option<&dsh_session_projection::SessionProjectionRegistry>,

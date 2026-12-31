@@ -14,7 +14,7 @@ use dsh_typert_protocol::remote::{
     gateway_arguments_invalid, gateway_cancelled, gateway_internal, gateway_invocation_unavailable,
     gateway_signature_invalid,
 };
-use futures::{FutureExt, future::BoxFuture};
+use futures::{FutureExt, future::BoxFuture, stream::BoxStream};
 use parking_lot::{Mutex, RwLock};
 
 /// Clonable cancellation flag standing in for the TS `AbortSignal` call
@@ -69,12 +69,28 @@ pub type RemoteHandler = Arc<
         + Sync,
 >;
 
+/// One stream opener: named wire arguments in, a JSON item stream out.
+pub type RemoteStream = BoxStream<'static, Result<serde_json::Value, RemoteError>>;
+pub type RemoteStreamHandler = Arc<
+    dyn Fn(serde_json::Value, RemoteCallSignal) -> BoxFuture<'static, Result<RemoteStream, RemoteError>>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct RegistryEntry {
     pub endpoint: String,
     pub descriptor: RemoteMethodDescriptor,
     pub handler: RemoteHandler,
+    /// Native official-grammar override: the HTTP carrier prefers the
+    /// Typert envelope for this endpoint over the legacy table.
+    pub native: bool,
     /// Back reference used to withdraw exactly this registration.
     pub registry: Weak<RemoteServiceRegistry>,
+}
+
+pub(crate) struct StreamEntry {
+    pub endpoint: String,
+    pub handler: RemoteStreamHandler,
 }
 
 /// One registration; [`RemoteMethodRegistration::remove`] withdraws exactly
@@ -107,6 +123,7 @@ impl RemoteMethodRegistration {
 /// existing endpoint atomically.
 pub struct RemoteServiceRegistry {
     methods: RwLock<HashMap<String, Arc<RegistryEntry>>>,
+    streams: RwLock<HashMap<String, Arc<StreamEntry>>>,
     /// Registration-order endpoint list for stable snapshots.
     order: Mutex<Vec<String>>,
     /// Deadline applied to every dispatch.
@@ -128,6 +145,7 @@ impl RemoteServiceRegistry {
     fn new_body(default_timeout: Duration) -> Self {
         Self {
             methods: RwLock::new(HashMap::new()),
+            streams: RwLock::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             default_timeout,
         }
@@ -147,6 +165,7 @@ impl RemoteServiceRegistry {
             endpoint: endpoint.clone(),
             descriptor: descriptor.clone(),
             handler,
+            native: false,
             registry: Arc::downgrade(self),
         });
         {
@@ -159,6 +178,94 @@ impl RemoteServiceRegistry {
         RemoteMethodRegistration {
             descriptor,
             entry,
+        }
+    }
+
+    /// Register one native official-grammar unary method. Unlike the legacy
+    /// bridge registrations, the HTTP carrier prefers the Typert envelope for
+    /// these endpoints over the legacy dotted table.
+    pub fn register_native_method(
+        self: &Arc<Self>,
+        descriptor: RemoteMethodDescriptor,
+        handler: RemoteHandler,
+    ) -> RemoteMethodRegistration {
+        let registration = self.register_method(descriptor, handler);
+        let endpoint = registration.descriptor.endpoint();
+        let current = self.methods.read().get(&endpoint).cloned();
+        if let Some(entry) = current {
+            let native = Arc::new(RegistryEntry {
+                endpoint: entry.endpoint.clone(),
+                descriptor: entry.descriptor.clone(),
+                handler: entry.handler.clone(),
+                native: true,
+                registry: entry.registry.clone(),
+            });
+            self.methods.write().insert(endpoint, native);
+        }
+        registration
+    }
+
+    /// Register one stream endpoint opener (official mode: stream).
+    pub fn register_stream(&self, endpoint: &str, handler: RemoteStreamHandler) {
+        let entry = Arc::new(StreamEntry {
+            endpoint: endpoint.to_string(),
+            handler,
+        });
+        self.streams.write().insert(endpoint.to_string(), entry);
+    }
+
+    /// Whether a live native unary override exists for this endpoint.
+    pub fn has_native(&self, endpoint: &str) -> bool {
+        self.methods
+            .read()
+            .get(endpoint)
+            .is_some_and(|entry| entry.native)
+    }
+
+    /// Open one stream endpoint: validate args, run the opener under the
+    /// registry deadline and cancellation lifetime.
+    pub async fn open_stream(
+        self: &Arc<Self>,
+        endpoint: &str,
+        args: serde_json::Value,
+        signal: RemoteCallSignal,
+    ) -> Result<RemoteStream, RemoteError> {
+        let entry = self.streams.read().get(endpoint).cloned();
+        let Some(entry) = entry else {
+            return Err(gateway_invocation_unavailable(endpoint));
+        };
+        if !args.is_object() {
+            return Err(gateway_arguments_invalid(
+                endpoint,
+                "Remote arguments must be a JSON object",
+                Some("args"),
+            ));
+        }
+        let handler = entry.handler.clone();
+        let future = handler(args, signal.clone());
+        let invocation = async move {
+            tokio::select! {
+                outcome = std::panic::AssertUnwindSafe(future).catch_unwind() => {
+                    match outcome {
+                        Ok(result) => result,
+                        Err(panic) => Err(gateway_internal(format!(
+                            "Remote stream opener for {endpoint} panicked: {}",
+                            panic_message(panic.as_ref())
+                        ))),
+                    }
+                }
+                _ = signal.cancelled() => Err(gateway_cancelled(
+                    endpoint.to_string(),
+                    "Remote stream was cancelled",
+                )),
+            }
+        };
+        match tokio::time::timeout(self.default_timeout, invocation).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(gateway_cancelled(
+                endpoint,
+                "Remote stream opening exceeded its deadline",
+            )),
         }
     }
 

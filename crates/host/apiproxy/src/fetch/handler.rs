@@ -605,6 +605,21 @@ impl FetchHandler {
         }
 
         let stripped = path.strip_prefix("/api/").unwrap_or_default();
+        // Official 0.4-grammar calls carry a top-level `args` object. When a
+        // native override is registered for the endpoint, dispatch through
+        // the Typert gateway instead of the legacy dotted table.
+        let has_remote_args = body.get("args").is_some()
+            || body
+                .get("payload")
+                .and_then(|payload| payload.get("args"))
+                .is_some();
+        if has_remote_args {
+            if let Some(registry) = self.api.typert_registry() {
+                if registry.has_native(stripped) {
+                    return remote_response(&registry, stripped, body).await;
+                }
+            }
+        }
         let Some(method) = method_for(stripped) else {
             // Legacy table missed: fall through to the Typert Remote
             // gateway (5.1). No registry, or no live endpoint, keeps the
