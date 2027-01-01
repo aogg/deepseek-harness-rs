@@ -84,6 +84,7 @@ mod uu_devices;
 mod uu_terminal;
 mod video_http;
 mod video_reader;
+mod web_index_injections;
 mod web_preview;
 mod web_search_settings;
 #[cfg(windows)]
@@ -3677,6 +3678,9 @@ fn compose_host_in_fiber(
     .map_err(|error| format!("terminal-{native_terminal_type}: {error}"))?;
     let _shell = LocalPwshExecutor::install(ctx, Default::default());
     let dsh_home = data_root.clone();
+    if skip_onboarding {
+        web_index_injections::seed_skip_onboarding_settings(&dsh_home.join("settings.json"))?;
+    }
     let settings_storage = Arc::new(JsonSettingsStorage {
         path: dsh_home.join("settings.json"),
         defaults: package_settings_defaults()?,
@@ -6013,6 +6017,81 @@ fn compose_host_in_fiber(
             )
             .map_err(|error| format!("settings {namespace}: {error}"))?;
     }
+    // 官方 0.4.0-rc.2 账号插件把设备本地引导进度存在 ui-settings-account 命名空间；
+    // 字段与默认值对齐 packages/client/ui-settings-account/src/config.ts。
+    {
+        let constant_string = |value: &str| {
+            dsh_schemastery::Schema::constant(dsh_schemastery::Data::String(value.to_string()))
+        };
+        let choice = |values: &[&str]| {
+            dsh_schemastery::Schema::union(
+                values.iter().map(|value| constant_string(value)).collect(),
+            )
+        };
+        let nullable_choice = |values: &[&str]| {
+            let mut options: Vec<dsh_schemastery::Schema> =
+                values.iter().map(|value| constant_string(value)).collect();
+            options.push(dsh_schemastery::Schema::constant(dsh_schemastery::Data::Null));
+            dsh_schemastery::Schema::union(options)
+        };
+        let account_properties = indexmap::IndexMap::from([
+            (
+                "contactFormUrl".to_string(),
+                dsh_schemastery::Schema::string().default(dsh_schemastery::Data::String(
+                    web_index_injections::DEFAULT_CONTACT_FORM_URL.to_string(),
+                )),
+            ),
+            (
+                "contactSource".to_string(),
+                dsh_schemastery::Schema::string()
+                    .default(dsh_schemastery::Data::String(String::new())),
+            ),
+            (
+                "version".to_string(),
+                dsh_schemastery::Schema::number()
+                    .default(dsh_schemastery::Data::Number(1.0)),
+            ),
+            (
+                "step".to_string(),
+                choice(&["welcome", "credit", "purpose", "process", "done"])
+                    .default(dsh_schemastery::Data::String("welcome".to_string())),
+            ),
+            (
+                "purpose".to_string(),
+                nullable_choice(&["office", "development", "both"])
+                    .default(dsh_schemastery::Data::Null),
+            ),
+            (
+                "process".to_string(),
+                nullable_choice(&["compact", "standard", "detailed"])
+                    .default(dsh_schemastery::Data::Null),
+            ),
+            (
+                "completion".to_string(),
+                nullable_choice(&["completed", "skipped", "api-key"])
+                    .default(dsh_schemastery::Data::Null),
+            ),
+            (
+                "usage".to_string(),
+                choice(&["compact", "detailed"])
+                    .default(dsh_schemastery::Data::String("compact".to_string())),
+            ),
+            (
+                "developerTools".to_string(),
+                dsh_schemastery::Schema::boolean()
+                    .default(dsh_schemastery::Data::Bool(false)),
+            ),
+        ]);
+        settings
+            .register(
+                ctx,
+                dsh_settings::settings_namespace("ui-settings-account")
+                    .map_err(|error| format!("settings namespace: {error}"))?,
+                dsh_schemastery::Schema::object(account_properties),
+                dsh_settings::SettingsRegisterOptions::default(),
+            )
+            .map_err(|error| format!("settings ui-settings-account: {error}"))?;
+    }
     let storage = dsh_storage::Storage::install(ctx);
     let json_backend = dsh_storage_json::JsonStorageBackend::new(
         dsh_home.join("storages").to_string_lossy().into_owned(),
@@ -6420,11 +6499,56 @@ fn compose_host_in_fiber(
     )?;
     let code_index = dsh_code_graph::BackgroundIndex::new();
     code_intelligence::install(ctx, tools.clone(), code_index.clone())?;
+    // Local desktop users keep the OS chooser; remote and headless users use
+    // the browser chooser so a dialog is never stranded on another display.
+    let picker_facts = dsh_host_directory_picker_auto::DirectoryPickerHostFacts {
+        bind_host: if bind_host.is_loopback() {
+            dsh_host_directory_picker_auto::BindHost::Loopback
+        } else {
+            dsh_host_directory_picker_auto::BindHost::AllInterfaces
+        },
+        platform: if cfg!(windows) {
+            "win32"
+        } else if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            std::env::consts::OS
+        }
+        .into(),
+        env: ["SSH_CONNECTION", "SSH_TTY", "DISPLAY", "WAYLAND_DISPLAY"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+            .collect(),
+        linux_chooser: cfg!(target_os = "linux")
+            && dsh_host_directory_picker_auto::has_linux_chooser_binary(
+                std::env::var("PATH").ok().as_deref(),
+                &dsh_host_directory_picker_auto::can_execute,
+            ),
+    };
+    let picker_backend = dsh_host_directory_picker_auto::resolve_directory_picker_backend(&picker_facts);
+    let picker_kind = picker_backend.as_str().to_string();
+    if picker_backend == dsh_host_directory_picker_auto::DirectoryPickerBackendKind::Native {
+        dsh_host_directory_picker_native::NativeDirectoryPicker::install(ctx);
+    } else {
+        BrowseDirectoryPicker::install(ctx, PickerConfig::default());
+    }
     if frontend_loaded {
         let boot_profile = profile.map(|profile| data_root.join("profiles").join(profile));
         let boot_profile_name = profile.map(str::to_string);
         let boot_data_root = data_root.clone();
+        let boot_picker_kind = picker_kind.clone();
+        let web_settings = settings.clone();
         let _ = web_server.tap_index(Arc::new(move |html| {
+            let theme_namespace =
+                dsh_settings::settings_namespace("ui-theme").expect("ui-theme namespace");
+            let theme_value = web_settings
+                .get(&theme_namespace)
+                .and_then(|data| data.to_json());
+            let mut html = web_index_injections::apply_index_injections(
+                &html,
+                &boot_picker_kind,
+                theme_value.as_ref(),
+            );
             let mut payload = boot_payload.clone();
             if let (Some(profile), Some(profile_dir)) =
                 (boot_profile_name.as_deref(), boot_profile.as_ref())
@@ -6580,39 +6704,6 @@ window.__ModuleLoader__={
             );
             html.replacen("</head>", &format!("{boot_script}</head>"), 1)
         }));
-    }
-    // Local desktop users keep the OS chooser; remote and headless users use
-    // the browser chooser so a dialog is never stranded on another display.
-    let picker_facts = dsh_host_directory_picker_auto::DirectoryPickerHostFacts {
-        bind_host: if bind_host.is_loopback() {
-            dsh_host_directory_picker_auto::BindHost::Loopback
-        } else {
-            dsh_host_directory_picker_auto::BindHost::AllInterfaces
-        },
-        platform: if cfg!(windows) {
-            "win32"
-        } else if cfg!(target_os = "macos") {
-            "darwin"
-        } else {
-            std::env::consts::OS
-        }
-        .into(),
-        env: ["SSH_CONNECTION", "SSH_TTY", "DISPLAY", "WAYLAND_DISPLAY"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
-            .collect(),
-        linux_chooser: cfg!(target_os = "linux")
-            && dsh_host_directory_picker_auto::has_linux_chooser_binary(
-                std::env::var("PATH").ok().as_deref(),
-                &dsh_host_directory_picker_auto::can_execute,
-            ),
-    };
-    if dsh_host_directory_picker_auto::resolve_directory_picker_backend(&picker_facts)
-        == dsh_host_directory_picker_auto::DirectoryPickerBackendKind::Native
-    {
-        dsh_host_directory_picker_native::NativeDirectoryPicker::install(ctx);
-    } else {
-        BrowseDirectoryPicker::install(ctx, PickerConfig::default());
     }
     let _schedule_boundaries = futures::executor::block_on(
         dsh_schedule::host_boundary::install_host_schedule_tool_boundaries(ctx),
