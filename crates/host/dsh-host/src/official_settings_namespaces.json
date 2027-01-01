@@ -1,0 +1,943 @@
+{
+ "session-log-deepseek": {
+  "schema": {
+   "uid": 19734,
+   "refs": {
+    "19733": {
+     "type": "boolean",
+     "meta": {
+      "default": true
+     }
+    },
+    "19734": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "enabled": 19733
+     }
+    }
+   }
+  },
+  "base": {
+   "enabled": true
+  },
+  "applies": "live"
+ },
+ "bash-sandbox": {
+  "schema": {
+   "uid": 19974,
+   "refs": {
+    "19968": {
+     "type": "string",
+     "meta": {}
+    },
+    "19969": {
+     "type": "number",
+     "meta": {
+      "default": 120000
+     }
+    },
+    "19970": {
+     "type": "number",
+     "meta": {
+      "default": 600000
+     }
+    },
+    "19971": {
+     "type": "number",
+     "meta": {
+      "default": 64000
+     }
+    },
+    "19972": {
+     "type": "number",
+     "meta": {
+      "default": 67108864
+     }
+    },
+    "19973": {
+     "type": "number",
+     "meta": {
+      "default": 3000
+     }
+    },
+    "19974": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "cwd": 19968,
+      "timeoutMs": 19969,
+      "maxTimeoutMs": 19970,
+      "maxOutputBytes": 19971,
+      "maxSpillBytes": 19972,
+      "graceMs": 19973
+     }
+    }
+   }
+  },
+  "base": {
+   "timeoutMs": 60000,
+   "maxTimeoutMs": 600000,
+   "maxOutputBytes": 64000,
+   "maxSpillBytes": 67108864,
+   "graceMs": 3000
+  },
+  "applies": "live"
+ },
+ "agent-team": {
+  "schema": {
+   "uid": 19990,
+   "refs": {
+    "19989": {
+     "type": "boolean",
+     "meta": {
+      "default": false
+     }
+    },
+    "19990": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "defaultEnabled": 19989
+     }
+    }
+   }
+  },
+  "base": {
+   "defaultEnabled": false
+  },
+  "applies": "live"
+ },
+ "web": {
+  "schema": {
+   "uid": 19994,
+   "refs": {
+    "19992": {
+     "type": "string",
+     "meta": {}
+    },
+    "19993": {
+     "type": "string",
+     "meta": {}
+    },
+    "19994": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "searchProvider": 19992,
+      "fetchProvider": 19993
+     }
+    }
+   }
+  },
+  "base": {
+   "fetchProvider": "http"
+  },
+  "applies": "live"
+ },
+ "web-deepseek-api": {
+  "schema": {
+   "uid": 20027,
+   "refs": {
+    "20012": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 50,
+      "default": 10
+     }
+    },
+    "20013": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "default": 5
+     }
+    },
+    "20014": {
+     "type": "boolean",
+     "meta": {
+      "default": true
+     }
+    },
+    "20015": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "auto"
+    },
+    "20016": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "account"
+    },
+    "20017": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "api-key"
+    },
+    "20018": {
+     "type": "union",
+     "meta": {
+      "default": "auto"
+     },
+     "list": [
+      20015,
+      20016,
+      20017
+     ]
+    },
+    "20019": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "auto"
+    },
+    "20020": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "account"
+    },
+    "20021": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "api-key"
+    },
+    "20022": {
+     "type": "union",
+     "meta": {
+      "default": "auto"
+     },
+     "list": [
+      20019,
+      20020,
+      20021
+     ]
+    },
+    "20023": {
+     "type": "string",
+     "meta": {}
+    },
+    "20024": {
+     "type": "string",
+     "meta": {
+      "role": "credential-ref"
+     }
+    },
+    "20025": {
+     "type": "string",
+     "meta": {}
+    },
+    "20026": {
+     "type": "string",
+     "meta": {
+      "role": "credential-ref"
+     }
+    },
+    "20027": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "count": 20012,
+      "searchRequestsPerSecond": 20013,
+      "sendOriginalQuestion": 20014,
+      "searchBilling": 20018,
+      "fetchBilling": 20022,
+      "searchBaseURL": 20023,
+      "searchApiKeyEnv": 20024,
+      "fetchBaseURL": 20025,
+      "fetchApiKeyEnv": 20026
+     }
+    }
+   }
+  },
+  "base": {
+   "count": 10,
+   "searchRequestsPerSecond": 5,
+   "sendOriginalQuestion": true,
+   "searchBilling": "auto",
+   "fetchBilling": "auto"
+  },
+  "applies": "live"
+ },
+ "product-analytics": {
+  "schema": {
+   "uid": 20239,
+   "refs": {
+    "20238": {
+     "type": "boolean",
+     "meta": {
+      "default": true
+     }
+    },
+    "20239": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "enabled": 20238
+     }
+    }
+   }
+  },
+  "base": {
+   "enabled": true
+  },
+  "applies": "live"
+ },
+ "ui-context-menu": {
+  "schema": {
+   "uid": 20254,
+   "refs": {
+    "20253": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "default": 1000
+     }
+    },
+    "20254": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "resolutionTimeoutMs": 20253
+     }
+    }
+   }
+  },
+  "base": {
+   "resolutionTimeoutMs": 1000
+  },
+  "applies": "live"
+ },
+ "ui-account-notifications": {
+  "schema": {
+   "uid": 20291,
+   "refs": {
+    "20290": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 2147483647,
+      "default": 600000
+     }
+    },
+    "20291": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "notificationPollIntervalMs": 20290
+     }
+    }
+   }
+  },
+  "base": {
+   "notificationPollIntervalMs": 600000
+  },
+  "applies": "live"
+ },
+ "mcp-manager": {
+  "schema": {
+   "uid": 20319,
+   "refs": {
+    "20293": {
+     "type": "any",
+     "meta": {}
+    },
+    "20294": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "stdio"
+    },
+    "20295": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "streamable-http"
+    },
+    "20296": {
+     "type": "union",
+     "meta": {
+      "required": true
+     },
+     "list": [
+      20294,
+      20295
+     ]
+    },
+    "20297": {
+     "type": "string",
+     "meta": {
+      "default": ""
+     }
+    },
+    "20298": {
+     "type": "string",
+     "meta": {
+      "required": true
+     }
+    },
+    "20299": {
+     "type": "array",
+     "meta": {
+      "default": []
+     },
+     "inner": 20298
+    },
+    "20300": {
+     "type": "string",
+     "meta": {
+      "required": true
+     }
+    },
+    "20301": {
+     "type": "string",
+     "meta": {}
+    },
+    "20302": {
+     "type": "dict",
+     "meta": {
+      "default": {}
+     },
+     "inner": 20300,
+     "sKey": 20301
+    },
+    "20303": {
+     "type": "string",
+     "meta": {
+      "default": ""
+     }
+    },
+    "20304": {
+     "type": "string",
+     "meta": {
+      "default": ""
+     }
+    },
+    "20305": {
+     "type": "string",
+     "meta": {
+      "required": true
+     }
+    },
+    "20306": {
+     "type": "string",
+     "meta": {}
+    },
+    "20307": {
+     "type": "dict",
+     "meta": {
+      "default": {}
+     },
+     "inner": 20305,
+     "sKey": 20306
+    },
+    "20308": {
+     "type": "boolean",
+     "meta": {
+      "default": true
+     }
+    },
+    "20309": {
+     "type": "number",
+     "meta": {}
+    },
+    "20310": {
+     "type": "number",
+     "meta": {
+      "min": 1,
+      "max": 2147483647,
+      "default": 30000
+     }
+    },
+    "20311": {
+     "type": "number",
+     "meta": {
+      "min": 1,
+      "max": 2147483647
+     }
+    },
+    "20312": {
+     "type": "any",
+     "meta": {}
+    },
+    "20313": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "eager"
+    },
+    "20314": {
+     "type": "const",
+     "meta": {
+      "required": true
+     },
+     "value": "on-demand"
+    },
+    "20315": {
+     "type": "union",
+     "meta": {
+      "default": "eager"
+     },
+     "list": [
+      20313,
+      20314
+     ]
+    },
+    "20316": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "oauth": 20293,
+      "transport": 20296,
+      "command": 20297,
+      "args": 20299,
+      "env": 20302,
+      "cwd": 20303,
+      "url": 20304,
+      "headers": 20307,
+      "enabled": 20308,
+      "toolCallTimeoutMs": 20309,
+      "startupTimeoutMs": 20310,
+      "closeTimeoutMs": 20311,
+      "reconnect": 20312,
+      "toolLoading": 20315
+     }
+    },
+    "20317": {
+     "type": "string",
+     "meta": {}
+    },
+    "20318": {
+     "type": "dict",
+     "meta": {
+      "default": {}
+     },
+     "inner": 20316,
+     "sKey": 20317
+    },
+    "20319": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "servers": 20318
+     }
+    }
+   }
+  },
+  "base": {
+   "servers": {}
+  },
+  "applies": "live"
+ },
+ "connection": {
+  "schema": {
+   "uid": 20328,
+   "refs": {
+    "20321": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 2147483647,
+      "default": 500
+     }
+    },
+    "20322": {
+     "type": "number",
+     "meta": {
+      "min": 1,
+      "max": 1.7976931348623157e+308,
+      "default": 2
+     }
+    },
+    "20323": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 2147483647,
+      "default": 10000
+     }
+    },
+    "20324": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 2147483647,
+      "default": 3000
+     }
+    },
+    "20325": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 2147483647,
+      "default": 15000
+     }
+    },
+    "20326": {
+     "type": "boolean",
+     "meta": {
+      "default": true
+     }
+    },
+    "20327": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "backoffBaseMs": 20321,
+      "backoffFactor": 20322,
+      "backoffMaxMs": 20323,
+      "generationReadyWarnMs": 20324,
+      "generationReadyTimeoutMs": 20325,
+      "followBrowserNetwork": 20326
+     }
+    },
+    "20328": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "recovery": 20327
+     }
+    }
+   }
+  },
+  "base": {
+   "recovery": {
+    "backoffBaseMs": 500,
+    "backoffFactor": 2,
+    "backoffMaxMs": 10000,
+    "generationReadyWarnMs": 3000,
+    "generationReadyTimeoutMs": 15000,
+    "followBrowserNetwork": true
+   }
+  },
+  "applies": "live"
+ },
+ "shortcuts": {
+  "schema": {
+   "uid": 20352,
+   "refs": {
+    "20351": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 2147483646,
+      "default": 500
+     }
+    },
+    "20352": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "stopSequenceMs": 20351
+     }
+    }
+   }
+  },
+  "base": {
+   "stopSequenceMs": 500
+  },
+  "applies": "live"
+ },
+ "ui-sidebar-documentpreview": {
+  "schema": {
+   "uid": 20364,
+   "refs": {
+    "20354": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 9007199254740991,
+      "default": 8
+     }
+    },
+    "20355": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 9007199254740991,
+      "default": 67108864
+     }
+    },
+    "20356": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 9007199254740991,
+      "default": 8
+     }
+    },
+    "20357": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 9007199254740991,
+      "default": 32
+     }
+    },
+    "20358": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "maxCachedEntries": 20354,
+      "maxCachedBytes": 20355,
+      "maxPending": 20356,
+      "maxReaders": 20357
+     }
+    },
+    "20359": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 9007199254740991,
+      "default": 16777216
+     }
+    },
+    "20360": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 9007199254740991,
+      "default": 250000
+     }
+    },
+    "20361": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 1,
+      "max": 2147483647,
+      "default": 15000
+     }
+    },
+    "20362": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "maxBytes": 20359,
+      "maxCells": 20360,
+      "timeoutMs": 20361
+     }
+    },
+    "20363": {
+     "type": "boolean",
+     "meta": {
+      "default": false
+     }
+    },
+    "20364": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "office": 20358,
+      "excel": 20362,
+      "newFilePreview": 20363
+     }
+    }
+   }
+  },
+  "base": {
+   "office": {
+    "maxCachedEntries": 8,
+    "maxCachedBytes": 67108864,
+    "maxPending": 8,
+    "maxReaders": 32
+   },
+   "excel": {
+    "maxBytes": 16777216,
+    "maxCells": 250000,
+    "timeoutMs": 15000
+   },
+   "newFilePreview": false
+  },
+  "applies": "live"
+ },
+ "ui-settings": {
+  "schema": {
+   "uid": 20369,
+   "refs": {
+    "20368": {
+     "type": "boolean",
+     "meta": {
+      "default": true
+     }
+    },
+    "20369": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "enabled": 20368
+     }
+    }
+   }
+  },
+  "base": {
+   "enabled": true
+  },
+  "applies": "live"
+ },
+ "ui-settings-models": {
+  "schema": {
+   "uid": 20375,
+   "refs": {
+    "20374": {
+     "type": "boolean",
+     "meta": {
+      "default": true
+     }
+    },
+    "20375": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "credentialOnboarding": 20374
+     }
+    }
+   }
+  },
+  "base": {
+   "credentialOnboarding": true
+  },
+  "applies": "live"
+ },
+ "action-cards": {
+  "schema": {
+   "uid": 20410,
+   "refs": {
+    "20409": {
+     "type": "boolean",
+     "meta": {
+      "default": true
+     }
+    },
+    "20410": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "enabled": 20409
+     }
+    }
+   }
+  },
+  "base": {
+   "enabled": true
+  },
+  "applies": "live"
+ },
+ "ui-workspace": {
+  "schema": {
+   "uid": 20415,
+   "refs": {
+    "20412": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 0,
+      "default": 10
+     }
+    },
+    "20413": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 100,
+      "max": 60000,
+      "default": 2000
+     }
+    },
+    "20414": {
+     "type": "number",
+     "meta": {
+      "step": 1,
+      "min": 100,
+      "max": 300000,
+      "default": 30000
+     }
+    },
+    "20415": {
+     "type": "object",
+     "meta": {
+      "default": {}
+     },
+     "dict": {
+      "recentViewLimit": 20412,
+      "searchRetryMs": 20413,
+      "searchRetryMaxMs": 20414
+     }
+    }
+   }
+  },
+  "base": {
+   "recentViewLimit": 10,
+   "searchRetryMs": 2000,
+   "searchRetryMaxMs": 30000
+  },
+  "applies": "live"
+ }
+}

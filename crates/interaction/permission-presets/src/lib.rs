@@ -379,6 +379,15 @@ impl Config {
     pub fn shipped_presets() -> IndexMap<String, PresetSpec> {
         let mut presets = IndexMap::new();
         presets.insert(
+            "read-only".to_string(),
+            PresetSpec {
+                sandbox: SandboxMode::ReadOnly,
+                approval: ApprovalPolicy::Ask,
+                name: Some("read-only".to_string()),
+                description: None,
+            },
+        );
+        presets.insert(
             "workspace-write".to_string(),
             PresetSpec {
                 sandbox: SandboxMode::WorkspaceWrite,

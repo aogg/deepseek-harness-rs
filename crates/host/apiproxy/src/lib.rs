@@ -18,6 +18,7 @@ mod prompt_files;
 pub mod proxy;
 mod public_event;
 mod queue_projection;
+pub mod remote_bridge;
 pub mod remote_mux;
 mod remote_payload;
 pub mod session_export;
@@ -73,6 +74,7 @@ pub use api::rpc::{
     WorkspaceMoveInvalidDetails, rpc_id, transport_error,
 };
 pub use api::rpc_map::{CLIENT_REQUEST_METHODS, is_client_request_method};
+pub use remote_bridge::RemoteConnectionOps;
 pub use api::sessions::{
     AcceptedResult, HistoryEntry, ModelCatalogFailure, ModelCatalogModel, ModelProviderGroup,
     ModelReasoning, ModelReasoningEffort, ModelSelection, PromptCommandKind, PromptCommandSlot,

@@ -36,7 +36,7 @@ use crate::preset::{AgentPreset, Config, PresetMountError, PresetRoot, UnknownPr
 use crate::session::AGENT_PRESET_SELECTED;
 
 /// Settings namespace carrying the user's chosen default preset.
-pub const SETTINGS_NAMESPACE: &str = "agent-presets";
+pub const SETTINGS_NAMESPACE: &str = "agent-preset-registry";
 
 /// The user-writable slice of this plugin's config.
 #[derive(Debug, Clone, Default)]
@@ -134,7 +134,7 @@ fn validate_config(config: &Config) -> Result<(), String> {
 /// (TS `AgentPresetSettingsSchema`).
 fn settings_schema() -> Schema {
     let mut properties = IndexMap::new();
-    properties.insert("default".to_string(), Schema::string().required(false));
+    properties.insert("selectedDefault".to_string(), Schema::string().required(false));
     Schema::object(properties)
 }
 
@@ -192,20 +192,12 @@ impl AgentPresets {
                         };
                         let namespace = settings_namespace(SETTINGS_NAMESPACE)
                             .map_err(|error| PluginError::new(arc(error)))?;
-                        let mut base_map = indexmap::IndexMap::new();
-                        base_map.insert(
-                            "default".to_string(),
-                            Data::String(service_for_settings.config.default.clone()),
-                        );
                         let scope = provider
                             .register(
                                 &settings_ctx,
                                 namespace.clone(),
                                 settings_schema(),
-                                dsh_settings::SettingsRegisterOptions {
-                                    base: Some(Data::Object(base_map)),
-                                    ..Default::default()
-                                },
+                                dsh_settings::SettingsRegisterOptions::default(),
                             )
                             .map_err(|error| PluginError::new(arc(error)))?;
                         *service_for_settings.settings.lock() = Some(scope);
@@ -336,7 +328,7 @@ impl AgentPresets {
             .map(|scope| (scope.get)())
             .and_then(|data| data.to_json())
             .and_then(|json| {
-                json.get("default")
+                json.get("selectedDefault")
                     .and_then(|value| value.as_str())
                     .map(str::to_string)
             })
@@ -485,7 +477,7 @@ impl AgentPresets {
             .map(|scope| (scope.get)())
             .and_then(|data| data.to_json())
             .and_then(|json| {
-                json.get("default")
+                json.get("selectedDefault")
                     .and_then(|value| value.as_str())
                     .map(str::to_string)
             });
@@ -501,7 +493,7 @@ impl AgentPresets {
             .mutate(
                 &namespace,
                 vec![SettingsPathOp::Unset {
-                    path: vec!["default".to_string()],
+                    path: vec!["selectedDefault".to_string()],
                 }],
                 None,
             )

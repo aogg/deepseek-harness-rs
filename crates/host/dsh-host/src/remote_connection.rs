@@ -406,12 +406,22 @@ impl RemoteAuth {
     }
 }
 
+#[derive(Clone, Default)]
+struct LocalIdentity {
+    platform: Option<String>,
+    platform_version: Option<String>,
+    browser: Option<Value>,
+    model: Option<String>,
+}
+
 struct RemoteConnection {
     inner: Mutex<Inner>,
     path: PathBuf,
     process_token: String,
     deployment: Deployment,
     trust: crate::WebTrustPolicy,
+    reported_identity: Mutex<LocalIdentity>,
+    started_at: u64,
 }
 
 fn load_or_create(path: &Path) -> (PersistedState, [u8; 32]) {
@@ -814,7 +824,7 @@ impl RemoteConnection {
         &self,
         current_session: Option<BrowserSession>,
         local_is_current: bool,
-        local_identity: (Option<String>, Option<String>, Option<String>),
+        local_identity: LocalIdentity,
     ) -> Value {
         let now = now_ms();
         let current_device_id = current_session
@@ -845,14 +855,14 @@ impl RemoteConnection {
         }
         let mut devices: Vec<Value> = Vec::new();
         if local_is_current {
-            let (platform, browser, model) = local_identity;
             devices.push(json!({
                 "id": "local",
                 "kind": "browser",
-                "platform": platform,
-                "browser": browser,
-                "model": model,
-                "lastLoginAt": Value::Null,
+                "platform": local_identity.platform,
+                "platformVersion": local_identity.platform_version,
+                "browser": local_identity.browser,
+                "model": local_identity.model,
+                "lastLoginAt": self.started_at,
                 "states": [{"source": "dsh/gateway", "status": "live"}],
             }));
         }
@@ -1285,6 +1295,7 @@ impl RemoteConnection {
         }
         if self.is_owner(request) {
             self.touch_session(request);
+            self.observe_browser(request);
             return None;
         }
         if is_upgrade || is_api_like(path) {
@@ -1304,6 +1315,57 @@ impl RemoteConnection {
             ));
         }
         Some(unauthorized_json())
+    }
+
+    fn observe_browser(&self, request: &WebRequest) {
+        let ua = user_agent(request);
+        let (platform, _, model) = browser_identity(request);
+        let browser_name = if ua.contains("Edg/") || ua.contains("EdgA/") || ua.contains("EdgiOS/") {
+            Some("Edge")
+        } else if ua.contains("OPR/") {
+            Some("Opera")
+        } else if ua.contains("Firefox/") || ua.contains("FxiOS/") {
+            Some("Firefox")
+        } else if ua.contains("Chrome/") || ua.contains("CriOS/") || ua.contains("HeadlessChrome/") {
+            Some("Chrome")
+        } else if ua.contains("Safari/") && ua.contains("Version/") {
+            Some("Safari")
+        } else {
+            None
+        };
+        let version = browser_name.and_then(|name| {
+            let token = match name {
+                "Edge" => "Edg/",
+                "Opera" => "OPR/",
+                "Firefox" => "Firefox/",
+                "Chrome" => {
+                    if ua.contains("HeadlessChrome/") { "HeadlessChrome/" } else { "Chrome/" }
+                }
+                "Safari" => "Version/",
+                _ => "",
+            };
+            if token.is_empty() { return None; }
+            ua.split(token).nth(1).map(|rest| rest.split(|ch: char| ch == ' ' || ch == ';').next().unwrap_or("").to_string()).filter(|v| !v.is_empty())
+        });
+        let os_version = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|v| v.trim().to_string());
+        let mut identity = self.reported_identity.lock();
+        if identity.platform.is_none() {
+            identity.platform = platform;
+        }
+        if identity.platform_version.is_none() {
+            identity.platform_version = os_version;
+        }
+        if identity.model.is_none() {
+            identity.model = model;
+        }
+        if identity.browser.is_none()
+            && let Some(name) = browser_name
+        {
+            identity.browser = Some(json!({
+                "name": name,
+                "version": version.unwrap_or_default(),
+            }));
+        }
     }
 
     fn handle_token_login(self: &Arc<Self>, request: &WebRequest, token: &str) -> WebResponse {
@@ -1357,7 +1419,16 @@ impl RemoteConnection {
             .as_ref()
             .map(|session| session.device_id.clone())
             .or_else(|| local_is_current.then(|| "local".to_string()));
-        let local_identity = browser_identity(&request);
+        self.observe_browser(&request);
+        let (platform, browser, model) = browser_identity(&request);
+        let local_identity = LocalIdentity {
+            platform,
+            platform_version: std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .ok()
+                .map(|value| value.trim().to_string()),
+            browser: browser.map(|name| json!({"name": name, "version": ""})),
+            model,
+        };
         let args: Value =
             match axum::body::to_bytes(axum::body::Body::new(request.into_body()), 16 * 1024).await
             {
@@ -1755,7 +1826,7 @@ pub(super) fn register(
     data_root: &Path,
     policy: crate::WebTrustPolicy,
     public_url: Option<String>,
-) -> (RouteDisposer, RemoteAuth) {
+) -> (RouteDisposer, RemoteAuth, Arc<dyn dsh_host_apiproxy::RemoteConnectionOps>) {
     let advertised_url = match public_url.as_deref() {
         Some(raw) => match normalize_public_url(raw) {
             Ok(url) => url,
@@ -1782,6 +1853,8 @@ pub(super) fn register(
         process_token: random_token(),
         deployment,
         trust: policy,
+        reported_identity: Mutex::new(LocalIdentity::default()),
+        started_at: now_ms(),
     });
     let disposers: Arc<Mutex<Vec<RouteDisposer>>> = Arc::new(Mutex::new(Vec::new()));
     let auth = RemoteAuth {
@@ -1852,7 +1925,173 @@ pub(super) fn register(
             web.clear_request_filter();
         }
     });
-    (disposer, auth)
+    (disposer, auth, api_bridge(state))
+}
+
+fn rpc_error_message(error: (StatusCode, Value)) -> String {
+    error
+        .1
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| "remote connection request failed".to_string())
+}
+
+struct RemoteConnectionOpsImpl(Arc<RemoteConnection>);
+
+impl RemoteConnectionOpsImpl {
+    fn host_id(&self) -> String {
+        use sha2::Digest as _;
+        let inner = self.0.inner.lock();
+        let digest = Sha256::digest(inner.persisted.secret.as_bytes());
+        let bytes = &digest[..16];
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        )
+    }
+
+    fn local_identity(&self) -> LocalIdentity {
+        self.0.reported_identity.lock().clone()
+    }
+
+    fn normalize_device_row(row: &mut Value) {
+        let Some(object) = row.as_object_mut() else {
+            return;
+        };
+        object.insert("secure".into(), Value::Bool(false));
+        if !object.get("platform").is_some_and(|value| value.is_string()) {
+            object.insert(
+                "platform".into(),
+                Value::String(
+                    match std::env::consts::OS {
+                        "linux" => "Linux",
+                        "macos" => "macOS",
+                        "windows" => "Windows",
+                        other => other,
+                    }
+                    .to_string(),
+                ),
+            );
+        }
+        object.entry("platformVersion".to_string()).or_insert_with(|| {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .ok()
+                .map(|value| Value::String(value.trim().to_string()))
+                .unwrap_or(Value::Null)
+        });
+        let browser = object.remove("browser").unwrap_or(Value::Null);
+        let normalized = match browser {
+            Value::Object(_) => browser,
+            Value::String(name) if !name.is_empty() => {
+                json!({"name": name, "version": ""})
+            }
+            _ => Value::Null,
+        };
+        object.insert("browser".into(), normalized);
+        object.remove("model");
+    }
+}
+
+impl dsh_host_apiproxy::RemoteConnectionOps for RemoteConnectionOpsImpl {
+    fn status(&self, ticket_id: Option<&str>) -> Value {
+        let mut value = self.0.status(ticket_id);
+        if let Some(url) = value.get("url").and_then(Value::as_str).map(str::to_string) {
+            value["url"] = Value::String(url.trim_end_matches('/').to_string());
+        }
+        value
+    }
+
+    fn create_ticket(&self) -> Result<Value, String> {
+        self.0.create_ticket().map_err(rpc_error_message)
+    }
+
+    fn cancel_ticket(&self, id: &str) -> Value {
+        self.0.cancel_ticket(id)
+    }
+
+    fn login_url(&self) -> Result<String, String> {
+        let value = self.0.login_url().map_err(rpc_error_message)?;
+        value
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "remote connection login URL is missing".to_string())
+    }
+
+    fn pairing_requests(&self) -> Value {
+        self.0.pairing_requests()
+    }
+
+    fn decide_pairing(&self, id: &str, decision: &str) -> Value {
+        self.0.decide_pairing(id, decision)
+    }
+
+    fn devices(&self) -> Value {
+        let identity = self.local_identity();
+        let mut value = self.0.devices(None, true, identity);
+        if let Some(devices) = value.get_mut("devices").and_then(Value::as_array_mut) {
+            for row in devices {
+                Self::normalize_device_row(row);
+            }
+        }
+        value
+    }
+
+    fn request_logout(&self, device_id: &str, current_device_id: Option<&str>) -> Result<Value, String> {
+        let current = current_device_id.or(Some("local"));
+        self.0.logout_device(device_id, current).map_err(rpc_error_message)
+    }
+
+    fn report_browser_details(&self, details: &Value) {
+        let string_at = |pointer: &str| -> Option<String> {
+            details
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let platform = string_at("/platform").or_else(|| string_at("/os"));
+        let platform_version = string_at("/platformVersion");
+        let browser = details.get("browser").and_then(|browser| {
+            if let Some(name) = browser.as_str() {
+                (!name.is_empty()).then(|| json!({"name": name, "version": ""}))
+            } else {
+                let name = browser.get("name").and_then(Value::as_str).unwrap_or("");
+                if name.is_empty() {
+                    None
+                } else {
+                    let version = browser.get("version").and_then(Value::as_str).unwrap_or("");
+                    Some(json!({"name": name, "version": version}))
+                }
+            }
+        });
+        let model = string_at("/model");
+        let mut identity = self.0.reported_identity.lock();
+        if platform.is_some() {
+            identity.platform = platform;
+        }
+        if platform_version.is_some() {
+            identity.platform_version = platform_version;
+        }
+        if browser.is_some() {
+            identity.browser = browser;
+        }
+        if model.is_some() {
+            identity.model = model;
+        }
+    }
+
+    fn report_recognition(&self, _source: &str, _evidence: &Value) {}
+
+    fn host_id(&self) -> String {
+        RemoteConnectionOpsImpl::host_id(self)
+    }
+}
+
+fn api_bridge(state: Arc<RemoteConnection>) -> Arc<dyn dsh_host_apiproxy::RemoteConnectionOps> {
+    Arc::new(RemoteConnectionOpsImpl(state))
 }
 
 #[cfg(test)]
@@ -1901,6 +2140,8 @@ mod tests {
             process_token: random_token(),
             deployment: deployment_for("http://192.168.1.8:3080/", &trust),
             trust,
+            reported_identity: Mutex::new(LocalIdentity::default()),
+            started_at: now_ms(),
         });
         assert_eq!(state.ticket_state(None), "none");
         let created = state.create_ticket().unwrap();

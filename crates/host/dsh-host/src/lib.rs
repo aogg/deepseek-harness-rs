@@ -84,6 +84,7 @@ mod uu_devices;
 mod uu_terminal;
 mod video_http;
 mod video_reader;
+mod official_settings;
 mod web_index_injections;
 mod web_preview;
 mod web_search_settings;
@@ -6092,6 +6093,7 @@ fn compose_host_in_fiber(
             )
             .map_err(|error| format!("settings ui-settings-account: {error}"))?;
     }
+    official_settings::register_missing_namespaces(ctx, &settings)?;
     let storage = dsh_storage::Storage::install(ctx);
     let json_backend = dsh_storage_json::JsonStorageBackend::new(
         dsh_home.join("storages").to_string_lossy().into_owned(),
@@ -6194,7 +6196,7 @@ fn compose_host_in_fiber(
     let agent_presets = dsh_agent_presets::AgentPresets::install(
         ctx,
         dsh_agent_presets::Config {
-            default: "blank".to_string(),
+            default: "standard".to_string(),
             roots: vec![dsh_agent_presets::PresetRoot {
                 path: shipped_preset_root,
                 trust: dsh_agent_presets::PresetTrust::System,
@@ -6698,11 +6700,66 @@ window.__ModuleLoader__={
   }
 }
 })()"#;
+            let preload_tags = payload
+                .get("batches")
+                .and_then(serde_json::Value::as_array)
+                .map(|batches| {
+                    batches
+                        .iter()
+                        .filter(|batch| {
+                            batch.get("phase").and_then(|p| p.as_str()) == Some("application")
+                                && batch
+                                    .get("url")
+                                    .and_then(|u| u.as_str())
+                                    .is_some_and(|url| url.starts_with("plugins/??"))
+                        })
+                        .filter_map(|batch| batch.get("url").and_then(|u| u.as_str()))
+                        .map(|url| {
+                            format!(
+                                "<link rel=\"preload\" as=\"script\" href=\"{}\">",
+                                url.replace('&', "&amp;").replace('"', "&quot;")
+                            )
+                        })
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            // 与官方 client-modules 的 SyncedConfigPublisher 对齐：把 UI 插件对应设置
+            // namespace 的 volatile 配置同步进 boot entry（如 credentialOnboarding /
+            // theme / shortcut 等）。官方 package id 的后缀就是其设置 namespace 名。
+            {
+                let namespaces: std::collections::HashMap<String, serde_json::Value> = web_settings
+                    .describe(dsh_settings::SettingsDescribeOptions { redact_secrets: true })
+                    .into_iter()
+                    .filter_map(|descriptor| {
+                        let ns = descriptor.ns.as_str().to_owned();
+                        let value = descriptor.value.to_json()?;
+                        Some((ns, value))
+                    })
+                    .collect();
+                if let Some(entries) = payload.get_mut("entries").and_then(serde_json::Value::as_array_mut) {
+                    for entry in entries {
+                        let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+                            continue;
+                        };
+                        let Some(namespace) = id.strip_prefix("@deepseek-ai/dsh-client-") else {
+                            continue;
+                        };
+                        if let Some(value) = namespaces.get(namespace) {
+                            entry["config"] = value.clone();
+                        }
+                    }
+                }
+            }
             let boot_script = format!(
-                "<script>{queue_script}</script><script src=\"{bootstrap_url}\"></script><script>window.__DSH_BOOT__={};</script>",
+                "<script>{queue_script}</script>{preload_tags}<script src=\"{bootstrap_url}\"></script><script>globalThis[\"__DSH_BOOT__\"]={};</script>",
                 serde_json::to_string(&payload).expect("web boot payload")
             );
-            html.replacen("</head>", &format!("{boot_script}</head>"), 1)
+            let mut html = html.replacen("</head>", &format!("{boot_script}</head>"), 1);
+            let ready_markup = "<script>(globalThis.__DSH_BOOT_READY__ ??= Promise.withResolvers()).resolve()</script>";
+            if let Some(index) = html.rfind("</body>") {
+                html.insert_str(index, ready_markup);
+            }
+            html
         }));
     }
     let _schedule_boundaries = futures::executor::block_on(
@@ -6808,8 +6865,9 @@ window.__ModuleLoader__={
     let _plugin_market_route =
         plugin_market::register(&web_server, data_root.clone(), profile.unwrap_or("web").into(), trust.clone());
     let remote_execution_route = remote_execution_http::register(&web_server, remote_execution);
-    let (remote_connection_route, remote_auth) =
+    let (remote_connection_route, remote_auth, remote_connection_ops) =
         remote_connection::register(&web_server, &data_root, trust.clone(), public_url);
+    api_proxy.set_remote_connection(remote_connection_ops);
     let environment_route = execution_profiles.register(&web_server, trust.clone());
     let windows_sandbox_route =
         windows_sandbox_http::register(&web_server, data_root.clone(), trust.clone());

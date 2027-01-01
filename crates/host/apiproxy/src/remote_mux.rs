@@ -867,7 +867,44 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
         |service, _args, _signal| {
             Box::pin(async move {
                 let value = invoke_legacy(&service, "agentPreset.list", json!({})).await?;
-                Ok(json!({"presets": value.get("presets").cloned().unwrap_or_else(|| json!([]))}))
+                let builtin_order = |id: &str| match id {
+                    "standard" => Some(1),
+                    "chat" => Some(2),
+                    "ptc" => Some(3),
+                    "minimal" => Some(4),
+                    "cordis" => Some(5),
+                    _ => None,
+                };
+                let presets: Vec<Value> = value
+                    .get("presets")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|row| {
+                        let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
+                        if let Some(order) = builtin_order(id) {
+                            return json!({
+                                "id": id,
+                                "order": order,
+                                "isDefault": row.get("isDefault").cloned().unwrap_or(json!(false)),
+                            });
+                        }
+                        let mut out = json!({
+                            "id": id,
+                            "order": row.get("order").cloned().unwrap_or(Value::Null),
+                            "isDefault": row.get("isDefault").cloned().unwrap_or(json!(false)),
+                            "source": row.get("trust").cloned().unwrap_or_else(|| json!("user")),
+                        });
+                        if let Some(name) = row.get("name").cloned().filter(|v| !v.is_null()) {
+                            out["name"] = name;
+                        }
+                        if let Some(description) = row.get("description").cloned().filter(|v| !v.is_null()) {
+                            out["description"] = description;
+                        }
+                        out
+                    })
+                    .collect();
+                Ok(json!({"presets": presets}))
             })
         },
     );
@@ -997,8 +1034,8 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
         },
     );
 
-    // permissionPresets/catalog: the composed permission options the
-    // composer selector reads.
+    // permissionPresets/catalog: names equal values so the rc.2 client
+    // localizes built-in preset names; descriptions are owned by the client.
     register_unary(
         registry,
         service,
@@ -1008,25 +1045,14 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
             Box::pin(async move {
                 Ok(json!({
                     "options": [
-                        {
-                            "value": "read-only",
-                            "name": "Read only",
-                            "description": "Read files without writing anything.",
-                        },
-                        {
-                            "value": "workspace-write",
-                            "name": "Workspace write",
-                            "description": "Write inside the workspace and permitted temporary directories; wider retries require approval.",
-                        },
-                        {
-                            "value": "danger-full-access",
-                            "name": "Full access",
-                            "description": "Full file access without approval prompts.",
-                        },
+                        {"value": "read-only", "name": "read-only"},
+                        {"value": "workspace-write", "name": "workspace-write"},
+                        {"value": "danger-full-access", "name": "danger-full-access"},
                     ],
                     "defaultOptions": [
-                        {"value": "workspace-write", "name": "Workspace write"},
-                        {"value": "danger-full-access", "name": "Full access"},
+                        {"value": "read-only", "name": "read-only"},
+                        {"value": "workspace-write", "name": "workspace-write"},
+                        {"value": "danger-full-access", "name": "danger-full-access"},
                     ],
                     "defaultPreset": "workspace-write",
                 }))
@@ -1034,31 +1060,173 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
         },
     );
 
-    // web/listProviders: registered web search/fetch providers. The Rust
-    // host has no web provider registry on this surface; answer an empty list.
+    // web/listProviders: official rc.2 provider catalog (search + fetch).
     register_unary(
         registry,
         service,
         "web",
         "listProviders",
-        |_service, _args, _signal| Box::pin(async move { Ok(json!({"search": [], "fetch": []})) }),
+        |_service, _args, _signal| {
+            Box::pin(async move {
+                Ok(serde_json::from_str::<Value>(include_str!("official_web_providers.json"))
+                    .unwrap_or_else(|_| json!({"search": [], "fetch": []})))
+            })
+        },
     );
 
-    // remoteConnection/status: QR login status for the settings panel.
+    // remoteConnection/* and deviceHub/*: bridge to the host's real remote
+    // connection / browser session state (registered after web server setup).
+    let remote_ops = |service: &ApiProxyService| -> Result<Arc<dyn crate::remote_bridge::RemoteConnectionOps>, RemoteError> {
+        service
+            .remote_connection_ops()
+            .ok_or_else(|| gateway_internal("remoteConnection: bridge is not installed"))
+    };
     register_unary(
         registry,
         service,
         "remoteConnection",
         "status",
-        |_service, _args, _signal| {
+        move |service, args, _signal| {
             Box::pin(async move {
-                Ok(json!({
-                    "url": "",
-                    "availability": "unreachable-host",
-                    "loginUrlAllowed": false,
-                    "ticket": "none",
-                    "pollIntervalMs": 5000,
-                }))
+                let ops = remote_ops(&service)?;
+                let ticket = args.get("id").and_then(Value::as_str);
+                Ok(ops.status(ticket))
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "remoteConnection",
+        "create",
+        move |service, _args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                ops.create_ticket().map_err(gateway_internal)
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "remoteConnection",
+        "cancel",
+        move |service, args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| gateway_arguments_invalid("remoteConnection/cancel", "id is required", Some("id")))?;
+                let value = ops.cancel_ticket(id);
+                Ok(value.get("ticket").cloned().unwrap_or(value))
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "remoteConnection",
+        "loginUrl",
+        move |service, _args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                Ok(Value::String(ops.login_url().map_err(gateway_internal)?))
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "remoteConnection",
+        "pairingRequests",
+        move |service, _args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                Ok(ops.pairing_requests())
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "remoteConnection",
+        "decidePairing",
+        move |service, args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| gateway_arguments_invalid("remoteConnection/decidePairing", "id is required", Some("id")))?;
+                let decision = args
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| gateway_arguments_invalid("remoteConnection/decidePairing", "decision is required", Some("decision")))?;
+                Ok(ops.decide_pairing(id, decision))
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "deviceHub",
+        "list",
+        move |service, _args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                let mut value = ops.devices();
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("hostId".into(), Value::String(ops.host_id()));
+                }
+                Ok(value)
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "deviceHub",
+        "requestLogout",
+        move |service, args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                let device_id = args
+                    .get("deviceId")
+                    .or_else(|| args.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| gateway_arguments_invalid("deviceHub/requestLogout", "deviceId is required", Some("deviceId")))?;
+                let current = args.get("currentDeviceId").and_then(Value::as_str);
+                ops.request_logout(device_id, current).map_err(gateway_internal)
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "deviceHub",
+        "reportBrowserDetails",
+        move |service, args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                let details = args.get("details").unwrap_or(&args);
+                ops.report_browser_details(details);
+                Ok(Value::Null)
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "deviceHub",
+        "reportRecognition",
+        move |service, args, _signal| {
+            Box::pin(async move {
+                let ops = remote_ops(&service)?;
+                let source = args.get("source").and_then(Value::as_str).unwrap_or("");
+                let evidence = args.get("evidence").cloned().unwrap_or(Value::Null);
+                ops.report_recognition(source, &evidence);
+                Ok(Value::Null)
             })
         },
     );
@@ -1077,6 +1245,148 @@ fn install_unary_adapters(service: &Arc<ApiProxyService>, registry: &Arc<RemoteS
         service,
         "dynamicCordisRunner",
         "syncInspectManifest",
+        |_service, _args, _signal| Box::pin(async move { Ok(Value::Null) }),
+    );
+
+    // llm/listProviders + llm/listConfigurableProviders: rc.2 model settings
+    // reads these directly (Rust legacy names were llm.providers / models.*).
+    register_unary(
+        registry,
+        service,
+        "llm",
+        "listProviders",
+        |_service, _args, _signal| {
+            Box::pin(async move {
+                Ok(serde_json::from_str::<Value>(include_str!("official_llm_providers.json"))
+                    .unwrap_or_else(|_| json!([])))
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "llm",
+        "listConfigurableProviders",
+        |_service, _args, _signal| {
+            Box::pin(async move {
+                Ok(serde_json::from_str::<Value>(include_str!(
+                    "official_llm_configurable_providers.json"
+                ))
+                .unwrap_or_else(|_| json!([])))
+            })
+        },
+    );
+
+    // credentials/describe: official rc.2 returns the bare map keyed by
+    // credential reference; the legacy Rust contract wrapped it in
+    // `{credentials: ...}`.
+    register_unary(
+        registry,
+        service,
+        "credentials",
+        "describe",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let payload = unwrap_envelope(&args);
+                let value = invoke_legacy(&service, "credentials.describe", payload).await?;
+                Ok(value.get("credentials").cloned().unwrap_or(value))
+            })
+        },
+    );
+
+    // models/catalog: official rc.2 exposes only the session-title auxiliary
+    // slot (the older Rust catalog also listed translation/report/review).
+    register_unary(
+        registry,
+        service,
+        "models",
+        "catalog",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let payload = unwrap_envelope(&args);
+                let mut value = invoke_legacy(&service, "models.catalog", payload).await?;
+                if let Some(slots) = value.get_mut("auxiliarySlots").and_then(Value::as_array_mut) {
+                    slots.retain(|slot| slot.get("id").and_then(Value::as_str) == Some("session-title"));
+                    for slot in slots.iter_mut() {
+                        if let Some(object) = slot.as_object_mut() {
+                            object.insert(
+                                "label".into(),
+                                json!({
+                                    "en": "Session titles",
+                                    "zh": "会话标题",
+                                    "ja": "セッションのタイトル",
+                                    "de": "Sitzungstitel",
+                                    "es": "Títulos de sesión",
+                                    "fr": "Titres de session",
+                                    "pt": "Títulos de sessão",
+                                    "ru": "Названия сессий"
+                                }),
+                            );
+                            object.insert("notice".into(), Value::String("sessionLog".into()));
+                            object.insert("defaultModel".into(), Value::String("auxiliary".into()));
+                            object.insert("defaultEffort".into(), Value::String("lowest".into()));
+                            object.insert(
+                                "settingsNs".into(),
+                                Value::String("auxiliary-model-session-title".into()),
+                            );
+                        }
+                    }
+                }
+                Ok(value)
+            })
+        },
+    );
+
+    // directoryPicker/list + createDirectory: rc.2 workspace picker RPC names
+    // over the existing host directory listing/creation implementations.
+    register_unary(
+        registry,
+        service,
+        "directoryPicker",
+        "list",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let path = args.get("path").and_then(Value::as_str);
+                let payload = match path {
+                    Some(path) => json!({"path": path}),
+                    None => json!({}),
+                };
+                invoke_legacy(&service, "host.listDirectory", payload).await
+            })
+        },
+    );
+    register_unary(
+        registry,
+        service,
+        "directoryPicker",
+        "createDirectory",
+        |service, args, _signal| {
+            Box::pin(async move {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| gateway_arguments_invalid("directoryPicker/createDirectory", "path is required", Some("path")))?;
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| gateway_arguments_invalid("directoryPicker/createDirectory", "name is required", Some("name")))?;
+                let value = invoke_legacy(
+                    &service,
+                    "host.createDirectory",
+                    json!({"path": path, "name": name}),
+                )
+                .await?;
+                Ok(value.get("path").cloned().unwrap_or(value))
+            })
+        },
+    );
+
+    // productAnalytics/report: accepted best-effort telemetry call.
+    register_unary(
+        registry,
+        service,
+        "productAnalytics",
+        "report",
         |_service, _args, _signal| Box::pin(async move { Ok(Value::Null) }),
     );
 

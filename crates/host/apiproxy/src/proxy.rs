@@ -1697,6 +1697,9 @@ pub struct ApiProxyService {
     /// constructions keep working unchanged.
     pub(crate) typert:
         parking_lot::Mutex<Option<std::sync::Arc<dsh_typert_gateway::RemoteServiceRegistry>>>,
+    /// Official rc.2 remoteConnection/deviceHub implementation supplied by
+    /// the host crate after its remote-connection state is constructed.
+    remote_connection: parking_lot::Mutex<Option<Arc<dyn crate::remote_bridge::RemoteConnectionOps>>>,
 }
 
 impl cordis::Service for ApiProxyService {
@@ -1726,6 +1729,17 @@ impl ApiProxyService {
     /// `install_remote` ran during service installation).
     pub fn remote_gateway(&self) -> Option<Arc<dsh_typert_gateway::RemoteServiceRegistry>> {
         self.typert.lock().clone()
+    }
+
+    /// Register the host's remote-connection implementation for rc.2 RPCs.
+    pub fn set_remote_connection(&self, ops: Arc<dyn crate::remote_bridge::RemoteConnectionOps>) {
+        *self.remote_connection.lock() = Some(ops);
+    }
+
+    pub(crate) fn remote_connection_ops(
+        &self,
+    ) -> Option<Arc<dyn crate::remote_bridge::RemoteConnectionOps>> {
+        self.remote_connection.lock().clone()
     }
 
     /// The Cordis host context this service was installed on.
@@ -1848,6 +1862,7 @@ impl ApiProxyService {
             pending_session_prompts: Default::default(),
             cancelled_requests,
             typert: parking_lot::Mutex::new(None),
+            remote_connection: parking_lot::Mutex::new(None),
         });
         ctx.register_service(service.clone());
         crate::typert_bridge::install_remote(&service);
@@ -3532,7 +3547,7 @@ impl ApiProxyService {
         }
     }
 
-    fn settings_provider(&self) -> Option<Arc<dsh_settings::SettingsProvider>> {
+    pub(crate) fn settings_provider(&self) -> Option<Arc<dsh_settings::SettingsProvider>> {
         self.ctx
             .get_typed::<Arc<dsh_settings::SettingsProvider>>("settings", false)
             .map(|slot| slot.as_ref().clone())
