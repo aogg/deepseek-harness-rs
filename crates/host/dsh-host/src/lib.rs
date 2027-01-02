@@ -6750,8 +6750,13 @@ window.__ModuleLoader__={
                     }
                 }
             }
+            let bootstrap_script = if bootstrap_url.is_empty() {
+                String::new()
+            } else {
+                format!("<script src=\"{bootstrap_url}\"></script>")
+            };
             let boot_script = format!(
-                "<script>{queue_script}</script>{preload_tags}<script src=\"{bootstrap_url}\"></script><script>globalThis[\"__DSH_BOOT__\"]={};</script>",
+                "{preload_tags}{bootstrap_script}<script>globalThis[\"__DSH_BOOT__\"]={};</script>",
                 serde_json::to_string(&payload).expect("web boot payload")
             );
             let mut html = html.replacen("</head>", &format!("{boot_script}</head>"), 1);
