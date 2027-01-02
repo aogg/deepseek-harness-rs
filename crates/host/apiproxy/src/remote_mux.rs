@@ -70,6 +70,36 @@ pub(crate) fn install(service: &Arc<ApiProxyService>, registry: &Arc<RemoteServi
             })
         }),
     );
+    registry.register_stream(
+        "account/watch",
+        Arc::new(move |_args, signal| {
+            Box::pin(async move { account_watch_stream(signal).await })
+        }),
+    );
+}
+
+async fn account_watch_stream(signal: RemoteCallSignal) -> Result<RemoteStream, RemoteError> {
+    let (tx, rx) = mpsc::unbounded_channel::<ItemResult>();
+    // 首次引导里的「开始使用」弹窗由官方 ui-settings-account 插槽提供；它依赖 account/watch
+    // 初始 snapshot。当前 Rust Host 未接入 DeepSeek 账号登录服务，这里返回官方未登录快照，
+    // 让用户看到与官方一致的登录/API Key 选择弹窗。
+    let _ = tx.send(Ok(json!({
+        "type": "snapshot",
+        "state": {
+            "status": "signed-out",
+            "links": {
+                "usageUrl": "https://platform.deepseek.com/usage",
+                "topUpUrl": "https://platform.deepseek.com/top_up"
+            },
+            "attempt": null
+        }
+    })));
+    let hold_signal = signal.clone();
+    tokio::spawn(async move {
+        hold_signal.cancelled().await;
+        drop(tx);
+    });
+    Ok(channel_stream(rx, signal, MuxResources::listeners(Vec::new())))
 }
 
 fn upgrade(
