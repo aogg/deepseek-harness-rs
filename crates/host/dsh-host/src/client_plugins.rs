@@ -435,7 +435,7 @@ mod tests {
             .web_server
             .apply_index_taps("<html><head></head><body></body></html>");
         let raw = html
-            .split_once("window.__DSH_BOOT__=")
+            .split_once("__DSH_BOOT__\"]=")
             .unwrap()
             .1
             .split_once(";</script>")

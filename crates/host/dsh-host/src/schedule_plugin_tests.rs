@@ -144,7 +144,7 @@ async fn reminder_boundary_follows_real_presets_switch_cold_restore_and_plugin_e
     std::fs::create_dir_all(&workspace).unwrap();
     // Test executables have no packaged resources beside deps/. Supply the
     // actual shipped compositions through normal user-root discovery.
-    for preset in ["standard", "minimal", "blank", "cordis", "code"] {
+    for preset in ["standard", "minimal", "chat", "cordis", "ptc"] {
         let target = home.join(".agent-presets").join(preset);
         std::fs::create_dir_all(&target).unwrap();
         for name in ["preset.yml", "agent.cordis.yml"] {
@@ -216,7 +216,7 @@ async fn reminder_boundary_follows_real_presets_switch_cold_restore_and_plugin_e
     assert_eq!(last_list_time.offset().local_minus_utc(), 0);
     toggle(&host, true).await;
     let mut frozen_reminder_schema = None;
-    for preset in ["minimal", "blank", "standard", "cordis", "code", "minimal"] {
+    for preset in ["minimal", "chat", "standard", "cordis", "ptc", "minimal"] {
         rpc(
             &host,
             "agentPreset.select",
@@ -227,7 +227,7 @@ async fn reminder_boundary_follows_real_presets_switch_cold_restore_and_plugin_e
             host.agent_presets.composed_preset(agent.ctx()).as_deref(),
             Some(preset)
         );
-        let expected = if matches!(preset, "minimal" | "blank") {
+        let expected = if matches!(preset, "minimal" | "chat") {
             0
         } else {
             4
@@ -289,7 +289,7 @@ async fn reminder_boundary_follows_real_presets_switch_cold_restore_and_plugin_e
                     "an earlier SDK binding cannot bypass the new preset fence"
                 );
             }
-        } else if preset == "code" {
+        } else if preset == "ptc" {
             assert_eq!(
                 prompt
                     .tools
@@ -476,11 +476,11 @@ async fn production_schedule_plugin_is_opt_in_and_delivers_overdue_cold_session_
     let root = std::env::temp_dir().join(format!("host-schedule-plugin-{}", uuid::Uuid::new_v4()));
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let fixture_preset = root.join(".agent-presets/blank");
+    let fixture_preset = root.join(".agent-presets/standard");
     std::fs::create_dir_all(&fixture_preset).unwrap();
     for name in ["preset.yml", "agent.cordis.yml"] {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../config/agent-presets/blank")
+            .join("../../../config/agent-presets/standard")
             .join(name);
         std::fs::copy(source, fixture_preset.join(name)).unwrap();
     }
@@ -495,10 +495,10 @@ async fn production_schedule_plugin_is_opt_in_and_delivers_overdue_cold_session_
                 host.agent_presets.resolve(None)
             )
             .await
-            .expect("the fixture must supply the packaged blank preset")
+            .expect("the fixture must supply the packaged standard preset")
             .unwrap()
             .id,
-            "blank"
+            "standard"
         );
         let projections = ctx
             .get_typed::<Arc<dsh_session_projection::SessionProjectionRegistry>>(
