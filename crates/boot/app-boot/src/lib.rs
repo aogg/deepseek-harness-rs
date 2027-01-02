@@ -39,8 +39,41 @@ pub type PatchOptions = IndexMap<String, Value>;
 /// The bundle half of the `dsh` manifest section.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DshBundleManifest {
-    /// The patch layer this bundle exports, relative to its package root.
-    pub patch: String,
+    /// The patch layer(s) this bundle exports, relative to its package root.
+    /// Official rc.2 packages declare an array (`dsh.bundle.patch: [...]`);
+    /// older packages and profiles declare a single string.
+    #[serde(default)]
+    pub patch: DshBundlePatch,
+}
+
+/// `dsh.bundle.patch`: one path string or an ordered list of path strings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DshBundlePatch {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Default for DshBundlePatch {
+    fn default() -> Self {
+        Self::One(String::new())
+    }
+}
+
+impl DshBundlePatch {
+    /// The declared patch paths in order; an empty string means "not declared".
+    pub fn paths(&self) -> Vec<String> {
+        match self {
+            Self::One(path) => {
+                if path.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![path.clone()]
+                }
+            }
+            Self::Many(paths) => paths.clone(),
+        }
+    }
 }
 
 /// The profile half of the `dsh` manifest section.
@@ -645,18 +678,26 @@ pub fn load_profile_with_anchors(
                 .map_err(|error| format!("cannot read {}: {error}", manifest_path.display()))?,
         )
         .map_err(|error| format!("invalid {}: {error}", manifest_path.display()))?;
-        let patch_rel = bundle_manifest
+        let patch_rels = bundle_manifest
             .dsh
             .and_then(|section| section.bundle)
-            .map(|bundle| bundle.patch)
-            .ok_or_else(|| {
-                format!(
-                    "bundle \"{bundle}\" declares no dsh.bundle.patch in {}",
-                    manifest_path.display()
-                )
-            })?;
-        let patch_path = package_dir.join(&patch_rel);
-        let patches = load_patch_file(&patch_path)?;
+            .map(|bundle| bundle.patch.paths())
+            .unwrap_or_default();
+        if patch_rels.is_empty() {
+            return Err(format!(
+                "bundle \"{bundle}\" declares no dsh.bundle.patch in {}",
+                manifest_path.display()
+            ));
+        }
+        let mut patch_path = package_dir.join(&patch_rels[0]);
+        let mut patches = Vec::new();
+        for (index, relative) in patch_rels.iter().enumerate() {
+            let path = package_dir.join(relative);
+            if index == 0 {
+                patch_path = path.clone();
+            }
+            patches.extend(load_patch_file(&path)?);
+        }
         layers.push(ProfileLayer {
             package_name: bundle,
             package_dir,

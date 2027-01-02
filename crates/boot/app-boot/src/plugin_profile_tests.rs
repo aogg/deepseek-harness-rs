@@ -316,3 +316,39 @@ fn process_exit_releases_ownership_and_restores_uncommitted_package() {
     drop(profile);
     cleanup(root);
 }
+
+#[test]
+fn profile_bundle_patch_accepts_official_rc2_array_and_loads_every_layer() {
+    let home = root();
+    let profile_dir = home.join("profiles/web");
+    let bundle = profile_dir.join("node_modules/@acme/rc2-bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        profile_dir.join("package.json"),
+        json!({"private":true,"dsh":{"profile":{"bundles":["@acme/rc2-bundle"]}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("package.json"),
+        json!({
+            "name": "@acme/rc2-bundle",
+            "version": "1",
+            "dsh": {"bundle": {"patch": ["./a.patch.yml", "./b.patch.yml"]}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(bundle.join("a.patch.yml"), "- insert:\n    - id: a\n      name: pkg-a\n")
+        .unwrap();
+    std::fs::write(bundle.join("b.patch.yml"), "- insert:\n    - id: b\n      name: pkg-b\n")
+        .unwrap();
+
+    let loaded = crate::load_profile_with_user_layer("web", &home, false).unwrap();
+    assert_eq!(loaded.layers.len(), 1);
+    let layer = &loaded.layers[0];
+    assert_eq!(layer.patches.len(), 2);
+    assert_eq!(layer.patch_path.file_name().unwrap(), "a.patch.yml");
+    assert_eq!(layer.patches[0]["insert"][0]["id"], "a");
+    assert_eq!(layer.patches[1]["insert"][0]["id"], "b");
+    cleanup(home);
+}

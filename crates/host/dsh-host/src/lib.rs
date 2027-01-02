@@ -6755,9 +6755,14 @@ window.__ModuleLoader__={
             } else {
                 format!("<script src=\"{bootstrap_url}\"></script>")
             };
+            // 官方 rc.2 `bootInjections()` 顺序：队列 facade（`window.__ModuleLoader__`）在前，
+            // 随后 application 预加载、阻塞式 bootstrap、最后 `__DSH_BOOT__` 全局。facade 只能由宿主注入
+            // （前端 index.html 模板里没有第二份），缺了它 bootstrap 会在加载 client-modules 时直接报错。
+            let boot_json = serde_json::to_string(&payload)
+                .expect("web boot payload")
+                .replace('<', "\\u003c");
             let boot_script = format!(
-                "{preload_tags}{bootstrap_script}<script>globalThis[\"__DSH_BOOT__\"]={};</script>",
-                serde_json::to_string(&payload).expect("web boot payload")
+                "<script>{queue_script}</script>{preload_tags}{bootstrap_script}<script>globalThis[\"__DSH_BOOT__\"]={boot_json};</script>",
             );
             let mut html = html.replacen("</head>", &format!("{boot_script}</head>"), 1);
             let ready_markup = "<script>(globalThis.__DSH_BOOT_READY__ ??= Promise.withResolvers()).resolve()</script>";

@@ -145,6 +145,26 @@ pub fn materialize_bundled(profile: &Path, bundled_root: &Path) -> Result<(), St
     }
     let root = bundled_root;
     let official = official_default_enabled(root);
+    // 官方包属于 installation-owned 资产，不登记为 profile 依赖：官方 rc.2 的「已安装」列表只来自
+    // profile package.json 的 dependencies，内置/官方包不进这个列表（否则插件页「已安装」会被 152 个
+    // 官方包刷屏）。包目录仍复制进 profile node_modules（JS 插件宿主按 plugins.json 条目定位它们）。
+    // 旧 profile 里遗留的官方 bundled 依赖在这里一次性清理。
+    let mut cleaned_official_dependencies = false;
+    if let Some(dependencies) = documents
+        .manifest
+        .get_mut("dependencies")
+        .and_then(Value::as_object_mut)
+    {
+        for name in official.keys() {
+            if dependencies.get(name).and_then(Value::as_str) == Some("bundled") {
+                dependencies.remove(name);
+                cleaned_official_dependencies = true;
+            }
+        }
+    }
+    if cleaned_official_dependencies {
+        profile.replace(documents.clone(), None)?;
+    }
     for entry in std::fs::read_dir(root).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
@@ -168,18 +188,21 @@ pub fn materialize_bundled(profile: &Path, bundled_root: &Path) -> Result<(), St
         {
             continue;
         }
+        let is_official = official.contains_key(name);
         let destination = dsh_app_boot::plugin_profile::package_path(profile.root(), name)?;
         let refresh = !bundled_tree_matches(&entry.path(), &destination);
         let mut next = documents.clone();
-        next.manifest
-            .as_object_mut()
-            .ok_or("invalid profile manifest")?
-            .entry("dependencies")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-            .ok_or("invalid profile dependencies")?
-            .entry(name)
-            .or_insert_with(|| json!("bundled"));
+        if !is_official {
+            next.manifest
+                .as_object_mut()
+                .ok_or("invalid profile manifest")?
+                .entry("dependencies")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or("invalid profile dependencies")?
+                .entry(name)
+                .or_insert_with(|| json!("bundled"));
+        }
         if !has_bundled_entry(&next.entries, name) {
             let disabled = match official.get(name) {
                 Some(default_enabled) => !*default_enabled,
@@ -609,9 +632,11 @@ mod tests {
     }
 
     /// Given(前提条件): JS_ROOT/plugins 里有官方包（official-plugins.json 标 1 个默认启用、1 个默认不启用）与 1 个 rs 自有插件；
+    ///                    旧 profile 里已把官方包登记为 bundled 依赖；
     /// When(触发动作): 宿主启动调用 materialize_bundled；
     /// Then(预期结果): 官方默认启用包 entry 为 enabled，官方未列入默认名单的包 entry 为 disabled=true，
-    ///                 rs 自有插件沿用旧规则默认启用，三者都登记为 bundled 依赖。
+    ///                 rs 自有插件沿用旧规则默认启用并登记为 bundled 依赖；官方包不再出现在 profile dependencies，
+    ///                 但包目录仍复制到 profile node_modules 供 JS 插件宿主发现。
     #[test]
     fn bundled_official_defaults_follow_official_roster() {
         let root = std::env::temp_dir().join(format!(
@@ -633,6 +658,16 @@ mod tests {
             br#"{"entries":[{"name":"@deepseek-ai/dsh-client-ui-a","defaultEnabled":true},{"name":"@deepseek-ai/dsh-client-ui-b","defaultEnabled":false}]}"#,
         )
         .expect("write official roster");
+        std::fs::create_dir_all(&profile).expect("create profile");
+        std::fs::write(
+            profile.join("package.json"),
+            json!({"private":true,"dependencies":{
+                "@deepseek-ai/dsh-client-ui-a":"bundled",
+                "@deepseek-ai/dsh-client-ui-b":"bundled"
+            }})
+            .to_string(),
+        )
+        .expect("write legacy profile manifest");
 
         materialize_bundled(&profile, &bundled).expect("materialize bundled plugins");
 
@@ -652,13 +687,17 @@ mod tests {
         assert_eq!(disabled_of("@deepseek-ai/dsh-client-ui-b"), json!(true));
         assert_eq!(disabled_of("dsh-artifacts"), json!(false));
         let dependencies = &documents.manifest["dependencies"];
-        for name in [
-            "@deepseek-ai/dsh-client-ui-a",
-            "@deepseek-ai/dsh-client-ui-b",
-            "dsh-artifacts",
-        ] {
-            assert_eq!(dependencies[name], json!("bundled"), "{name} is bundled");
+        for name in ["@deepseek-ai/dsh-client-ui-a", "@deepseek-ai/dsh-client-ui-b"] {
+            assert!(
+                dependencies.get(name).is_none(),
+                "{name} is official and must stay out of profile dependencies"
+            );
+            assert!(
+                profile.join("node_modules").join(name).join("package.json").is_file(),
+                "{name} package copy stays in node_modules for the JS plugin host"
+            );
         }
+        assert_eq!(dependencies["dsh-artifacts"], json!("bundled"));
         std::fs::remove_dir_all(root).expect("remove fixture");
     }
 }
